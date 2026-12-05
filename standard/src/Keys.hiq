@@ -1,0 +1,832 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A safe module.  Every reader takes the bytes, a position and whether
+-- more bytes may still come, and answers one event with the count of
+-- bytes it took; nothing is kept between two calls.
+import Standard.String (
+    String,
+    length
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeByte,
+    writeString,
+    finalize
+);
+import Standard.Utf8 (
+    Decoded,
+    decodeAt,
+    decodedPoint,
+    decodedWidth,
+    codePointValue,
+    makeCodePoint,
+    CodePoint
+);
+
+module body Standard.Keys is
+    constant escape_byte: Nat8 := 27;
+    -- A sequence longer than this is no sequence of a terminal: it is
+    -- consumed as unknown instead of being waited on without end.
+    constant longest: Index := 64;
+    -- Numbers in a sequence above this are no row, column or key code.
+    constant largest_number: Int64 := 1000000;
+    -- The private use area where some terminals put keys without a
+    -- character; they are not reported as characters.
+    constant private_first: Int64 := 57344;
+    constant private_last: Int64 := 63743;
+
+    function noModifiers(): Modifiers is
+        return Modifiers(shift => false, alt => false, control => false);
+    end;
+
+    function usedBytes(read: KeyRead): Index is
+        return read.used;
+    end;
+
+    function withControl(): Modifiers is
+        return Modifiers(shift => false, alt => false, control => true);
+    end;
+
+    function withShift(): Modifiers is
+        return Modifiers(shift => true, alt => false, control => false);
+    end;
+
+    function withAlt(modifiers: Modifiers): Modifiers is
+        return Modifiers(shift => modifiers.shift, alt => true, control => modifiers.control);
+    end;
+
+    function pressed(key: Key, modifiers: Modifiers, used: Index): KeyRead is
+        return KeyRead(event => KeyPress(key => key, modifiers => modifiers), used => used);
+    end;
+
+    function plainKey(key: Key, used: Index): KeyRead is
+        return pressed(key, noModifiers(), used);
+    end;
+
+    function needMore(): KeyRead is
+        return KeyRead(event => NeedMore(), used => 0);
+    end;
+
+    function unknown(used: Index): KeyRead is
+        return KeyRead(event => UnknownInput(), used => used);
+    end;
+
+    function eventOnly(event: Event, used: Index): KeyRead is
+        return KeyRead(event => event, used => used);
+    end;
+
+    function wideByte(byte: Nat8): Nat32 is
+        case toNat32(byte) of
+            when Some(value as wide: Nat32) do
+                return wide;
+            when None do
+                abort("Standard.Keys: a byte did not fit a Nat32");
+        end case;
+    end;
+
+    function longByte(byte: Nat8): Int64 is
+        case toInt64(byte) of
+            when Some(value as wide: Int64) do
+                return wide;
+            when None do
+                abort("Standard.Keys: a byte did not fit an Int64");
+        end case;
+    end;
+
+    function character(byte: Nat8): Key is
+        return Character(code => wideByte(byte));
+    end;
+
+    ---
+    --- One byte, or one UTF-8 sequence, without an escape before it
+    ---
+
+    -- The keys of the bytes below 32 and of 127.  A letter with Control is
+    -- its small letter; 8 is the Control form of the backspace key that
+    -- some terminals send for the key itself.
+    function controlKey(byte: Nat8): KeyRead is
+        if byte = 0 then
+            return pressed(character(' '), withControl(), 1);
+        else if byte = 8 then
+            return pressed(Backspace(), withControl(), 1);
+        else if byte = 9 then
+            return plainKey(Tab(), 1);
+        else if byte = 13 then
+            return plainKey(Enter(), 1);
+        else if byte = 127 then
+            return plainKey(Backspace(), 1);
+        else if byte <= 26 then
+            return pressed(character((byte - 1) + 'a'), withControl(), 1);
+        else
+            -- 28 to 31: the Control forms of the four characters after Z.
+            return pressed(character(byte + 64), withControl(), 1);
+        end if;
+    end;
+
+    -- The length of the UTF-8 sequence that byte leads, or 0 when it leads
+    -- none.
+    function leaderWidth(byte: Nat8): Index is
+        if (byte >= 194) and (byte <= 223) then
+            return 2;
+        else if (byte >= 224) and (byte <= 239) then
+            return 3;
+        else if (byte >= 240) and (byte <= 244) then
+            return 4;
+        else
+            return 0;
+        end if;
+    end;
+
+    -- Whether the bytes from at to the end of input are all continuation
+    -- bytes, so that a cut sequence may still become a character.
+    generic [R: Region]
+    function continuesToEnd(input: Span[Nat8, R], at: Index): Bool is
+        var i: Index := at;
+        while i < spanLength(input) do
+            let byte: Nat8 := input[i];
+            if (byte < 128) or (byte > 191) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [R: Region]
+    function plainAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        let byte: Nat8 := input[at];
+        if (byte < 32) or (byte = 127) then
+            return controlKey(byte);
+        end if;
+        if byte < 128 then
+            return plainKey(character(byte), 1);
+        end if;
+        let width: Index := leaderWidth(byte);
+        if width = 0 then
+            return unknown(1);
+        end if;
+        if width > (spanLength(input) - at) then
+            if settled or (not continuesToEnd(input, at + 1)) then
+                return unknown(1);
+            end if;
+            return needMore();
+        end if;
+        case decodeAt(input, at) of
+            when Some(value as decoded: Decoded) do
+                let code: Nat32 := codePointValue(decodedPoint(decoded));
+                return plainKey(Character(code => code), decodedWidth(decoded));
+            when None do
+                return unknown(1);
+        end case;
+    end;
+
+    ---
+    --- Numbers of a sequence
+    ---
+
+    -- The numbers of a sequence, the first three, and how many there were.
+    -- A missing number is 0, which the reader of each final takes as its
+    -- default.
+    record Numbers: Free is
+        first: Int64;
+        second: Int64;
+        third: Int64;
+        count: Index;
+        fits: Bool;
+    end;
+
+    function isDigit(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    -- The numbers between begin_at and upto, separated by semicolons; after a
+    -- colon the rest of a field is skipped.  fits is false when a number is
+    -- too large or a byte is neither a digit nor a separator.
+    generic [R: Region]
+    function numbersOf(input: Span[Nat8, R], begin_at: Index, upto: Index): Numbers is
+        var values: Numbers := Numbers(first => 0, second => 0, third => 0, count => 0, fits => true);
+        var current: Int64 := 0;
+        var field: Index := 0;
+        var skipping: Bool := false;
+        var seen: Bool := false;
+        var i: Index := begin_at;
+        while i < upto do
+            let byte: Nat8 := input[i];
+            if byte = ';' then
+                values := stored(values, field, current);
+                field := field + 1;
+                current := 0;
+                skipping := false;
+                seen := false;
+            else if byte = ':' then
+                skipping := true;
+            else if isDigit(byte) then
+                if not skipping then
+                    current := (current * 10) + (longByte(byte) - 48);
+                    seen := true;
+                    if current > largest_number then
+                        return Numbers(first => 0, second => 0, third => 0, count => 0, fits => false);
+                    end if;
+                end if;
+            else
+                return Numbers(first => 0, second => 0, third => 0, count => 0, fits => false);
+            end if;
+            i := i + 1;
+        end while;
+        if seen or (field > 0) then
+            values := stored(values, field, current);
+        end if;
+        return values;
+    end;
+
+    function stored(values: Numbers, field: Index, current: Int64): Numbers is
+        let count: Index := field + 1;
+        if field = 0 then
+            return Numbers(first => current, second => values.second, third => values.third, count => count, fits => values.fits);
+        else if field = 1 then
+            return Numbers(first => values.first, second => current, third => values.third, count => count, fits => values.fits);
+        else if field = 2 then
+            return Numbers(first => values.first, second => values.second, third => current, count => count, fits => values.fits);
+        else
+            return Numbers(first => values.first, second => values.second, third => values.third, count => count, fits => values.fits);
+        end if;
+    end;
+
+    -- The modifiers of the parameter of xterm: one more than the sum of 1
+    -- for Shift, 2 for Alt, 4 for Control and 8 for Meta.  0 and 1 hold none.
+    function modifiersOf(parameter: Int64): Modifiers is
+        if parameter <= 1 then
+            return noModifiers();
+        end if;
+        let bits: Int64 := parameter - 1;
+        let shift: Bool := (bits % 2) = 1;
+        let alt: Bool := ((bits / 2) % 2) = 1;
+        let control: Bool := ((bits / 4) % 2) = 1;
+        let meta: Bool := ((bits / 8) % 2) = 1;
+        return Modifiers(shift => shift, alt => alt or meta, control => control);
+    end;
+
+    ---
+    --- After an escape
+    ---
+
+    -- The final byte of a sequence that starts with the escape at at and
+    -- the byte after it: the first byte from begin_at that is not a parameter
+    -- byte (0x30 to 0x3F) nor an intermediate one (0x20 to 0x2F).  The end
+    -- of input when there is none.
+    generic [R: Region]
+    function finalAt(input: Span[Nat8, R], begin_at: Index): Index is
+        var i: Index := begin_at;
+        while (i < spanLength(input)) and (input[i] >= 48) and (input[i] <= 63) do
+            i := i + 1;
+        end while;
+        while (i < spanLength(input)) and (input[i] >= 32) and (input[i] <= 47) do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    -- What a sequence cut off at the end of input gives: NeedMore while
+    -- more may come and the sequence is not yet too long, else the escape
+    -- and the byte after it as that byte with Alt.
+    generic [R: Region]
+    function cutOff(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        if (spanLength(input) - at) > longest then
+            return unknown(spanLength(input) - at);
+        end if;
+        if settled then
+            return pressed(character(input[at + 1]), withAlt(noModifiers()), 2);
+        end if;
+        return needMore();
+    end;
+
+    -- The key of a code of the forms CSI u and CSI 27 ~: a Unicode scalar,
+    -- or one of the control codes of Enter, Tab, Escape and Backspace.
+    function keyOfCode(code: Int64, modifiers: Modifiers, used: Index): KeyRead is
+        if code = 13 then
+            return pressed(Enter(), modifiers, used);
+        else if code = 9 then
+            return pressed(Tab(), modifiers, used);
+        else if code = 27 then
+            return pressed(Escape(), modifiers, used);
+        else if (code = 127) or (code = 8) then
+            return pressed(Backspace(), modifiers, used);
+        else if (code < 32) or ((code >= private_first) and (code <= private_last)) then
+            return unknown(used);
+        end if;
+        case toNat32(code) of
+            when Some(value as scalar: Nat32) do
+                case makeCodePoint(scalar) of
+                    when Some(value as point: CodePoint) do
+                        return pressed(Character(code => codePointValue(point)), modifiers, used);
+                    when None do
+                        return unknown(used);
+                end case;
+            when None do
+                return unknown(used);
+        end case;
+    end;
+
+    function functionKey(number: Nat8, modifiers: Modifiers, used: Index): KeyRead is
+        return pressed(FunctionKey(number => number), modifiers, used);
+    end;
+
+    -- The keys of the form CSI number ~, by the number.
+    function tildeKey(numbers: Numbers, used: Index): KeyRead is
+        let modifiers: Modifiers := modifiersOf(numbers.second);
+        let n: Int64 := numbers.first;
+        if (n = 1) or (n = 7) then
+            return pressed(Home(), modifiers, used);
+        else if n = 2 then
+            return pressed(Insert(), modifiers, used);
+        else if n = 3 then
+            return pressed(Delete(), modifiers, used);
+        else if (n = 4) or (n = 8) then
+            return pressed(End(), modifiers, used);
+        else if n = 5 then
+            return pressed(PageUp(), modifiers, used);
+        else if n = 6 then
+            return pressed(PageDown(), modifiers, used);
+        else if n = 11 then
+            return functionKey(1, modifiers, used);
+        else if n = 12 then
+            return functionKey(2, modifiers, used);
+        else if n = 13 then
+            return functionKey(3, modifiers, used);
+        else if n = 14 then
+            return functionKey(4, modifiers, used);
+        else if n = 15 then
+            return functionKey(5, modifiers, used);
+        else if n = 17 then
+            return functionKey(6, modifiers, used);
+        else if n = 18 then
+            return functionKey(7, modifiers, used);
+        else if n = 19 then
+            return functionKey(8, modifiers, used);
+        else if n = 20 then
+            return functionKey(9, modifiers, used);
+        else if n = 21 then
+            return functionKey(10, modifiers, used);
+        else if n = 23 then
+            return functionKey(11, modifiers, used);
+        else if n = 24 then
+            return functionKey(12, modifiers, used);
+        else if n = 27 then
+            -- The form of modifyOtherKeys: the modifiers, then the code.
+            return keyOfCode(numbers.third, modifiers, used);
+        else if n = 200 then
+            return eventOnly(PasteBegin(), used);
+        else if n = 201 then
+            return eventOnly(PasteEnd(), used);
+        else
+            return unknown(used);
+        end if;
+    end;
+
+    -- The keys of a final letter after CSI or SS3, with modifiers.
+    function letterKey(final: Nat8, modifiers: Modifiers, used: Index): KeyRead is
+        if final = 'A' then
+            return pressed(ArrowUp(), modifiers, used);
+        else if final = 'B' then
+            return pressed(ArrowDown(), modifiers, used);
+        else if final = 'C' then
+            return pressed(ArrowRight(), modifiers, used);
+        else if final = 'D' then
+            return pressed(ArrowLeft(), modifiers, used);
+        else if final = 'H' then
+            return pressed(Home(), modifiers, used);
+        else if final = 'F' then
+            return pressed(End(), modifiers, used);
+        else if final = 'P' then
+            return functionKey(1, modifiers, used);
+        else if final = 'Q' then
+            return functionKey(2, modifiers, used);
+        else if final = 'R' then
+            return functionKey(3, modifiers, used);
+        else if final = 'S' then
+            return functionKey(4, modifiers, used);
+        else
+            return unknown(used);
+        end if;
+    end;
+
+    -- A sequence of CSI: the escape at at, then the bracket.
+    generic [R: Region]
+    function csiAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        let start: Index := at + 2;
+        if start >= spanLength(input) then
+            return cutOff(input, at, settled);
+        end if;
+        let first: Nat8 := input[start];
+        if first = '<' then
+            return mouseAt(input, at, settled);
+        end if;
+        if first = '[' then
+            return consoleAt(input, at, settled);
+        end if;
+        let final_index: Index := finalAt(input, start);
+        if final_index >= spanLength(input) then
+            return cutOff(input, at, settled);
+        end if;
+        let used: Index := (final_index - at) + 1;
+        let final: Nat8 := input[final_index];
+        if (final < 64) or (final > 126) then
+            -- A byte that ends no sequence: what came before it is dropped,
+            -- the byte is read as what it is.
+            return unknown(final_index - at);
+        end if;
+        let numbers: Numbers := numbersOf(input, start, final_index);
+        if not numbers.fits then
+            return unknown(used);
+        end if;
+        if final = '~' then
+            return tildeKey(numbers, used);
+        else if final = 'u' then
+            return keyOfCode(numbers.first, modifiersOf(numbers.second), used);
+        else if final = 'Z' then
+            return pressed(Tab(), withShift(), used);
+        else if (final = 'I') and (numbers.count = 0) then
+            return eventOnly(FocusIn(), used);
+        else if (final = 'O') and (numbers.count = 0) then
+            return eventOnly(FocusOut(), used);
+        else
+            return letterKey(final, modifiersOf(numbers.second), used);
+        end if;
+    end;
+
+    -- The function keys of the Linux console: the escape, two brackets and
+    -- A to E for F1 to F5.
+    generic [R: Region]
+    function consoleAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        if (at + 3) >= spanLength(input) then
+            return cutOff(input, at, settled);
+        end if;
+        let final: Nat8 := input[at + 3];
+        if (final >= 'A') and (final <= 'E') then
+            return functionKey((final - 'A') + 1, noModifiers(), 4);
+        end if;
+        return unknown(4);
+    end;
+
+    -- A sequence of SS3: the escape at at, then the letter O, maybe a digit
+    -- of modifiers, then the final.
+    generic [R: Region]
+    function ss3At(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        if (at + 2) >= spanLength(input) then
+            return cutOff(input, at, settled);
+        end if;
+        var final: Nat8 := input[at + 2];
+        var used: Index := 3;
+        var modifiers: Modifiers := noModifiers();
+        if (final >= '1') and (final <= '9') then
+            if (at + 3) >= spanLength(input) then
+                return cutOff(input, at, settled);
+            end if;
+            modifiers := modifiersOf(longByte(final) - 48);
+            final := input[at + 3];
+            used := 4;
+        end if;
+        if final = 'M' then
+            return pressed(Enter(), modifiers, used);
+        else if final = 'X' then
+            return pressed(character('='), modifiers, used);
+        else if final = 'j' then
+            return pressed(character('*'), modifiers, used);
+        else if final = 'k' then
+            return pressed(character('+'), modifiers, used);
+        else if final = 'l' then
+            return pressed(character(','), modifiers, used);
+        else if final = 'm' then
+            return pressed(character('-'), modifiers, used);
+        else if final = 'n' then
+            return pressed(character('.'), modifiers, used);
+        else if final = 'o' then
+            return pressed(character('/'), modifiers, used);
+        else if (final >= 'p') and (final <= 'y') then
+            return pressed(character((final - 'p') + '0'), modifiers, used);
+        else
+            return letterKey(final, modifiers, used);
+        end if;
+    end;
+
+    function narrowRow(value: Int64): Nat32 is
+        case toNat32(value) of
+            when Some(value as small: Nat32) do
+                return small;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function narrowButton(value: Int64): Nat8 is
+        case toNat8(value) of
+            when Some(value as small: Nat8) do
+                return small;
+            when None do
+                return 3;
+        end case;
+    end;
+
+    -- A report of the mouse in the form 1006: the escape at at, a bracket,
+    -- a less-than sign, then button, column and row, then M for a press or
+    -- m for a release.
+    generic [R: Region]
+    function mouseAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        let start: Index := at + 3;
+        var i: Index := start;
+        while (i < spanLength(input)) and (isDigit(input[i]) or (input[i] = ';')) do
+            i := i + 1;
+        end while;
+        if i >= spanLength(input) then
+            return cutOff(input, at, settled);
+        end if;
+        let final: Nat8 := input[i];
+        let used: Index := (i - at) + 1;
+        if (final /= 'M') and (final /= 'm') then
+            return unknown(i - at);
+        end if;
+        let numbers: Numbers := numbersOf(input, start, i);
+        if (not numbers.fits) or (numbers.count /= 3) or (numbers.second < 1) or (numbers.third < 1) then
+            return unknown(used);
+        end if;
+        let code: Int64 := numbers.first;
+        let low: Int64 := code % 4;
+        let modifiers: Modifiers := Modifiers(
+            shift => ((code / 4) % 2) = 1,
+            alt => ((code / 8) % 2) = 1,
+            control => ((code / 16) % 2) = 1
+        );
+        let motion: Bool := ((code / 32) % 2) = 1;
+        let wheel: Bool := ((code / 64) % 2) = 1;
+        let extra: Bool := ((code / 128) % 2) = 1;
+        var button: Int64 := low;
+        if extra then
+            button := low + 8;
+        end if;
+        var action: MouseAction := ButtonDown();
+        if wheel then
+            button := 0;
+            if low = 0 then
+                action := WheelUp();
+            else if low = 1 then
+                action := WheelDown();
+            else if low = 2 then
+                action := WheelLeft();
+            else
+                action := WheelRight();
+            end if;
+        else if motion then
+            if low = 3 then
+                action := Move();
+            else
+                action := Drag();
+            end if;
+        else if final = 'm' then
+            action := ButtonUp();
+        end if;
+        let mouse: Mouse := Mouse(
+            action => action,
+            button => narrowButton(button),
+            row => narrowRow(numbers.third),
+            column => narrowRow(numbers.second),
+            modifiers => modifiers
+        );
+        return eventOnly(MouseReport(mouse => mouse), used);
+    end;
+
+    -- What follows an escape at at.
+    generic [R: Region]
+    function escapeAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        if (at + 1) >= spanLength(input) then
+            if settled then
+                return plainKey(Escape(), 1);
+            end if;
+            return needMore();
+        end if;
+        let next: Nat8 := input[at + 1];
+        if next = '[' then
+            return csiAt(input, at, settled);
+        end if;
+        if next = 'O' then
+            return ss3At(input, at, settled);
+        end if;
+        -- An escape before a key is that key with Alt, also an escape
+        -- before a whole sequence, as some terminals send Alt with an arrow.
+        if (next = escape_byte) and ((at + 2) < spanLength(input)) and (input[at + 2] = escape_byte) then
+            -- A run of escapes: the first is the key alone.
+            return plainKey(Escape(), 1);
+        end if;
+        let after: KeyRead := readAt(input, at + 1, settled);
+        case after.event of
+            when KeyPress(key, modifiers) do
+                return pressed(key, withAlt(modifiers), after.used + 1);
+            when NeedMore do
+                return needMore();
+            when UnknownInput do
+                return unknown(after.used + 1);
+            when MouseReport(mouse) do
+                return eventOnly(MouseReport(mouse => mouse), after.used + 1);
+            when PasteBegin | PasteEnd | FocusIn | FocusOut do
+                return eventOnly(after.event, after.used + 1);
+        end case;
+    end;
+
+    generic [R: Region]
+    function readAt(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        if at >= spanLength(input) then
+            return needMore();
+        end if;
+        if input[at] = escape_byte then
+            return escapeAt(input, at, settled);
+        end if;
+        return plainAt(input, at, settled);
+    end;
+
+    generic [R: Region]
+    function readEvent(input: Span[Nat8, R], at: Index, settled: Bool): KeyRead is
+        return readAt(input, at, settled);
+    end;
+
+    ---
+    --- Pasted text
+    ---
+
+    -- Whether the bytes from at are the sequence that ends a paste, or the
+    -- start of it cut off by the end of input.
+    generic [R: Region]
+    function endsPasteAt(input: Span[Nat8, R], at: Index): Bool is
+        let closing: Span[Nat8, Static] := "\u{1b}[201~";
+        var i: Index := 0;
+        while (i < spanLength(closing)) and ((at + i) < spanLength(input)) do
+            if input[at + i] /= closing[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [R: Region]
+    function pasteLength(input: Span[Nat8, R], at: Index): Index is
+        var i: Index := at;
+        while i < spanLength(input) do
+            if (input[i] = escape_byte) and endsPasteAt(input, i) then
+                return i - at;
+            end if;
+            i := i + 1;
+        end while;
+        return spanLength(input) - at;
+    end;
+
+    ---
+    --- Names of events
+    ---
+
+    generic [R: Region]
+    function writeModifiers(out: &![StringBuilder, R], modifiers: Modifiers): Unit is
+        if modifiers.control then
+            writeString(&~out, "ctrl+");
+        end if;
+        if modifiers.alt then
+            writeString(&~out, "alt+");
+        end if;
+        if modifiers.shift then
+            writeString(&~out, "shift+");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function writeNumber(out: &![StringBuilder, R], value: Nat32): Unit is
+        var divisor: Nat32 := 1;
+        while (divisor * 10) <= value do
+            divisor := divisor * 10;
+        end while;
+        var rest: Nat32 := value;
+        while divisor > 0 do
+            let digit: Nat32 := rest / divisor;
+            case toNat8(digit) of
+                when Some(value as small: Nat8) do
+                    writeByte(&~out, small + '0');
+                when None do
+                    abort("Standard.Keys: a digit did not fit a Nat8");
+            end case;
+            rest := rest % divisor;
+            divisor := divisor / 10;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function writeKey(out: &![StringBuilder, R], key: Key): Unit is
+        case key of
+            when Character(code as code: Nat32) do
+                if (code > 32) and (code < 127) then
+                    case toNat8(code) of
+                        when Some(value as byte: Nat8) do
+                            writeByte(&~out, byte);
+                        when None do
+                            abort("Standard.Keys: a character did not fit a Nat8");
+                    end case;
+                else if code = 32 then
+                    writeString(&~out, "space");
+                else
+                    writeString(&~out, "u+");
+                    writeNumber(&~out, code);
+                end if;
+            when Enter do
+                writeString(&~out, "enter");
+            when Tab do
+                writeString(&~out, "tab");
+            when Backspace do
+                writeString(&~out, "backspace");
+            when Escape do
+                writeString(&~out, "escape");
+            when ArrowUp do
+                writeString(&~out, "up");
+            when ArrowDown do
+                writeString(&~out, "down");
+            when ArrowLeft do
+                writeString(&~out, "left");
+            when ArrowRight do
+                writeString(&~out, "right");
+            when Home do
+                writeString(&~out, "home");
+            when End do
+                writeString(&~out, "end");
+            when PageUp do
+                writeString(&~out, "pageup");
+            when PageDown do
+                writeString(&~out, "pagedown");
+            when Insert do
+                writeString(&~out, "insert");
+            when Delete do
+                writeString(&~out, "delete");
+            when FunctionKey(number as number: Nat8) do
+                writeString(&~out, "f");
+                writeNumber(&~out, wideByte(number));
+        end case;
+        return nil;
+    end;
+
+    function actionName(action: MouseAction): Span[Nat8, Static] is
+        case action of
+            when ButtonDown do
+                return "down";
+            when ButtonUp do
+                return "up";
+            when Drag do
+                return "drag";
+            when Move do
+                return "move";
+            when WheelUp do
+                return "wheelup";
+            when WheelDown do
+                return "wheeldown";
+            when WheelLeft do
+                return "wheelleft";
+            when WheelRight do
+                return "wheelright";
+        end case;
+    end;
+
+    function describeEvent(event: Event): String is
+        var out: StringBuilder := makeStringBuilder();
+        case event of
+            when KeyPress(key as key: Key, modifiers as modifiers: Modifiers) do
+                writeString(&!out, "key ");
+                writeModifiers(&!out, modifiers);
+                writeKey(&!out, key);
+            when MouseReport(mouse as mouse: Mouse) do
+                writeString(&!out, "mouse ");
+                writeModifiers(&!out, mouse.modifiers);
+                writeString(&!out, actionName(mouse.action));
+                writeByte(&!out, ' ');
+                writeNumber(&!out, wideByte(mouse.button));
+                writeString(&!out, " at ");
+                writeNumber(&!out, mouse.row);
+                writeByte(&!out, ',');
+                writeNumber(&!out, mouse.column);
+            when PasteBegin do
+                writeString(&!out, "paste begin");
+            when PasteEnd do
+                writeString(&!out, "paste end");
+            when FocusIn do
+                writeString(&!out, "focus in");
+            when FocusOut do
+                writeString(&!out, "focus out");
+            when UnknownInput do
+                writeString(&!out, "unknown");
+            when NeedMore do
+                writeString(&!out, "need more");
+        end case;
+        return finalize(out);
+    end;
+end module body.
