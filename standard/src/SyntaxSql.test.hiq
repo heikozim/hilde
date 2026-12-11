@@ -1,0 +1,295 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Testing (
+    assertTrue,
+    assertFalse
+);
+import Standard.Text (
+    equal
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    appendSpan,
+    wholeSpan
+);
+import Standard.SyntaxSql (
+    Schema,
+    Query,
+    SqlFault,
+    makeSchema,
+    destroySchema,
+    emptySchema,
+    tableCount,
+    replayMigration,
+    checkQuery,
+    destroyQuery,
+    queryFault,
+    givesRows,
+    writesRows,
+    columnCount,
+    columnName,
+    columnType,
+    columnIsNullable,
+    parameterCount,
+    parameterType,
+    parameterIsNullable,
+    sqlInteger,
+    sqlReal,
+    sqlText,
+    sqlBlob
+);
+
+module body Standard.SyntaxSql.Test is
+    function users(): Span[Nat8, Static] is
+        return "-- One table.\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    email TEXT,\n    age INTEGER NOT NULL DEFAULT 0,\n    score REAL\n) STRICT;\n";
+    end;
+
+    function notes(): Span[Nat8, Static] is
+        return "/* Notes belong to a user. */\nCREATE TABLE notes (\n    id INTEGER PRIMARY KEY,\n    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,\n    body BLOB NOT NULL\n) STRICT;\n";
+    end;
+
+    -- A schema with the two tables.
+    function twoTables(): Schema is
+        var schema: Schema := makeSchema();
+        let first: SqlFault := replayMigration(&!schema, users());
+        let second: SqlFault := replayMigration(&!schema, notes());
+        assertFalse(first.refused, "the first migration is replayed");
+        assertFalse(second.refused, "the second migration is replayed");
+        return schema;
+    end;
+
+    -- The number of the fault a query is refused with, 0 for none.
+    generic [R: Region]
+    function codeOf(schema: &[Schema, R], text: Span[Nat8, Static], given: Index): Index is
+        let query: Query := checkQuery(schema, text, given);
+        let fault: SqlFault := queryFault(&query);
+        destroyQuery(query);
+        return fault.code;
+    end;
+
+    -- The number of the fault a migration is refused with after the two
+    -- tables, 0 for none.
+    function migrationCode(text: Span[Nat8, Static]): Index is
+        var schema: Schema := twoTables();
+        let fault: SqlFault := replayMigration(&!schema, text);
+        destroySchema(schema);
+        return fault.code;
+    end;
+
+    function testSchema(): Unit is
+        var schema: Schema := twoTables();
+        assertTrue(tableCount(&schema) = 2, "two tables are built");
+        assertTrue(codeOf(&schema, "SELECT name FROM users", 0) = 0, "a table that is there is found");
+        emptySchema(&!schema);
+        assertTrue(tableCount(&schema) = 0, "an emptied schema has no table");
+        assertTrue(codeOf(&schema, "SELECT name FROM users", 0) /= 0, "and a table that was there is not found");
+        let again: SqlFault := replayMigration(&!schema, users());
+        assertFalse(again.refused, "the migration is replayed into the emptied schema");
+        assertTrue(tableCount(&schema) = 1, "which has that table then");
+        destroySchema(schema);
+        return nil;
+    end;
+
+    function testSelect(): Unit is
+        let schema: Schema := twoTables();
+        let query: Query := checkQuery(&schema, "SELECT id, name, email, age, score FROM users WHERE age > ? ORDER BY id", 1);
+        let fault: SqlFault := queryFault(&query);
+        assertFalse(fault.refused, "a select over a table is taken");
+        assertTrue(givesRows(&query), "it gives rows");
+        assertFalse(writesRows(&query), "and writes none");
+        assertTrue(columnCount(&query) = 5, "a row has five columns");
+        assertTrue(equal(columnName(&query, 1), "name"), "the second is called name");
+        assertTrue(columnType(&query, 0) = sqlInteger(), "the key is an integer");
+        assertTrue(columnType(&query, 1) = sqlText(), "the name is a text");
+        assertTrue(columnType(&query, 4) = sqlReal(), "the score is a real");
+        assertFalse(columnIsNullable(&query, 0), "the key cannot be NULL");
+        assertFalse(columnIsNullable(&query, 1), "nor a column that is NOT NULL");
+        assertTrue(columnIsNullable(&query, 2), "a column without NOT NULL can");
+        assertTrue(parameterCount(&query) = 1, "the query has one parameter");
+        assertTrue(parameterType(&query, 0) = sqlInteger(), "it takes the type of the column it is compared with");
+        assertFalse(parameterIsNullable(&query, 0), "and takes no NULL");
+        destroyQuery(query);
+        destroySchema(schema);
+        return nil;
+    end;
+
+    function testInsert(): Unit is
+        let schema: Schema := twoTables();
+        let query: Query := checkQuery(&schema, "INSERT INTO users (name, email) VALUES (?, ?)", 2);
+        let fault: SqlFault := queryFault(&query);
+        assertFalse(fault.refused, "an insert that names its columns is taken");
+        assertFalse(givesRows(&query), "it gives no rows");
+        assertTrue(writesRows(&query), "and writes");
+        assertTrue(columnCount(&query) = 0, "a row has no columns");
+        assertTrue(parameterCount(&query) = 2, "it has two parameters");
+        assertTrue(parameterType(&query, 0) = sqlText(), "the first is a text");
+        assertFalse(parameterIsNullable(&query, 0), "for a column that is NOT NULL");
+        assertTrue(parameterIsNullable(&query, 1), "the second may be NULL");
+        destroyQuery(query);
+        let blob: Query := checkQuery(&schema, "INSERT INTO notes (user_id, body) VALUES (?, ?)", 2);
+        assertTrue(parameterType(&blob, 1) = sqlBlob(), "a parameter for a blob is one");
+        destroyQuery(blob);
+        destroySchema(schema);
+        return nil;
+    end;
+
+    function testJoin(): Unit is
+        let schema: Schema := twoTables();
+        let query: Query := checkQuery(&schema,
+            "SELECT u.name AS name, n.body AS note FROM users u LEFT JOIN notes n ON n.user_id = u.id ORDER BY u.id", 0);
+        let fault: SqlFault := queryFault(&query);
+        assertFalse(fault.refused, "a left join is taken");
+        assertTrue(columnCount(&query) = 2, "a row has two columns");
+        assertTrue(equal(columnName(&query, 1), "note"), "the second has its alias");
+        assertTrue(columnType(&query, 1) = sqlBlob(), "and is a blob");
+        assertTrue(columnIsNullable(&query, 1), "a column of the outer table can be NULL");
+        assertFalse(columnIsNullable(&query, 0), "one of the first table cannot");
+        destroyQuery(query);
+        let tally: Query := checkQuery(&schema, "SELECT count(*) AS people, max(age) AS oldest, avg(score) AS average FROM users", 0);
+        assertTrue(columnCount(&tally) = 3, "three aggregates are three columns");
+        assertFalse(columnIsNullable(&tally, 0), "a count is never NULL");
+        assertTrue(columnIsNullable(&tally, 1), "a maximum can be");
+        assertTrue(columnType(&tally, 2) = sqlReal(), "an average is a real");
+        destroyQuery(tally);
+        let star: Query := checkQuery(&schema, "SELECT * FROM users", 0);
+        assertTrue(columnCount(&star) = 5, "a star gives every column of the table");
+        assertTrue(equal(columnName(&star, 4), "score"), "in the order they were defined in");
+        destroyQuery(star);
+        let gone: Query := checkQuery(&schema, "DELETE FROM users WHERE name = ? RETURNING id", 1);
+        assertTrue(givesRows(&gone), "a delete that returns gives rows");
+        assertTrue(writesRows(&gone), "and writes");
+        destroyQuery(gone);
+        destroySchema(schema);
+        return nil;
+    end;
+
+    function testRefusals(): Unit is
+        let schema: Schema := twoTables();
+        assertTrue(codeOf(&schema, "SELECT name FROM people", 0) = 8027, "a table that is not there");
+        assertTrue(codeOf(&schema, "SELECT nick FROM users", 0) = 8033, "a column that is not there");
+        assertTrue(codeOf(&schema, "SELECT u.nick AS n FROM users u", 0) = 8028, "a column that its table has not");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE name = 5", 0) = 8041, "a text compared with a number");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE email = NULL", 0) = 8040, "a comparison with NULL");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE id IN (SELECT id FROM users)", 0) = 8012, "a subquery");
+        assertTrue(codeOf(&schema, "INSERT INTO users (email) VALUES (?)", 1) = 8083, "an insert that leaves a column out");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE age > ?", 0) = 8112, "a parameter without a value");
+        assertTrue(codeOf(&schema, "SELECT name FROM users; SELECT name FROM users", 0) = 8111, "two statements");
+        assertTrue(codeOf(&schema, "DROP TABLE users", 0) = 8026, "a statement that is none of a query");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE name = 'a", 0) = 8001, "a string that is not closed");
+        assertTrue(codeOf(&schema, "SELECT count(*) FROM users", 0) = 8074, "a value without a name");
+        assertTrue(codeOf(&schema, "SELECT name FROM users WHERE ? = ?", 2) = 8068, "two parameters that meet");
+        assertTrue(codeOf(&schema, "SELECT name FROM users LIMIT ?", 1) = 0, "a parameter as a limit");
+        assertTrue(codeOf(&schema, "SELECT name, name FROM users", 0) = 8075, "two columns of one name");
+        assertTrue(codeOf(&schema, "UPDATE users SET name = NULL", 0) = 8076, "NULL into a column that is NOT NULL");
+        assertTrue(codeOf(&schema, "UPDATE users SET age = 'old'", 0) = 8077, "a text into an integer");
+        assertTrue(codeOf(&schema, "UPDATE users SET score = 3 WHERE id = ?", 1) = 0, "an integer into a real");
+        assertTrue(codeOf(&schema, "SELECT id FROM users u JOIN notes u ON u.id = 1", 0) = 8079, "an alias given twice");
+        let query: Query := checkQuery(&schema, "SELECT name FROM people", 0);
+        let fault: SqlFault := queryFault(&query);
+        assertTrue((fault.line = 1) and (fault.column = 18), "the fault stands at the name of the table");
+        assertTrue(columnCount(&query) = 0, "a refused query has no columns");
+        destroyQuery(query);
+        destroySchema(schema);
+        return nil;
+    end;
+
+    function testMigrations(): Unit is
+        var plain: Schema := makeSchema();
+        let loose: SqlFault := replayMigration(&!plain,
+            "-- Not STRICT.\nCREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);\n");
+        assertTrue(loose.code = 8090, "a table that is not strict is refused");
+        assertTrue((loose.line = 2) and (loose.column = 14), "at its name");
+        destroySchema(plain);
+        var schema: Schema := twoTables();
+        let given: SqlFault := replayMigration(&!schema, "\nINSERT INTO users (name) VALUES (?);\n");
+        assertTrue(given.code = 8109, "a migration has no parameters");
+        assertTrue((given.line = 2) and (given.column = 34), "the fault stands at the parameter");
+        destroySchema(schema);
+        assertTrue(migrationCode("CREATE TABLE users (id INTEGER) STRICT;") = 8089, "a table that is there already");
+        assertTrue(migrationCode("CREATE TABLE IF NOT EXISTS users (id INTEGER) STRICT;") = 0, "unless that is allowed for");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER, a TEXT) STRICT;") = 8091, "a column defined twice");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY) STRICT;") = 8092, "two primary keys");
+        assertTrue(migrationCode("CREATE TABLE t (a VARCHAR) STRICT;") = 8088, "a type that is not strict");
+        assertTrue(migrationCode("CREATE TABLE t (a) STRICT;") = 8087, "a column without a type");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER DEFAULT 'x') STRICT;") = 8077, "a default of another type");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER REFERENCES nobody (id)) STRICT;") = 8027, "a reference to no table");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER, b INTEGER REFERENCES t (a)) STRICT;") = 0, "a reference to the table itself");
+        assertTrue(migrationCode("CREATE TABLE t (a INTEGER CHECK (a > 0), b TEXT, CHECK (b || 1)) STRICT;") = 8039,
+            "a check that is no condition");
+        assertTrue(migrationCode("ALTER TABLE users ADD COLUMN city TEXT;") = 0, "a column is added");
+        assertTrue(migrationCode("ALTER TABLE users ADD COLUMN name TEXT;") = 8094, "but not one that is there");
+        assertTrue(migrationCode("ALTER TABLE users ADD COLUMN city TEXT NOT NULL;") = 8096, "nor one that would have no value");
+        assertTrue(migrationCode("ALTER TABLE users RENAME TO notes;") = 8097, "a table is not renamed to one that is there");
+        assertTrue(migrationCode("ALTER TABLE users RENAME COLUMN name TO email;") = 8098, "nor a column");
+        assertTrue(migrationCode("ALTER TABLE notes DROP COLUMN nothing;") = 8028, "a column that is not there is not dropped");
+        assertTrue(migrationCode("DROP TABLE people;") = 8100, "nor a table");
+        assertTrue(migrationCode("DROP TABLE IF EXISTS people;") = 0, "unless that is allowed for");
+        assertTrue(migrationCode("CREATE INDEX by_name ON users (name); CREATE INDEX by_name ON users (email);") = 8101,
+            "an index is made once");
+        assertTrue(migrationCode("DROP INDEX by_name;") = 8102, "and dropped only when it is there");
+        assertTrue(migrationCode("CREATE VIEW v AS SELECT 1;") = 8023, "a view is not made");
+        assertTrue(migrationCode("INSERT INTO users (name, age) VALUES ('root', 99)") = 0, "rows may be written");
+        assertTrue(migrationCode("INSERT INTO users (name) VALUES ('a') 5") = 8108, "a statement ends with a semicolon");
+        return nil;
+    end;
+
+    function testChanges(): Unit is
+        var schema: Schema := twoTables();
+        let changed: SqlFault := replayMigration(&!schema,
+            "ALTER TABLE users ADD COLUMN city TEXT;\nALTER TABLE users RENAME COLUMN email TO mail;\nALTER TABLE users DROP COLUMN score;\nALTER TABLE notes RENAME TO remarks;\n");
+        assertFalse(changed.refused, "four changes are replayed");
+        assertTrue(tableCount(&schema) = 2, "there are two tables still");
+        assertTrue(codeOf(&schema, "SELECT mail, city FROM users", 0) = 0, "the new names are there");
+        assertTrue(codeOf(&schema, "SELECT email FROM users", 0) = 8033, "the old name of the column is not");
+        assertTrue(codeOf(&schema, "SELECT score FROM users", 0) = 8033, "nor the column that was dropped");
+        assertTrue(codeOf(&schema, "SELECT body FROM notes", 0) = 8027, "nor the old name of the table");
+        assertTrue(codeOf(&schema, "SELECT user_id FROM remarks", 0) = 0, "but the new one");
+
+        assertTrue(codeOf(&schema, "SELECT * FROM remarks", 0) = 8070, "a column named with a word of the language needs a name");
+        let star: Query := checkQuery(&schema, "SELECT * FROM users", 0);
+        assertTrue(columnCount(&star) = 5, "the table has five columns now");
+        assertTrue(equal(columnName(&star, 4), "city"), "the added one is the last");
+        destroyQuery(star);
+        destroySchema(schema);
+        return nil;
+    end;
+
+    -- The number of the fault of a query that compares with a value in
+    -- so many parentheses, 0 for none.
+    function nestedCode(levels: Index): Index is
+        let schema: Schema := twoTables();
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "SELECT name FROM users WHERE id = ");
+        var level: Index := 0;
+        while level < levels do
+            appendSpan(&!text, "(");
+            level := level + 1;
+        end while;
+        appendSpan(&!text, "1");
+        level := 0;
+        while level < levels do
+            appendSpan(&!text, ")");
+            level := level + 1;
+        end while;
+        let query: Query := checkQuery(&schema, wholeSpan(&text), 0);
+        let fault: SqlFault := queryFault(&query);
+        destroyQuery(query);
+        destroyFree(text);
+        destroySchema(schema);
+        return fault.code;
+    end;
+
+    function testDepth(): Unit is
+        assertTrue(nestedCode(200) = 0, "two hundred levels are read");
+        assertTrue(nestedCode(201) = 8012, "one level more is refused");
+        assertTrue(nestedCode(1200) = 8012, "and so are values nested far deeper");
+        return nil;
+    end;
+end module body.

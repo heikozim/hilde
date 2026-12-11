@@ -1,0 +1,877 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The rules follow the compiler's lexer one by one.  Where two rules match
+-- at a place the longer text wins, and of two of the same length the rule
+-- the compiler names first.  Each scan function below answers with the kind
+-- and the number of bytes of the one token that begins at a place.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    insertBack,
+    destroyFree,
+    length,
+    nth
+);
+import Standard.Text (
+    equal
+);
+import Standard.SyntaxToken (
+    TokenKind,
+    LeftParen,
+    RightParen,
+    LeftBracket,
+    RightBracket,
+    LeftCurly,
+    RightCurly,
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Percent,
+    Equal,
+    NotEqual,
+    LessThan,
+    LessOrEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    AndKeyword,
+    OrKeyword,
+    NotKeyword,
+    BorrowWrite,
+    BorrowRead,
+    SpanRead,
+    SpanWrite,
+    Reborrow,
+    RefTransform,
+    RefTransformWrite,
+    Question,
+    ModuleKeyword,
+    IsKeyword,
+    BodyKeyword,
+    ImportKeyword,
+    AsKeyword,
+    EndKeyword,
+    ConstantKeyword,
+    TypeKeyword,
+    FunctionKeyword,
+    GenericKeyword,
+    RecordKeyword,
+    UnionKeyword,
+    CaseKeyword,
+    OfKeyword,
+    WhenKeyword,
+    TypeclassKeyword,
+    InstanceKeyword,
+    MethodKeyword,
+    IfKeyword,
+    ThenKeyword,
+    ElseKeyword,
+    ElseIfKeyword,
+    LetKeyword,
+    VarKeyword,
+    WhileKeyword,
+    ForKeyword,
+    DoKeyword,
+    FromKeyword,
+    ToKeyword,
+    BorrowKeyword,
+    ReturnKeyword,
+    SkipKeyword,
+    UniverseFree,
+    UniverseLinear,
+    UniverseType,
+    UniverseRegion,
+    PragmaKeyword,
+    SizeofKeyword,
+    RequiresKeyword,
+    EnsuresKeyword,
+    InvariantKeyword,
+    RaisesKeyword,
+    RaiseKeyword,
+    Semicolon,
+    Comma,
+    Period,
+    Colon,
+    HyphenRight,
+    RightArrow,
+    Assign,
+    Deref,
+    DotDot,
+    Bar,
+    Underscore,
+    RangeStart,
+    StringConstant,
+    TripleStringConstant,
+    NilKeyword,
+    TrueKeyword,
+    FalseKeyword,
+    DecConstant,
+    HexConstant,
+    BinConstant,
+    OctConstant,
+    CharConstant,
+    FloatConstant,
+    Identifier,
+    Embed,
+    Bytes,
+    Template,
+    Query,
+    Execute,
+    Migrations,
+    EndOfFile,
+    Unknown,
+    Whitespace,
+    Newline,
+    Comment,
+    Token,
+    makeToken,
+    sameKind
+);
+
+module body Standard.SyntaxLexer is
+    record TokenList[R: Region]: Linear is
+        items: Buffer[Token[R]];
+        covered: Index;
+        unknown: Index;
+    end;
+
+    -- The kind of the token that begins at a place, and how many bytes it
+    -- has.  A size of 0 says that the rule asked does not match there.
+    record Lexeme: Free is
+        kind: TokenKind;
+        size: Index;
+    end;
+
+    -- The byte at a place, and 0 past the end.  No rule takes the byte 0,
+    -- so a scan that looks ahead stops there by itself.
+    generic [R: Region]
+    function byteAt(source: Span[Nat8, R], place: Index): Nat8 is
+        if place < spanLength(source) then
+            return source[place];
+        end if;
+        return 0;
+    end;
+
+    function isLetter(byte: Nat8): Bool is
+        return ((byte >= 'a') and (byte <= 'z')) or ((byte >= 'A') and (byte <= 'Z'));
+    end;
+
+    function isDecimalDigit(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    function isSign(byte: Nat8): Bool is
+        return (byte = '+') or (byte = '-');
+    end;
+
+    function isBlank(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t');
+    end;
+
+    -- Whether the byte is a digit of the base 16, 2 or 8.
+    function isDigitOf(byte: Nat8, base: Nat8): Bool is
+        if base = 2 then
+            return (byte = '0') or (byte = '1');
+        end if;
+        if base = 8 then
+            return (byte >= '0') and (byte <= '7');
+        end if;
+        if isDecimalDigit(byte) then
+            return true;
+        end if;
+        return ((byte >= 'a') and (byte <= 'f')) or ((byte >= 'A') and (byte <= 'F'));
+    end;
+
+    -- Whether the bytes of word stand in the source from a place on.
+    generic [R: Region]
+    function standsAt(source: Span[Nat8, R], place: Index, word: Span[Nat8, Static]): Bool is
+        let count: Index := spanLength(word);
+        if (place + count) > spanLength(source) then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < count do
+            if source[place + i] /= word[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- Where a decimal constant ends whose first digit stands at a place:
+    -- digits and apostrophes follow the first digit.
+    generic [R: Region]
+    function decimalEnd(source: Span[Nat8, R], place: Index): Index is
+        var at: Index := place + 1;
+        while isDecimalDigit(byteAt(source, at)) or (byteAt(source, at) = '\'') do
+            at := at + 1;
+        end while;
+        return at;
+    end;
+
+    -- The end of a decimal constant with its sign that may begin at a
+    -- place, or the place itself when none begins there.
+    generic [R: Region]
+    function signedDecimalEnd(source: Span[Nat8, R], place: Index): Index is
+        var first: Index := place;
+        if isSign(byteAt(source, first)) then
+            first := first + 1;
+        end if;
+        if isDecimalDigit(byteAt(source, first)) then
+            return decimalEnd(source, first);
+        end if;
+        return place;
+    end;
+
+    -- The bytes of the float constant at a place, 0 when none begins
+    -- there.  The form is a sign, a decimal constant, a period, then a
+    -- decimal constant and an exponent, each of which may be missing.  A
+    -- decimal constant brings a sign of its own, so two signs may stand
+    -- in front and after the letter of the exponent.
+    generic [R: Region]
+    function floatSize(source: Span[Nat8, R], place: Index): Index is
+        var at: Index := place;
+        if isSign(byteAt(source, at)) then
+            at := at + 1;
+        end if;
+        if isSign(byteAt(source, at)) then
+            at := at + 1;
+        end if;
+        if not isDecimalDigit(byteAt(source, at)) then
+            return 0;
+        end if;
+        at := decimalEnd(source, at);
+        if byteAt(source, at) /= '.' then
+            return 0;
+        end if;
+        at := signedDecimalEnd(source, at + 1);
+        let mark: Nat8 := byteAt(source, at);
+        if (mark = 'e') or (mark = 'E') then
+            var after: Index := at + 1;
+            if isSign(byteAt(source, after)) then
+                after := after + 1;
+            end if;
+            let stop: Index := signedDecimalEnd(source, after);
+            if stop > after then
+                at := stop;
+            end if;
+        end if;
+        return at - place;
+    end;
+
+    -- A constant that begins with a digit or a sign: the start of a range,
+    -- a float or a decimal constant, whichever is longest.  The start of a
+    -- range is a decimal constant with the two periods after it; it is
+    -- longer than the float that ends at the first period.
+    generic [R: Region]
+    function scanNumber(source: Span[Nat8, R], place: Index): Lexeme is
+        let float_size: Index := floatSize(source, place);
+        let stop: Index := signedDecimalEnd(source, place);
+        let decimal_size: Index := stop - place;
+        if decimal_size > 0 then
+            if (byteAt(source, stop) = '.') and (byteAt(source, stop + 1) = '.') then
+                return Lexeme(kind => RangeStart(), size => decimal_size + 2);
+            end if;
+        end if;
+        if float_size > 0 then
+            return Lexeme(kind => FloatConstant(), size => float_size);
+        end if;
+        return Lexeme(kind => DecConstant(), size => decimal_size);
+    end;
+
+    -- A constant of the base 16, 2 or 8 after its two leading bytes.
+    generic [R: Region]
+    function scanBased(source: Span[Nat8, R], place: Index, base: Nat8, kind: TokenKind): Lexeme is
+        if not isDigitOf(byteAt(source, place + 2), base) then
+            return Lexeme(kind => Unknown(), size => 1);
+        end if;
+        var at: Index := place + 3;
+        while isDigitOf(byteAt(source, at), base) or (byteAt(source, at) = '\'') do
+            at := at + 1;
+        end while;
+        return Lexeme(kind => kind, size => at - place);
+    end;
+
+    generic [R: Region]
+    function wordOfTwo(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "or") then
+            return OrKeyword();
+        end if;
+        if equal(word, "is") then
+            return IsKeyword();
+        end if;
+        if equal(word, "as") then
+            return AsKeyword();
+        end if;
+        if equal(word, "of") then
+            return OfKeyword();
+        end if;
+        if equal(word, "if") then
+            return IfKeyword();
+        end if;
+        if equal(word, "do") then
+            return DoKeyword();
+        end if;
+        if equal(word, "to") then
+            return ToKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    generic [R: Region]
+    function wordOfThree(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "and") then
+            return AndKeyword();
+        end if;
+        if equal(word, "not") then
+            return NotKeyword();
+        end if;
+        if equal(word, "end") then
+            return EndKeyword();
+        end if;
+        if equal(word, "let") then
+            return LetKeyword();
+        end if;
+        if equal(word, "var") then
+            return VarKeyword();
+        end if;
+        if equal(word, "for") then
+            return ForKeyword();
+        end if;
+        if equal(word, "nil") then
+            return NilKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    generic [R: Region]
+    function wordOfFour(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "Span") then
+            return SpanRead();
+        end if;
+        if equal(word, "body") then
+            return BodyKeyword();
+        end if;
+        if equal(word, "type") then
+            return TypeKeyword();
+        end if;
+        if equal(word, "case") then
+            return CaseKeyword();
+        end if;
+        if equal(word, "when") then
+            return WhenKeyword();
+        end if;
+        if equal(word, "then") then
+            return ThenKeyword();
+        end if;
+        if equal(word, "else") then
+            return ElseKeyword();
+        end if;
+        if equal(word, "from") then
+            return FromKeyword();
+        end if;
+        if equal(word, "skip") then
+            return SkipKeyword();
+        end if;
+        if equal(word, "Free") then
+            return UniverseFree();
+        end if;
+        if equal(word, "Type") then
+            return UniverseType();
+        end if;
+        if equal(word, "true") then
+            return TrueKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    generic [R: Region]
+    function wordOfFive(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "union") then
+            return UnionKeyword();
+        end if;
+        if equal(word, "while") then
+            return WhileKeyword();
+        end if;
+        if equal(word, "raise") then
+            return RaiseKeyword();
+        end if;
+        if equal(word, "false") then
+            return FalseKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    generic [R: Region]
+    function wordOfSix(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "module") then
+            return ModuleKeyword();
+        end if;
+        if equal(word, "import") then
+            return ImportKeyword();
+        end if;
+        if equal(word, "record") then
+            return RecordKeyword();
+        end if;
+        if equal(word, "method") then
+            return MethodKeyword();
+        end if;
+        if equal(word, "borrow") then
+            return BorrowKeyword();
+        end if;
+        if equal(word, "return") then
+            return ReturnKeyword();
+        end if;
+        if equal(word, "Linear") then
+            return UniverseLinear();
+        end if;
+        if equal(word, "Region") then
+            return UniverseRegion();
+        end if;
+        if equal(word, "pragma") then
+            return PragmaKeyword();
+        end if;
+        if equal(word, "sizeof") then
+            return SizeofKeyword();
+        end if;
+        if equal(word, "raises") then
+            return RaisesKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    generic [R: Region]
+    function wordOfMore(word: Span[Nat8, R]): TokenKind is
+        if equal(word, "generic") then
+            return GenericKeyword();
+        end if;
+        if equal(word, "ensures") then
+            return EnsuresKeyword();
+        end if;
+        if equal(word, "constant") then
+            return ConstantKeyword();
+        end if;
+        if equal(word, "function") then
+            return FunctionKeyword();
+        end if;
+        if equal(word, "instance") then
+            return InstanceKeyword();
+        end if;
+        if equal(word, "requires") then
+            return RequiresKeyword();
+        end if;
+        if equal(word, "typeclass") then
+            return TypeclassKeyword();
+        end if;
+        if equal(word, "invariant") then
+            return InvariantKeyword();
+        end if;
+        return Identifier();
+    end;
+
+    -- The kind of a whole word: a keyword when it is one, else a name.
+    generic [R: Region]
+    function wordKind(word: Span[Nat8, R]): TokenKind is
+        let count: Index := spanLength(word);
+        if count = 2 then
+            return wordOfTwo(word);
+        end if;
+        if count = 3 then
+            return wordOfThree(word);
+        end if;
+        if count = 4 then
+            return wordOfFour(word);
+        end if;
+        if count = 5 then
+            return wordOfFive(word);
+        end if;
+        if count = 6 then
+            return wordOfSix(word);
+        end if;
+        if (count >= 7) and (count <= 9) then
+            return wordOfMore(word);
+        end if;
+        return Identifier();
+    end;
+
+    -- A word: a letter, then letters, digits and underscores.  The whole
+    -- word decides, so a name that begins with a keyword stays a name.  Two
+    -- forms are longer than their word: else, blanks and if are one token,
+    -- whatever follows the if, and Span with a bang is the write span.
+    generic [R: Region]
+    function scanWord(source: Span[Nat8, R], place: Index): Lexeme is
+        var stop: Index := place + 1;
+        while isLetter(byteAt(source, stop)) or isDecimalDigit(byteAt(source, stop)) or (byteAt(source, stop) = '_') do
+            stop := stop + 1;
+        end while;
+        let word: Span[Nat8, R] := spanPart(source, place, stop - place);
+        let kind: TokenKind := wordKind(word);
+        if sameKind(kind, ElseKeyword()) then
+            var at: Index := stop;
+            while isBlank(byteAt(source, at)) do
+                at := at + 1;
+            end while;
+            if (at > stop) and standsAt(source, at, "if") then
+                return Lexeme(kind => ElseIfKeyword(), size => (at + 2) - place);
+            end if;
+        end if;
+        if sameKind(kind, SpanRead()) and (byteAt(source, stop) = '!') then
+            return Lexeme(kind => SpanWrite(), size => 5);
+        end if;
+        return Lexeme(kind => kind, size => stop - place);
+    end;
+
+    -- A comment runs from its two hyphens to the end of the line.  The line
+    -- break after it is a token of its own.
+    generic [R: Region]
+    function scanComment(source: Span[Nat8, R], place: Index): Lexeme is
+        let total: Index := spanLength(source);
+        var at: Index := place + 2;
+        while at < total do
+            if (source[at] = '\n') or (source[at] = '\r') then
+                return Lexeme(kind => Comment(), size => at - place);
+            end if;
+            at := at + 1;
+        end while;
+        return Lexeme(kind => Comment(), size => at - place);
+    end;
+
+    -- A string from its quote to the next quote that no backslash stands
+    -- before.  Two backslashes are a pair, so the quote after them ends
+    -- the string.  A string may run over lines.  Without its closing quote
+    -- the rest of the source is Unknown.
+    generic [R: Region]
+    function scanString(source: Span[Nat8, R], place: Index): Lexeme is
+        let total: Index := spanLength(source);
+        var at: Index := place + 1;
+        while at < total do
+            let byte: Nat8 := source[at];
+            if byte = '"' then
+                return Lexeme(kind => StringConstant(), size => (at + 1) - place);
+            end if;
+            if (byte = '\\') and ((byteAt(source, at + 1) = '\\') or (byteAt(source, at + 1) = '"')) then
+                at := at + 2;
+            else
+                at := at + 1;
+            end if;
+        end while;
+        return Lexeme(kind => Unknown(), size => total - place);
+    end;
+
+    -- A triple string from its three quotes to the next three, as it
+    -- stands.  A backslash before three quotes takes them into the string.
+    -- Without its end the rest of the source is Unknown.
+    generic [R: Region]
+    function scanTripleString(source: Span[Nat8, R], place: Index): Lexeme is
+        let total: Index := spanLength(source);
+        var at: Index := place + 3;
+        while at < total do
+            let byte: Nat8 := source[at];
+            if (byte = '"') and standsAt(source, at, "\"\"\"") then
+                return Lexeme(kind => TripleStringConstant(), size => (at + 3) - place);
+            end if;
+            if (byte = '\\') and standsAt(source, at + 1, "\"\"\"") then
+                at := at + 4;
+            else
+                at := at + 1;
+            end if;
+        end while;
+        return Lexeme(kind => Unknown(), size => total - place);
+    end;
+
+    -- A character constant: a printable byte of ASCII but the backslash
+    -- between two apostrophes, or one of five escapes there.
+    generic [R: Region]
+    function scanCharacter(source: Span[Nat8, R], place: Index): Lexeme is
+        let one: Nat8 := byteAt(source, place + 1);
+        if one = '\\' then
+            let two: Nat8 := byteAt(source, place + 2);
+            let escape: Bool := ((two = 'n') or (two = 'r')) or ((two = 't') or (two = '\\')) or (two = '\'');
+            if escape and (byteAt(source, place + 3) = '\'') then
+                return Lexeme(kind => CharConstant(), size => 4);
+            end if;
+            return Lexeme(kind => Unknown(), size => 1);
+        end if;
+        if ((one >= 32) and (one <= 126)) and (byteAt(source, place + 2) = '\'') then
+            return Lexeme(kind => CharConstant(), size => 3);
+        end if;
+        return Lexeme(kind => Unknown(), size => 1);
+    end;
+
+    generic [R: Region]
+    function scanAmpersand(source: Span[Nat8, R], place: Index): Lexeme is
+        let one: Nat8 := byteAt(source, place + 1);
+        if one = '!' then
+            if byteAt(source, place + 2) = '(' then
+                return Lexeme(kind => RefTransformWrite(), size => 3);
+            end if;
+            return Lexeme(kind => BorrowWrite(), size => 2);
+        end if;
+        if one = '(' then
+            return Lexeme(kind => RefTransform(), size => 2);
+        end if;
+        if one = '~' then
+            return Lexeme(kind => Reborrow(), size => 2);
+        end if;
+        return Lexeme(kind => BorrowRead(), size => 1);
+    end;
+
+    -- The intrinsics begin with an at sign.  None is the beginning of
+    -- another, so the first that stands there is the token.
+    generic [R: Region]
+    function scanIntrinsic(source: Span[Nat8, R], place: Index): Lexeme is
+        if standsAt(source, place, "@embed") then
+            return Lexeme(kind => Embed(), size => 6);
+        end if;
+        if standsAt(source, place, "@bytes") then
+            return Lexeme(kind => Bytes(), size => 6);
+        end if;
+        if standsAt(source, place, "@template") then
+            return Lexeme(kind => Template(), size => 9);
+        end if;
+        if standsAt(source, place, "@query") then
+            return Lexeme(kind => Query(), size => 6);
+        end if;
+        if standsAt(source, place, "@execute") then
+            return Lexeme(kind => Execute(), size => 8);
+        end if;
+        if standsAt(source, place, "@migrations") then
+            return Lexeme(kind => Migrations(), size => 11);
+        end if;
+        return Lexeme(kind => Unknown(), size => 1);
+    end;
+
+    -- A token of one byte, or of two when the byte after it is second.
+    generic [R: Region]
+    function oneOrTwo(source: Span[Nat8, R], place: Index, second: Nat8, two: TokenKind, one: TokenKind): Lexeme is
+        if byteAt(source, place + 1) = second then
+            return Lexeme(kind => two, size => 2);
+        end if;
+        return Lexeme(kind => one, size => 1);
+    end;
+
+    -- What begins with a plus or a minus: a comment, a constant with its
+    -- sign, the arrow of a pointer or the operator.
+    generic [R: Region]
+    function scanSign(source: Span[Nat8, R], place: Index): Lexeme is
+        let byte: Nat8 := source[place];
+        let one: Nat8 := byteAt(source, place + 1);
+        if (byte = '-') and (one = '-') then
+            return scanComment(source, place);
+        end if;
+        let number: Lexeme := scanNumber(source, place);
+        if number.size > 0 then
+            return number;
+        end if;
+        if byte = '+' then
+            return Lexeme(kind => Plus(), size => 1);
+        end if;
+        if one = '>' then
+            return Lexeme(kind => HyphenRight(), size => 2);
+        end if;
+        return Lexeme(kind => Minus(), size => 1);
+    end;
+
+    -- The punctuation that is not a bracket.
+    generic [R: Region]
+    function scanSymbol(source: Span[Nat8, R], place: Index): Lexeme is
+        let byte: Nat8 := source[place];
+        if byte = ';' then
+            return Lexeme(kind => Semicolon(), size => 1);
+        end if;
+        if byte = ',' then
+            return Lexeme(kind => Comma(), size => 1);
+        end if;
+        if byte = '.' then
+            return oneOrTwo(source, place, '.', DotDot(), Period());
+        end if;
+        if byte = ':' then
+            return oneOrTwo(source, place, '=', Assign(), Colon());
+        end if;
+        if byte = '=' then
+            return oneOrTwo(source, place, '>', RightArrow(), Equal());
+        end if;
+        if byte = '/' then
+            return oneOrTwo(source, place, '=', NotEqual(), Divide());
+        end if;
+        if byte = '<' then
+            return oneOrTwo(source, place, '=', LessOrEqual(), LessThan());
+        end if;
+        if byte = '>' then
+            return oneOrTwo(source, place, '=', GreaterOrEqual(), GreaterThan());
+        end if;
+        if byte = '*' then
+            return Lexeme(kind => Multiply(), size => 1);
+        end if;
+        if byte = '%' then
+            return Lexeme(kind => Percent(), size => 1);
+        end if;
+        if byte = '|' then
+            return Lexeme(kind => Bar(), size => 1);
+        end if;
+        if byte = '_' then
+            return Lexeme(kind => Underscore(), size => 1);
+        end if;
+        if byte = '!' then
+            return Lexeme(kind => Deref(), size => 1);
+        end if;
+        if byte = '?' then
+            return Lexeme(kind => Question(), size => 1);
+        end if;
+        if byte = '&' then
+            return scanAmpersand(source, place);
+        end if;
+        if byte = '@' then
+            return scanIntrinsic(source, place);
+        end if;
+        return Lexeme(kind => Unknown(), size => 1);
+    end;
+
+    generic [R: Region]
+    function scanBracket(source: Span[Nat8, R], place: Index): Lexeme is
+        let byte: Nat8 := source[place];
+        if byte = '(' then
+            return Lexeme(kind => LeftParen(), size => 1);
+        end if;
+        if byte = ')' then
+            return Lexeme(kind => RightParen(), size => 1);
+        end if;
+        if byte = '[' then
+            return Lexeme(kind => LeftBracket(), size => 1);
+        end if;
+        if byte = ']' then
+            return Lexeme(kind => RightBracket(), size => 1);
+        end if;
+        if byte = '{' then
+            return Lexeme(kind => LeftCurly(), size => 1);
+        end if;
+        return Lexeme(kind => RightCurly(), size => 1);
+    end;
+
+    -- White space is a run of blanks and tabs.  A line break is a line
+    -- feed, alone or after a carriage return; a carriage return alone
+    -- begins no token.
+    generic [R: Region]
+    function scanSpace(source: Span[Nat8, R], place: Index): Lexeme is
+        let byte: Nat8 := source[place];
+        if byte = '\n' then
+            return Lexeme(kind => Newline(), size => 1);
+        end if;
+        if byte = '\r' then
+            if byteAt(source, place + 1) = '\n' then
+                return Lexeme(kind => Newline(), size => 2);
+            end if;
+            return Lexeme(kind => Unknown(), size => 1);
+        end if;
+        var at: Index := place + 1;
+        while isBlank(byteAt(source, at)) do
+            at := at + 1;
+        end while;
+        return Lexeme(kind => Whitespace(), size => at - place);
+    end;
+
+    -- The token that begins at a place inside the source.
+    generic [R: Region]
+    function scan(source: Span[Nat8, R], place: Index): Lexeme is
+        let byte: Nat8 := source[place];
+        if isBlank(byte) or (byte = '\n') or (byte = '\r') then
+            return scanSpace(source, place);
+        end if;
+        if isLetter(byte) then
+            return scanWord(source, place);
+        end if;
+        if isDecimalDigit(byte) then
+            return scanNumber(source, place);
+        end if;
+        if isSign(byte) then
+            return scanSign(source, place);
+        end if;
+        if ((byte = '(') or (byte = ')')) or ((byte = '[') or (byte = ']')) or ((byte = '{') or (byte = '}')) then
+            return scanBracket(source, place);
+        end if;
+        if byte = '"' then
+            if standsAt(source, place, "\"\"\"") then
+                return scanTripleString(source, place);
+            end if;
+            return scanString(source, place);
+        end if;
+        if byte = '\'' then
+            return scanCharacter(source, place);
+        end if;
+        if byte = '#' then
+            let base: Nat8 := byteAt(source, place + 1);
+            if base = 'x' then
+                return scanBased(source, place, 16, HexConstant());
+            end if;
+            if base = 'b' then
+                return scanBased(source, place, 2, BinConstant());
+            end if;
+            if base = 'o' then
+                return scanBased(source, place, 8, OctConstant());
+            end if;
+            return Lexeme(kind => Unknown(), size => 1);
+        end if;
+        return scanSymbol(source, place);
+    end;
+
+    generic [R: Region]
+    function lexSource(source: Span[Nat8, R]): TokenList[R] is
+        let total: Index := spanLength(source);
+        var items: Buffer[Token[R]] := allocateEmpty();
+        var place: Index := 0;
+        var unknown: Index := 0;
+        while place < total do
+            let lexeme: Lexeme := scan(source, place);
+            -- A token has at least one byte and ends inside the source, so
+            -- the loop ends and no token reaches past the end.
+            var size: Index := lexeme.size;
+            if size = 0 then
+                size := 1;
+            end if;
+            if size > (total - place) then
+                size := total - place;
+            end if;
+            if sameKind(lexeme.kind, Unknown()) then
+                unknown := unknown + 1;
+            end if;
+            insertBack(&!items, makeToken(lexeme.kind, spanPart(source, place, size), place));
+            place := place + size;
+        end while;
+        insertBack(&!items, makeToken(EndOfFile(), spanPart(source, total, 0), total));
+        return TokenList(items => items, covered => place, unknown => unknown);
+    end;
+
+    generic [R: Region, Q: Region]
+    function tokenCount(tokens: &[TokenList[R], Q]): Index is
+        return length(&(tokens->items));
+    end;
+
+    generic [R: Region, Q: Region]
+    function tokenAt(tokens: &[TokenList[R], Q], place: Index): Token[R] is
+        return nth(&(tokens->items), place);
+    end;
+
+    generic [R: Region, Q: Region]
+    function coveredBytes(tokens: &[TokenList[R], Q]): Index is
+        return tokens->covered;
+    end;
+
+    generic [R: Region, Q: Region]
+    function unknownCount(tokens: &[TokenList[R], Q]): Index is
+        return tokens->unknown;
+    end;
+
+    generic [R: Region]
+    function destroyTokens(tokens: TokenList[R]): Unit is
+        let { items: Buffer[Token[R]], covered as sum: Index, unknown as bad: Index } := tokens;
+        destroyFree(items);
+        return nil;
+    end;
+end module body.

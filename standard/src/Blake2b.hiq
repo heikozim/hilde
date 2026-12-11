@@ -1,0 +1,256 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- BLAKE2b after RFC 7693.  Hilde has no shift operators, so a rotation to
+-- the right by n bits is a division by 2^n joined by an or with a
+-- multiplication by 2^(64 - n) modulo 2^64.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length,
+    nth,
+    storeNth,
+    insertBack
+);
+
+module body Standard.Blake2b is
+    constant two_to1: Nat64 := 2;
+    constant two_to8: Nat64 := 256;
+    constant two_to16: Nat64 := 65536;
+    constant two_to24: Nat64 := 16777216;
+    constant two_to32: Nat64 := 4294967296;
+    constant two_to40: Nat64 := 1099511627776;
+    constant two_to48: Nat64 := 281474976710656;
+    constant two_to63: Nat64 := 9223372036854775808;
+
+    -- The words the state starts from, those of SHA-512.
+    function initialWord(i: Index): Nat64 is
+        if i = 0 then
+            return 7640891576956012808;
+        else if i = 1 then
+            return 13503953896175478587;
+        else if i = 2 then
+            return 4354685564936845355;
+        else if i = 3 then
+            return 11912009170470909681;
+        else if i = 4 then
+            return 5840696475078001361;
+        else if i = 5 then
+            return 11170449401992604703;
+        else if i = 6 then
+            return 2270897969802886507;
+        end if;
+        return 6620516959819538809;
+    end;
+
+    -- The order the sixteen words of a block are taken in, a row of
+    -- sixteen hexadecimal figures for each of the twelve rounds.
+    function schedule(): Span[Nat8, Static] is
+        return "0123456789abcdefea489fd61c02b753b8c052fdae3671947931dcbe265a40f8905724afe1bc683d2c6a0b834d75fe19c51fed4a0763928bdb7ec13950f4862a6fe9b308c2d714a5a2847615fb9e3cd00123456789abcdefea489fd61c02b753";
+    end;
+
+    -- The word of a block the round takes at a place.
+    function scheduled(round: Index, place: Index): Index is
+        let table: Span[Nat8, Static] := schedule();
+        let figure: Nat8 := table[(round * 16) + place];
+        if figure >= 'a' then
+            return indexOf(figure - 'a') + 10;
+        end if;
+        return indexOf(figure - '0');
+    end;
+
+    function indexOf(byte: Nat8): Index is
+        case toIndex(byte) of
+            when Some(value as found: Index) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function wideOf(byte: Nat8): Nat64 is
+        case toNat64(byte) of
+            when Some(value as found: Nat64) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function wideIndex(count: Index): Nat64 is
+        case toNat64(count) of
+            when Some(value as found: Nat64) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- x rotated to the right by as many bits as down = 2^n says; up is
+    -- 2^(64 - n).
+    function rotate(x: Nat64, down: Nat64, up: Nat64): Nat64 is
+        return bitwiseOr(x / down, modularMultiply(x, up));
+    end;
+
+    -- The mixing of RFC 7693, section 3.1, over four words of v and two
+    -- words of the block.
+    generic [V: Region]
+    function mix(v: &![Buffer[Nat64], V], a: Index, b: Index, c: Index, d: Index, x: Nat64, y: Nat64): Unit is
+        let old_a: Nat64 := nth(&~v, a);
+        let old_b: Nat64 := nth(&~v, b);
+        let old_c: Nat64 := nth(&~v, c);
+        let old_d: Nat64 := nth(&~v, d);
+        var va: Nat64 := modularAdd(modularAdd(old_a, old_b), x);
+        var vd: Nat64 := rotate(bitwiseXor(old_d, va), two_to32, two_to32);
+        var vc: Nat64 := modularAdd(old_c, vd);
+        var vb: Nat64 := rotate(bitwiseXor(old_b, vc), two_to24, two_to40);
+        va := modularAdd(modularAdd(va, vb), y);
+        vd := rotate(bitwiseXor(vd, va), two_to16, two_to48);
+        vc := modularAdd(vc, vd);
+        vb := rotate(bitwiseXor(vb, vc), two_to63, two_to1);
+        storeNth(&~v, a, va);
+        storeNth(&~v, b, vb);
+        storeNth(&~v, c, vc);
+        storeNth(&~v, d, vd);
+        return nil;
+    end;
+
+    -- The compression of RFC 7693, section 3.2: the block m into the
+    -- state h, counted bytes so far, last for the last block.
+    generic [H: Region, M: Region, V: Region]
+    function compress(h: &![Buffer[Nat64], H], m: &[Buffer[Nat64], M], v: &![Buffer[Nat64], V], counted: Nat64,
+        last: Bool): Unit is
+        var i: Index := 0;
+        while i < 8 do
+            let word: Nat64 := nth(&~h, i);
+            storeNth(&~v, i, word);
+            storeNth(&~v, i + 8, initialWord(i));
+            i := i + 1;
+        end while;
+        let low: Nat64 := nth(&~v, 12);
+        storeNth(&~v, 12, bitwiseXor(low, counted));
+        if last then
+            let flag: Nat64 := nth(&~v, 14);
+            storeNth(&~v, 14, bitwiseNot(flag));
+        end if;
+        var round: Index := 0;
+        while round < 12 do
+            mix(&~v, 0, 4, 8, 12, nth(m, scheduled(round, 0)), nth(m, scheduled(round, 1)));
+            mix(&~v, 1, 5, 9, 13, nth(m, scheduled(round, 2)), nth(m, scheduled(round, 3)));
+            mix(&~v, 2, 6, 10, 14, nth(m, scheduled(round, 4)), nth(m, scheduled(round, 5)));
+            mix(&~v, 3, 7, 11, 15, nth(m, scheduled(round, 6)), nth(m, scheduled(round, 7)));
+            mix(&~v, 0, 5, 10, 15, nth(m, scheduled(round, 8)), nth(m, scheduled(round, 9)));
+            mix(&~v, 1, 6, 11, 12, nth(m, scheduled(round, 10)), nth(m, scheduled(round, 11)));
+            mix(&~v, 2, 7, 8, 13, nth(m, scheduled(round, 12)), nth(m, scheduled(round, 13)));
+            mix(&~v, 3, 4, 9, 14, nth(m, scheduled(round, 14)), nth(m, scheduled(round, 15)));
+            round := round + 1;
+        end while;
+        i := 0;
+        while i < 8 do
+            let before: Nat64 := nth(&~h, i);
+            let left: Nat64 := nth(&~v, i);
+            let right: Nat64 := nth(&~v, i + 8);
+            storeNth(&~h, i, bitwiseXor(before, bitwiseXor(left, right)));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The sixteen little-endian words of the block of bytes at start, the
+    -- bytes past the end taken as zero.
+    generic [D: Region, M: Region]
+    function loadBlock(bytes: Span[Nat8, D], start: Index, m: &![Buffer[Nat64], M]): Unit is
+        var word: Index := 0;
+        while word < 16 do
+            var value: Nat64 := 0;
+            var j: Index := 8;
+            while j > 0 do
+                j := j - 1;
+                let at: Index := start + (word * 8) + j;
+                var byte: Nat8 := 0;
+                if at < spanLength(bytes) then
+                    byte := bytes[at];
+                end if;
+                value := modularAdd(modularMultiply(value, two_to8), wideOf(byte));
+            end while;
+            storeNth(&~m, word, value);
+            word := word + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [D: Region, O: Region]
+    function appendBlake2b(bytes: Span[Nat8, D], size: Index, out: &![Buffer[Nat8], O]): Unit is
+        var h: Buffer[Nat64] := allocateEmpty();
+        var m: Buffer[Nat64] := allocateEmpty();
+        var v: Buffer[Nat64] := allocateEmpty();
+        let zero: Nat64 := 0;
+        let parameters: Nat64 := 16842752;
+        var i: Index := 0;
+        while i < 16 do
+            if i < 8 then
+                insertBack(&!h, initialWord(i));
+            end if;
+            insertBack(&!m, zero);
+            insertBack(&!v, zero);
+            i := i + 1;
+        end while;
+        let first: Nat64 := nth(&h, 0);
+        storeNth(&!h, 0, bitwiseXor(first, modularAdd(parameters, wideIndex(size))));
+        let total: Index := spanLength(bytes);
+        var start: Index := 0;
+        while (total - start) > 128 do
+            loadBlock(bytes, start, &!m);
+            start := start + 128;
+            compress(&!h, &m, &!v, wideIndex(start), false);
+        end while;
+        loadBlock(bytes, start, &!m);
+        compress(&!h, &m, &!v, wideIndex(total), true);
+        var k: Index := 0;
+        while k < size do
+            var word: Nat64 := nth(&h, k / 8);
+            var shift: Index := k % 8;
+            while shift > 0 do
+                word := word / two_to8;
+                shift := shift - 1;
+            end while;
+            insertBack(&~out, narrowByte(word % two_to8));
+            k := k + 1;
+        end while;
+        destroyFree(h);
+        destroyFree(m);
+        destroyFree(v);
+        return nil;
+    end;
+
+    function narrowByte(word: Nat64): Nat8 is
+        case toNat8(word) of
+            when Some(value as found: Nat8) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    generic [D: Region, O: Region]
+    function appendBlake2bHex(bytes: Span[Nat8, D], size: Index, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789abcdef";
+        var digest: Buffer[Nat8] := allocateEmpty();
+        appendBlake2b(bytes, size, &!digest);
+        var i: Index := 0;
+        while i < length(&digest) do
+            let byte: Nat8 := nth(&digest, i);
+            insertBack(&~out, figures[indexOf(byte / 16)]);
+            insertBack(&~out, figures[indexOf(byte % 16)]);
+            i := i + 1;
+        end while;
+        destroyFree(digest);
+        return nil;
+    end;
+end module body.

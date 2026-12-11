@@ -1,0 +1,5082 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- Four parts, in the order they run: a reader that splits a text into
+-- what stands as it is, values and tags; a reader of values and tags
+-- over their tokens; the resolving of extends, block, include and
+-- macro into one list of parts; and the following of the HTML around a
+-- value.  A fault is kept once, the first one found; after it every
+-- loop comes to its end and every reader gives up where it is entered.
+-- Where the compiler reads the later of two things first, they are read
+-- here in that order too, so the first fault is the same one.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insertBack,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.Text (
+    substring,
+    equal
+);
+import Standard.Interner (
+    Interner,
+    makeInterner,
+    destroyInterner,
+    intern,
+    find,
+    nameOf
+);
+
+module body Standard.SyntaxTemplate is
+    ---
+    --- The numbers
+    ---
+
+    -- A cell has eleven entries: its kind, a text, five numbers, the
+    -- cell after it in its list, and the file, the line and the column
+    -- it stands at.
+    constant cell_width: Index := 11;
+    constant f_text: Index := 1;
+    constant f_a: Index := 2;
+    constant f_b: Index := 3;
+    constant f_c: Index := 4;
+    constant f_d: Index := 5;
+    constant f_e: Index := 6;
+    constant f_next: Index := 7;
+    constant f_file: Index := 8;
+    constant f_line: Index := 9;
+    constant f_column: Index := 10;
+
+    -- The kinds of a value.
+    constant e_path: Index := 1;
+    constant e_str: Index := 2;
+    constant e_int: Index := 3;
+    constant e_bool: Index := 4;
+    constant e_none: Index := 5;
+    constant e_filter: Index := 6;
+    constant e_not: Index := 7;
+    constant e_and: Index := 8;
+    constant e_or: Index := 9;
+    constant e_cmp: Index := 10;
+    constant e_test: Index := 11;
+    constant e_call: Index := 12;
+    constant e_concat: Index := 13;
+    constant e_arith: Index := 14;
+    constant e_in: Index := 15;
+    constant e_cond: Index := 16;
+    constant e_trans: Index := 17;
+
+    -- The kinds of a part.
+    constant n_text: Index := 30;
+    constant n_out: Index := 31;
+    constant n_if: Index := 32;
+    constant n_for: Index := 33;
+    constant n_set: Index := 34;
+    constant n_set_block: Index := 35;
+    constant n_with: Index := 36;
+    constant n_filter_block: Index := 37;
+    constant n_call_block: Index := 38;
+    constant n_import_as: Index := 39;
+    constant n_block: Index := 40;
+    constant n_extends: Index := 41;
+    constant n_include: Index := 42;
+    constant n_macro: Index := 43;
+    constant n_from_import: Index := 44;
+    constant n_scope: Index := 45;
+    constant n_included: Index := 46;
+    constant n_catalog: Index := 47;
+
+    -- The kinds of the other cells: a list, one of its items, a branch
+    -- of an if, a value under a name, a filter with its values, a
+    -- parameter of a macro, what a block is defined as, and the
+    -- definitions of one name.
+    constant k_list: Index := 60;
+    constant k_item: Index := 61;
+    constant k_branch: Index := 62;
+    constant k_named: Index := 63;
+    constant k_filter: Index := 64;
+    constant k_param: Index := 65;
+    constant k_block_def: Index := 66;
+    constant k_override: Index := 67;
+
+    -- The kinds of a piece of a text and of a token.
+    constant c_text: Index := 1;
+    constant c_var: Index := 2;
+    constant c_block: Index := 3;
+    constant chunk_width: Index := 4;
+    constant t_name: Index := 1;
+    constant t_string: Index := 2;
+    constant t_int: Index := 3;
+    constant t_op: Index := 4;
+
+    -- A macro has eight entries: its key, its parameters, its parts, the
+    -- file, the line and the column it is defined at, whether it was
+    -- imported, and the name its import gave its file.
+    constant macro_width: Index := 8;
+
+    -- How deep values and tags may be nested.
+    constant deepest: Index := 100;
+
+    -- The number of a fault that is the reader's own.
+    constant internal_code: Index := 9999;
+
+    -- The bytes that are written with a number.
+    constant single_quote: Nat8 := 39;
+    constant double_quote: Nat8 := 34;
+    constant backslash: Nat8 := 92;
+
+    ---
+    --- What is read
+    ---
+
+    -- file_rows has three entries for a file: its name, where its bytes
+    -- begin and how many they are.  loaded has two for a file that was
+    -- read: its name and the list of its parts.  defined has four for a
+    -- block a template defines over one it extends: its name and the
+    -- file, the line and the column of the definition.  spaces has two
+    -- for an import with a name: the name and the file.
+    record Reader: Linear is
+        words: Interner;
+        file_bytes: Buffer[Nat8];
+        file_rows: Buffer[Index];
+        cells: Buffer[Index];
+        chunks: Buffer[Index];
+        lines: Buffer[Index];
+        tokens: Buffer[Index];
+        loaded: Buffer[Index];
+        macros: Buffer[Index];
+        used: Buffer[Index];
+        defined: Buffer[Index];
+        spaces: Buffer[Index];
+        stack: Buffer[Index];
+        place_bytes: Buffer[Nat8];
+        cursor: Index;
+        chunk_cursor: Index;
+        lex_file: Index;
+        at_file: Index;
+        at_line: Index;
+        at_column: Index;
+        stop_word: Index;
+        stop_arg: Index;
+        stop_line: Index;
+        stop_column: Index;
+        depth: Index;
+        trim_blocks: Bool;
+        lstrip_blocks: Bool;
+        root: Index;
+        code: Index;
+        fault_line: Index;
+        fault_column: Index;
+        -- The file of the fault, as the number of its name, and its text
+        -- as the compiler words it.  saying is true while the fault just
+        -- kept is being worded.
+        fault_file: Index;
+        said: Buffer[Nat8];
+        saying: Bool;
+    end;
+
+    -- Where something stands: the file, as the number of its name, the
+    -- line counted from 1 and the column counted from 0.
+    record Pos: Free is
+        file: Index;
+        line: Index;
+        column: Index;
+    end;
+
+    generic [R: Region]
+    function wordsRead(r: &[Reader, R]): &[Interner, R] is
+        return &(r->words);
+    end;
+
+    generic [R: Region]
+    function wordsMut(r: &![Reader, R]): &![Interner, R] is
+        return &!(r->words);
+    end;
+
+    generic [R: Region]
+    function fileBytesRead(r: &[Reader, R]): &[Buffer[Nat8], R] is
+        return &(r->file_bytes);
+    end;
+
+    generic [R: Region]
+    function fileBytesMut(r: &![Reader, R]): &![Buffer[Nat8], R] is
+        return &!(r->file_bytes);
+    end;
+
+    generic [R: Region]
+    function fileRowsRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->file_rows);
+    end;
+
+    generic [R: Region]
+    function fileRowsMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->file_rows);
+    end;
+
+    generic [R: Region]
+    function cellsRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->cells);
+    end;
+
+    generic [R: Region]
+    function cellsMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->cells);
+    end;
+
+    generic [R: Region]
+    function chunksRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->chunks);
+    end;
+
+    generic [R: Region]
+    function chunksMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->chunks);
+    end;
+
+    generic [R: Region]
+    function linesRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->lines);
+    end;
+
+    generic [R: Region]
+    function linesMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->lines);
+    end;
+
+    generic [R: Region]
+    function tokensRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->tokens);
+    end;
+
+    generic [R: Region]
+    function tokensMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->tokens);
+    end;
+
+    generic [R: Region]
+    function loadedRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->loaded);
+    end;
+
+    generic [R: Region]
+    function loadedMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->loaded);
+    end;
+
+    generic [R: Region]
+    function macrosRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->macros);
+    end;
+
+    generic [R: Region]
+    function macrosMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->macros);
+    end;
+
+    generic [R: Region]
+    function usedRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->used);
+    end;
+
+    generic [R: Region]
+    function usedMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->used);
+    end;
+
+    generic [R: Region]
+    function definedRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->defined);
+    end;
+
+    generic [R: Region]
+    function definedMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->defined);
+    end;
+
+    generic [R: Region]
+    function spacesRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->spaces);
+    end;
+
+    generic [R: Region]
+    function spacesMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->spaces);
+    end;
+
+    generic [R: Region]
+    function stackRead(r: &[Reader, R]): &[Buffer[Index], R] is
+        return &(r->stack);
+    end;
+
+    generic [R: Region]
+    function stackMut(r: &![Reader, R]): &![Buffer[Index], R] is
+        return &!(r->stack);
+    end;
+
+    -- Takes every entry out of a buffer.
+    generic [B: Region]
+    function emptyIndexes(buffer: &![Buffer[Index], B]): Unit is
+        while bufferLength(&buffer) > 0 do
+            ignore(removeLast(&~buffer));
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function hasFailed(r: &[Reader, R]): Bool is
+        return r->code /= 0;
+    end;
+
+    generic [R: Region]
+    function saidMut(r: &![Reader, R]): &![Buffer[Nat8], R] is
+        return &!(r->said);
+    end;
+
+    -- Adds a piece to the text of the fault just kept; a fault that was
+    -- not kept says nothing.
+    generic [R: Region, T: Region]
+    function sayOn(r: &![Reader, R], piece: Span[Nat8, T]): Unit is
+        if r->saying then
+            appendSpan(saidMut(&~r), piece);
+        end if;
+        return nil;
+    end;
+
+    -- Adds the bytes of a word to the text of the fault just kept.
+    generic [R: Region]
+    function sayWord(r: &![Reader, R], word: Index): Unit is
+        var copied: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copied, wordOf(&r, word));
+        sayOn(&~r, wholeSpan(&copied));
+        destroyFree(copied);
+        return nil;
+    end;
+
+    -- Keeps a fault at a place, when none is kept yet.
+    generic [R: Region]
+    function refuse(r: &![Reader, R], code: Index, pos: Pos): Unit is
+        if r->code = 0 then
+            r->code := code;
+            r->fault_line := pos.line;
+            r->fault_column := pos.column;
+            r->fault_file := pos.file;
+            appendSpan(saidMut(&~r), templateText(code));
+            r->saying := true;
+        else
+            r->saying := false;
+        end if;
+        return nil;
+    end;
+
+    -- Keeps a fault of the reader's own, which has no place.
+    generic [R: Region]
+    function refuseInternal(r: &![Reader, R]): Unit is
+        r->saying := false;
+        if r->code = 0 then
+            r->code := internal_code;
+            r->fault_line := 0;
+            r->fault_column := 0;
+            r->fault_file := 0;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Texts
+    ---
+
+    -- The number of a text, the same for the same bytes, and 0 for the
+    -- text without bytes.
+    generic [R: Region, T: Region]
+    function keep(r: &![Reader, R], text: Span[Nat8, T]): Index is
+        if spanLength(text) = 0 then
+            return 0;
+        end if;
+        return intern(wordsMut(&~r), text) + 1;
+    end;
+
+    -- The bytes of a text by its number.
+    generic [R: Region]
+    function wordOf(r: &[Reader, R], id: Index): Span[Nat8, R] is
+        if id = 0 then
+            return substring(wholeSpan(fileBytesRead(r)), 0, 0);
+        end if;
+        return nameOf(wordsRead(r), id - 1);
+    end;
+
+    -- Whether a text is the one written here.
+    generic [R: Region]
+    function wordIs(r: &[Reader, R], id: Index, text: Span[Nat8, Static]): Bool is
+        return equal(wordOf(r, id), text);
+    end;
+
+    -- The number of a text that is kept already, plus one; 0 for one
+    -- that is not.
+    generic [R: Region, T: Region]
+    function knownWord(r: &[Reader, R], text: Span[Nat8, T]): Index is
+        if spanLength(text) = 0 then
+            return 1;
+        end if;
+        case find(wordsRead(r), text) of
+            when Some(value as found: Index) do
+                return found + 2;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- A text with a byte after it.
+    generic [R: Region]
+    function wordWith(r: &![Reader, R], id: Index, byte: Nat8): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, wordOf(&r, id));
+        insertBack(&!text, byte);
+        let made: Index := keep(&~r, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    function lowerByte(byte: Nat8): Nat8 is
+        if (byte >= 'A') and (byte <= 'Z') then
+            return byte + 32;
+        end if;
+        return byte;
+    end;
+
+    -- White space as the reader of a template counts it.
+    function isSpace(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t') or (byte = '\n') or (byte = '\r') or (byte = 11) or (byte = 12);
+    end;
+
+    -- White space as it is cut from the two ends of a tag.
+    function isTrimmed(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t') or (byte = '\n') or (byte = '\r') or (byte = 12);
+    end;
+
+    function isLetter(byte: Nat8): Bool is
+        return ((byte >= 'a') and (byte <= 'z')) or ((byte >= 'A') and (byte <= 'Z'));
+    end;
+
+    function isDigit(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    function isNameStart(byte: Nat8): Bool is
+        return isLetter(byte) or (byte = '_');
+    end;
+
+    function isNameByte(byte: Nat8): Bool is
+        return isNameStart(byte) or isDigit(byte);
+    end;
+
+    -- Whether a word stands in a text at an offset, before a limit.
+    generic [S: Region]
+    function startsAt(text: Span[Nat8, S], limit: Index, offset: Index, word: Span[Nat8, Static]): Bool is
+        let size: Index := spanLength(word);
+        if (offset + size) > limit then
+            return false;
+        end if;
+        var k: Index := 0;
+        while k < size do
+            if text[offset + k] /= word[k] then
+                return false;
+            end if;
+            k := k + 1;
+        end while;
+        return true;
+    end;
+
+    -- Whether a word is one of the words of a list, which one blank each
+    -- sets apart.
+    generic [A: Region]
+    function inWords(word: Span[Nat8, A], list: Span[Nat8, Static]): Bool is
+        let size: Index := spanLength(word);
+        let total: Index := spanLength(list);
+        var start: Index := 0;
+        while start < total do
+            var stop: Index := start;
+            while (stop < total) and (list[stop] /= ' ') do
+                stop := stop + 1;
+            end while;
+            if ((stop - start) = size) and (size > 0) then
+                var same: Bool := true;
+                var i: Index := 0;
+                while same and (i < size) do
+                    same := word[i] = list[start + i];
+                    i := i + 1;
+                end while;
+                if same then
+                    return true;
+                end if;
+            end if;
+            start := stop + 1;
+        end while;
+        return false;
+    end;
+
+    -- Whether a text holds another.
+    generic [A: Region]
+    function holdsWord(text: Span[Nat8, A], word: Span[Nat8, Static]): Bool is
+        let size: Index := spanLength(text);
+        let wanted: Index := spanLength(word);
+        var i: Index := 0;
+        while (i + wanted) <= size do
+            if startsAt(text, size, i, word) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    ---
+    --- Cells
+    ---
+
+    generic [R: Region]
+    function newCell(r: &![Reader, R], kind: Index, pos: Pos): Index is
+        let cell: Index := bufferLength(cellsRead(&r)) / cell_width;
+        insertBack(cellsMut(&~r), kind);
+        var k: Index := 1;
+        while k < f_file do
+            insertBack(cellsMut(&~r), 0);
+            k := k + 1;
+        end while;
+        insertBack(cellsMut(&~r), pos.file);
+        insertBack(cellsMut(&~r), pos.line);
+        insertBack(cellsMut(&~r), pos.column);
+        return cell;
+    end;
+
+    generic [R: Region]
+    function entry(r: &[Reader, R], cell: Index, slot: Index): Index is
+        return nth(cellsRead(r), (cell * cell_width) + slot);
+    end;
+
+    generic [R: Region]
+    function setEntry(r: &![Reader, R], cell: Index, slot: Index, value: Index): Unit is
+        storeNth(cellsMut(&~r), (cell * cell_width) + slot, value);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function kindAt(r: &[Reader, R], cell: Index): Index is
+        return nth(cellsRead(r), cell * cell_width);
+    end;
+
+    generic [R: Region]
+    function posOf(r: &[Reader, R], cell: Index): Pos is
+        return Pos(file => entry(r, cell, f_file), line => entry(r, cell, f_line), column => entry(r, cell, f_column));
+    end;
+
+    function noPos(): Pos is
+        return Pos(file => 0, line => 0, column => 0);
+    end;
+
+    function samePos(left: Pos, right: Pos): Bool is
+        return (left.file = right.file) and (left.line = right.line) and (left.column = right.column);
+    end;
+
+    -- The place the tokens being read stand at.
+    generic [R: Region]
+    function atPos(r: &[Reader, R]): Pos is
+        return Pos(file => r->at_file, line => r->at_line, column => r->at_column);
+    end;
+
+    -- A cell with a text.
+    generic [R: Region]
+    function textCell(r: &![Reader, R], kind: Index, pos: Pos, text: Index): Index is
+        let cell: Index := newCell(&~r, kind, pos);
+        setEntry(&~r, cell, f_text, text);
+        return cell;
+    end;
+
+    -- A cell with two numbers.
+    generic [R: Region]
+    function pairCell(r: &![Reader, R], kind: Index, pos: Pos, a: Index, b: Index): Index is
+        let cell: Index := newCell(&~r, kind, pos);
+        setEntry(&~r, cell, f_a, a);
+        setEntry(&~r, cell, f_b, b);
+        return cell;
+    end;
+
+    -- A list without items.  Its entries are its first item, its last
+    -- one and how many it has.
+    generic [R: Region]
+    function newList(r: &![Reader, R]): Index is
+        return newCell(&~r, k_list, noPos());
+    end;
+
+    -- Puts an item at the end of a list: a cell, a text, or both.
+    generic [R: Region]
+    function listPut(r: &![Reader, R], list: Index, value: Index, text: Index): Unit is
+        let item: Index := newCell(&~r, k_item, noPos());
+        setEntry(&~r, item, f_a, value);
+        setEntry(&~r, item, f_text, text);
+        let last: Index := entry(&r, list, f_b);
+        if last = 0 then
+            setEntry(&~r, list, f_a, item);
+        else
+            setEntry(&~r, last, f_next, item);
+        end if;
+        setEntry(&~r, list, f_b, item);
+        let count: Index := entry(&r, list, f_c);
+        setEntry(&~r, list, f_c, count + 1);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function listAdd(r: &![Reader, R], list: Index, value: Index): Unit is
+        listPut(&~r, list, value, 0);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function listAddWord(r: &![Reader, R], list: Index, text: Index): Unit is
+        listPut(&~r, list, 0, text);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function firstOf(r: &[Reader, R], list: Index): Index is
+        return entry(r, list, f_a);
+    end;
+
+    generic [R: Region]
+    function nextOf(r: &[Reader, R], item: Index): Index is
+        return entry(r, item, f_next);
+    end;
+
+    generic [R: Region]
+    function valueOf(r: &[Reader, R], item: Index): Index is
+        return entry(r, item, f_a);
+    end;
+
+    generic [R: Region]
+    function countOf(r: &[Reader, R], list: Index): Index is
+        return entry(r, list, f_c);
+    end;
+
+    -- Puts the items of a list at the end of another, in their order.
+    generic [R: Region]
+    function listAppend(r: &![Reader, R], list: Index, more: Index): Unit is
+        var item: Index := firstOf(&r, more);
+        while item /= 0 do
+            let value: Index := valueOf(&r, item);
+            let text: Index := entry(&r, item, f_text);
+            listPut(&~r, list, value, text);
+            item := nextOf(&r, item);
+        end while;
+        return nil;
+    end;
+
+    -- Whether a list of names holds one.
+    generic [R: Region]
+    function listHasWord(r: &[Reader, R], list: Index, text: Index): Bool is
+        var item: Index := firstOf(r, list);
+        while item /= 0 do
+            if entry(r, item, f_text) = text then
+                return true;
+            end if;
+            item := nextOf(r, item);
+        end while;
+        return false;
+    end;
+
+    -- Whether a list of values under names holds a name.
+    generic [R: Region]
+    function listHasNamed(r: &[Reader, R], list: Index, text: Index): Bool is
+        var item: Index := firstOf(r, list);
+        while item /= 0 do
+            if entry(r, valueOf(r, item), f_text) = text then
+                return true;
+            end if;
+            item := nextOf(r, item);
+        end while;
+        return false;
+    end;
+
+    ---
+    --- Splitting a text
+    ---
+
+    -- The number of the line an offset is on, counted from 0.
+    generic [R: Region]
+    function lineIndex(r: &[Reader, R], offset: Index): Index is
+        var low: Index := 0;
+        var high: Index := bufferLength(linesRead(r));
+        while (low + 1) < high do
+            let middle: Index := (low + high) / 2;
+            if nth(linesRead(r), middle) <= offset then
+                low := middle;
+            else
+                high := middle;
+            end if;
+        end while;
+        return low;
+    end;
+
+    generic [R: Region]
+    function posAt(r: &[Reader, R], offset: Index): Pos is
+        let line: Index := lineIndex(r, offset);
+        return Pos(file => r->lex_file, line => line + 1, column => offset - nth(linesRead(r), line));
+    end;
+
+    generic [R: Region]
+    function addChunk(r: &![Reader, R], kind: Index, text: Index, pos: Pos): Unit is
+        insertBack(chunksMut(&~r), kind);
+        insertBack(chunksMut(&~r), text);
+        insertBack(chunksMut(&~r), pos.line);
+        insertBack(chunksMut(&~r), pos.column);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function dropChunk(r: &![Reader, R]): Unit is
+        var k: Index := 0;
+        while k < chunk_width do
+            ignore(removeLast(chunksMut(&~r)));
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The bytes of a text between two offsets as a piece that stands as
+    -- it is, without the white space it begins with when that is asked
+    -- for.  The piece stands where the bytes begin.
+    generic [R: Region, S: Region]
+    function addText(r: &![Reader, R], text: Span[Nat8, S], first: Index, after: Index, strip: Bool): Unit is
+        var start: Index := first;
+        if strip then
+            while (start < after) and isSpace(text[start]) do
+                start := start + 1;
+            end while;
+        end if;
+        if start < after then
+            let pos: Pos := posAt(&r, first);
+            let kept: Index := keep(&~r, substring(text, start, after));
+            addChunk(&~r, c_text, kept, pos);
+        end if;
+        return nil;
+    end;
+
+    -- The last piece, when it stands as it is, cut to a number of its
+    -- bytes; taken away when none is left.
+    generic [R: Region, B: Region]
+    function cutLastText(r: &![Reader, R], copy: &[Buffer[Nat8], B], size: Index): Unit is
+        if size = 0 then
+            dropChunk(&~r);
+        else
+            let kept: Index := keep(&~r, substring(wholeSpan(copy), 0, size));
+            let base: Index := bufferLength(chunksRead(&r)) - chunk_width;
+            storeNth(chunksMut(&~r), base + 1, kept);
+        end if;
+        return nil;
+    end;
+
+    -- A hyphen after an opening delimiter: the text before it loses the
+    -- white space it ends with.
+    generic [R: Region]
+    function stripPrevious(r: &![Reader, R]): Unit is
+        let total: Index := bufferLength(chunksRead(&r));
+        if total = 0 then
+            return nil;
+        end if;
+        let base: Index := total - chunk_width;
+        if nth(chunksRead(&r), base) /= c_text then
+            return nil;
+        end if;
+        let id: Index := nth(chunksRead(&r), base + 1);
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, wordOf(&r, id));
+        var size: Index := bufferLength(&copy);
+        var going: Bool := true;
+        while going and (size > 0) do
+            if isSpace(nth(&copy, size - 1)) then
+                size := size - 1;
+            else
+                going := false;
+            end if;
+        end while;
+        if size < bufferLength(&copy) then
+            cutLastText(&~r, &copy, size);
+        end if;
+        destroyFree(copy);
+        return nil;
+    end;
+
+    -- The text before a tag loses the blanks and tabs after its last
+    -- line feed, when nothing else stands on that line.
+    generic [R: Region]
+    function stripLineStart(r: &![Reader, R]): Unit is
+        let total: Index := bufferLength(chunksRead(&r));
+        if total = 0 then
+            return nil;
+        end if;
+        let base: Index := total - chunk_width;
+        if nth(chunksRead(&r), base) /= c_text then
+            return nil;
+        end if;
+        let id: Index := nth(chunksRead(&r), base + 1);
+        let column: Index := nth(chunksRead(&r), base + 3);
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, wordOf(&r, id));
+        var size: Index := bufferLength(&copy);
+        var going: Bool := true;
+        while going and (size > 0) do
+            let byte: Nat8 := nth(&copy, size - 1);
+            if (byte = ' ') or (byte = '\t') then
+                size := size - 1;
+            else
+                going := false;
+            end if;
+        end while;
+        var cut: Bool := false;
+        if size = 0 then
+            cut := column = 0;
+        else
+            cut := nth(&copy, size - 1) = '\n';
+        end if;
+        if cut and (size < bufferLength(&copy)) then
+            cutLastText(&~r, &copy, size);
+        end if;
+        destroyFree(copy);
+        return nil;
+    end;
+
+    -- The offset of the closing delimiter of a tag, found from an offset
+    -- on with the strings skipped; the limit when there is none, which
+    -- is a fault at the place the tag opens.
+    generic [R: Region, S: Region]
+    function findClose(r: &![Reader, R], text: Span[Nat8, S], limit: Index, start: Index, closer: Span[Nat8, Static], opened: Pos)
+        : Index is
+        var i: Index := start;
+        while true do
+            if i >= limit then
+                refuse(&~r, 7005, opened);
+                sayOn(&~r, "this tag is never closed with ");
+                sayOn(&~r, closer);
+                return limit;
+            end if;
+            let byte: Nat8 := text[i];
+            if (byte = single_quote) or (byte = double_quote) then
+                i := i + 1;
+                var inside: Bool := true;
+                while inside and (i < limit) do
+                    if text[i] = byte then
+                        inside := false;
+                    else
+                        if text[i] = backslash then
+                            i := i + 1;
+                        end if;
+                        i := i + 1;
+                    end if;
+                end while;
+                i := i + 1;
+            else if startsAt(text, limit, i, closer) then
+                return i;
+            else
+                i := i + 1;
+            end if;
+        end while;
+    end;
+
+    -- The offset after a line feed that stands at an offset, with or
+    -- without a carriage return before it; the offset itself otherwise.
+    generic [S: Region]
+    function afterNewline(text: Span[Nat8, S], limit: Index, offset: Index): Index is
+        if (offset < limit) and (text[offset] = '\n') then
+            return offset + 1;
+        end if;
+        if ((offset + 1) < limit) and (text[offset] = '\r') and (text[offset + 1] = '\n') then
+            return offset + 2;
+        end if;
+        return offset;
+    end;
+
+    -- Whether the bytes between two offsets are the word raw with white
+    -- space around it.
+    generic [S: Region]
+    function isRaw(text: Span[Nat8, S], first: Index, after: Index): Bool is
+        var start: Index := first;
+        var stop: Index := after;
+        while (start < stop) and isTrimmed(text[start]) do
+            start := start + 1;
+        end while;
+        var going: Bool := true;
+        while going and (stop > start) do
+            if isTrimmed(text[stop - 1]) then
+                stop := stop - 1;
+            else
+                going := false;
+            end if;
+        end while;
+        return ((stop - start) = 3) and startsAt(text, stop, start, "raw");
+    end;
+
+    -- What reading up to the end of a raw stretch gives: the offset the
+    -- reading goes on at and whether the text after it loses the white
+    -- space it begins with.
+    record RawEnd: Free is
+        offset: Index;
+        strip_next: Bool;
+    end;
+
+    -- Everything from an offset up to the tag endraw is text as it
+    -- stands.  strip says whether the tag raw ended with a hyphen.
+    generic [R: Region, S: Region]
+    function readRaw(r: &![Reader, R], text: Span[Nat8, S], limit: Index, begin: Index, strip: Bool, opened: Pos): RawEnd is
+        var j: Index := begin;
+        while true do
+            if j >= limit then
+                refuse(&~r, 7007, opened);
+                return RawEnd(offset => limit, strip_next => false);
+            end if;
+            if startsAt(text, limit, j, "{%") then
+                var k: Index := j + 2;
+                let strip_before: Bool := (k < limit) and (text[k] = '-');
+                if strip_before then
+                    k := k + 1;
+                end if;
+                while (k < limit) and isSpace(text[k]) do
+                    k := k + 1;
+                end while;
+                if startsAt(text, limit, k, "endraw") then
+                    var m: Index := k + 6;
+                    while (m < limit) and isSpace(text[m]) do
+                        m := m + 1;
+                    end while;
+                    let strip_after: Bool := (m < limit) and (text[m] = '-');
+                    if strip_after then
+                        m := m + 1;
+                    end if;
+                    if not startsAt(text, limit, m, "%}") then
+                        refuse(&~r, 7008, opened);
+                        return RawEnd(offset => limit, strip_next => false);
+                    end if;
+                    var first: Index := begin;
+                    var after: Index := j;
+                    if strip then
+                        while (first < after) and isSpace(text[first]) do
+                            first := first + 1;
+                        end while;
+                    end if;
+                    if strip_before then
+                        var back: Bool := true;
+                        while back and (after > first) do
+                            if isSpace(text[after - 1]) then
+                                after := after - 1;
+                            else
+                                back := false;
+                            end if;
+                        end while;
+                    end if;
+                    var kept_plus: Bool := false;
+                    if (j + 2) < limit then
+                        kept_plus := text[j + 2] = '+';
+                    end if;
+                    if r->lstrip_blocks and (not strip_before) and (not kept_plus) then
+                        var e: Index := after;
+                        var blanks: Bool := true;
+                        while blanks and (e > first) do
+                            if (text[e - 1] = ' ') or (text[e - 1] = '\t') then
+                                e := e - 1;
+                            else
+                                blanks := false;
+                            end if;
+                        end while;
+                        if e > first then
+                            if text[e - 1] = '\n' then
+                                after := e;
+                            end if;
+                        end if;
+                    end if;
+                    if first < after then
+                        let pos: Pos := posAt(&r, begin);
+                        let kept: Index := keep(&~r, substring(text, first, after));
+                        addChunk(&~r, c_text, kept, pos);
+                    end if;
+                    var next: Index := m + 2;
+                    if r->trim_blocks and (not strip_after) then
+                        next := afterNewline(text, limit, next);
+                    end if;
+                    return RawEnd(offset => next, strip_next => strip_after);
+                else
+                    j := j + 2;
+                end if;
+            else
+                j := j + 1;
+            end if;
+        end while;
+    end;
+
+    -- Splits a text into its pieces.  One line feed at its end is not
+    -- part of it.
+    generic [R: Region, S: Region]
+    function splitText(r: &![Reader, R], file: Index, text: Span[Nat8, S]): Unit is
+        var limit: Index := spanLength(text);
+        if limit > 0 then
+            if text[limit - 1] = '\n' then
+                limit := limit - 1;
+            end if;
+        end if;
+        emptyIndexes(chunksMut(&~r));
+        emptyIndexes(linesMut(&~r));
+        r->lex_file := file;
+        r->chunk_cursor := 0;
+        insertBack(linesMut(&~r), 0);
+        var scan: Index := 0;
+        while scan < limit do
+            if text[scan] = '\n' then
+                insertBack(linesMut(&~r), scan + 1);
+            end if;
+            scan := scan + 1;
+        end while;
+        var strip_next: Bool := false;
+        var i: Index := 0;
+        var text_start: Index := 0;
+        while (i < limit) and (not hasFailed(&r)) do
+            var opens: Bool := false;
+            if ((i + 1) < limit) and (text[i] = '{') then
+                opens := (text[i + 1] = '{') or (text[i + 1] = '%') or (text[i + 1] = '#');
+            end if;
+            if opens then
+                let sign: Nat8 := text[i + 1];
+                let tag_offset: Index := i;
+                addText(&~r, text, text_start, tag_offset, strip_next);
+                strip_next := false;
+                let opened: Pos := posAt(&r, tag_offset);
+                var body_start: Index := tag_offset + 2;
+                var mark: Nat8 := 0;
+                if body_start < limit then
+                    mark := text[body_start];
+                end if;
+                if mark = '-' then
+                    stripPrevious(&~r);
+                    body_start := body_start + 1;
+                else if mark = '+' then
+                    body_start := body_start + 1;
+                else if r->lstrip_blocks and (sign /= '{') then
+                    stripLineStart(&~r);
+                end if;
+                var close: Index := limit;
+                if sign = '#' then
+                    var j: Index := body_start;
+                    while (j < limit) and (not startsAt(text, limit, j, "#}")) do
+                        j := j + 1;
+                    end while;
+                    if j >= limit then
+                        refuse(&~r, 7006, opened);
+                    end if;
+                    close := j;
+                else if sign = '{' then
+                    close := findClose(&~r, text, limit, body_start, "}}", opened);
+                else
+                    close := findClose(&~r, text, limit, body_start, "%}", opened);
+                end if;
+                if not hasFailed(&r) then
+                    var body_end: Index := close;
+                    var strip_after: Bool := false;
+                    var keep_newline: Bool := false;
+                    if close > body_start then
+                        if text[close - 1] = '-' then
+                            body_end := close - 1;
+                            strip_after := true;
+                        else if text[close - 1] = '+' then
+                            body_end := close - 1;
+                            keep_newline := true;
+                        end if;
+                    end if;
+                    i := close + 2;
+                    if r->trim_blocks and (sign /= '{') and (not keep_newline) and (not strip_after) then
+                        i := afterNewline(text, limit, i);
+                    end if;
+                    text_start := i;
+                    strip_next := strip_after;
+                    if sign = '{' then
+                        let kept: Index := keep(&~r, substring(text, body_start, body_end));
+                        addChunk(&~r, c_var, kept, opened);
+                    else if sign = '%' then
+                        if isRaw(text, body_start, body_end) then
+                            let ending: RawEnd := readRaw(&~r, text, limit, i, strip_next, opened);
+                            i := ending.offset;
+                            text_start := i;
+                            strip_next := ending.strip_next;
+                        else
+                            let kept: Index := keep(&~r, substring(text, body_start, body_end));
+                            addChunk(&~r, c_block, kept, opened);
+                        end if;
+                    end if;
+                end if;
+            else
+                i := i + 1;
+            end if;
+        end while;
+        if not hasFailed(&r) then
+            addText(&~r, text, text_start, limit, strip_next);
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- The tokens of a value or a tag
+    ---
+
+    generic [R: Region]
+    function pushToken(r: &![Reader, R], kind: Index, text: Index): Unit is
+        insertBack(tokensMut(&~r), kind);
+        insertBack(tokensMut(&~r), text);
+        return nil;
+    end;
+
+    -- Whether two bytes are one of the signs of two bytes.
+    function isDoubleSign(first: Nat8, second: Nat8): Bool is
+        if second = '=' then
+            return (first = '=') or (first = '!') or (first = '<') or (first = '>');
+        end if;
+        return ((first = '/') and (second = '/')) or ((first = '*') and (second = '*'));
+    end;
+
+    function isSign(byte: Nat8): Bool is
+        let signs: Span[Nat8, Static] := ".|(),<>=+-*/~%[]{}:";
+        var k: Index := 0;
+        while k < spanLength(signs) do
+            if signs[k] = byte then
+                return true;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    -- Reads the tokens of what stands between two delimiters.  The
+    -- tokens before them are forgotten, and the place is the one every
+    -- value made of them stands at.
+    generic [R: Region, S: Region]
+    function tokenize(r: &![Reader, R], text: Span[Nat8, S], pos: Pos): Unit is
+        emptyIndexes(tokensMut(&~r));
+        r->cursor := 0;
+        r->at_file := pos.file;
+        r->at_line := pos.line;
+        r->at_column := pos.column;
+        let size: Index := spanLength(text);
+        var i: Index := 0;
+        while (i < size) and (not hasFailed(&r)) do
+            let byte: Nat8 := text[i];
+            if isSpace(byte) then
+                i := i + 1;
+            else if isNameStart(byte) then
+                var j: Index := i;
+                while (j < size) and isNameByte(text[j]) do
+                    j := j + 1;
+                end while;
+                let kept: Index := keep(&~r, substring(text, i, j));
+                pushToken(&~r, t_name, kept);
+                i := j;
+            else if isDigit(byte) then
+                var j: Index := i;
+                while (j < size) and isDigit(text[j]) do
+                    j := j + 1;
+                end while;
+                var joined: Bool := false;
+                if j < size then
+                    joined := (text[j] = '.') or isNameStart(text[j]);
+                end if;
+                if joined then
+                    refuse(&~r, 7009, pos);
+                else
+                    let kept: Index := keep(&~r, substring(text, i, j));
+                    pushToken(&~r, t_int, kept);
+                end if;
+                i := j;
+            else if (byte = single_quote) or (byte = double_quote) then
+                var held: Buffer[Nat8] := allocateEmpty();
+                var j: Index := i + 1;
+                var inside: Bool := true;
+                while inside and (j < size) and (not hasFailed(&r)) do
+                    if text[j] = byte then
+                        inside := false;
+                    else if text[j] = backslash then
+                        if (j + 1) >= size then
+                            refuseInternal(&~r);
+                        else
+                            let escaped: Nat8 := text[j + 1];
+                            if escaped = 'n' then
+                                insertBack(&!held, '\n');
+                            else if escaped = 't' then
+                                insertBack(&!held, '\t');
+                            else if escaped = 'r' then
+                                insertBack(&!held, '\r');
+                            else if (escaped = backslash) or (escaped = single_quote) or (escaped = double_quote) then
+                                insertBack(&!held, escaped);
+                            else
+                                refuse(&~r, 7011, pos);
+                                sayOn(&~r, "the escape \\");
+                                sayOn(&~r, substring(text, j + 1, j + 2));
+                                sayOn(&~r, " in a string is not supported");
+                            end if;
+                            j := j + 2;
+                        end if;
+                    else
+                        insertBack(&!held, text[j]);
+                        j := j + 1;
+                    end if;
+                end while;
+                if inside and (not hasFailed(&r)) then
+                    refuseInternal(&~r);
+                end if;
+                if not hasFailed(&r) then
+                    let kept: Index := keep(&~r, wholeSpan(&held));
+                    pushToken(&~r, t_string, kept);
+                end if;
+                destroyFree(held);
+                i := j + 1;
+            else
+                var second: Nat8 := 0;
+                if (i + 1) < size then
+                    second := text[i + 1];
+                end if;
+                if isDoubleSign(byte, second) then
+                    let kept: Index := keep(&~r, substring(text, i, i + 2));
+                    pushToken(&~r, t_op, kept);
+                    i := i + 2;
+                else if isSign(byte) then
+                    let kept: Index := keep(&~r, substring(text, i, i + 1));
+                    pushToken(&~r, t_op, kept);
+                    i := i + 1;
+                else
+                    refuse(&~r, 7013, pos);
+                    sayOn(&~r, "the character ");
+                    sayOn(&~r, substring(text, i, i + 1));
+                    sayOn(&~r, " cannot stand here");
+                    i := i + 1;
+                end if;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- Reads the tokens of a text that is kept.
+    generic [R: Region]
+    function tokenizeWord(r: &![Reader, R], id: Index, pos: Pos): Unit is
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, wordOf(&r, id));
+        tokenize(&~r, wholeSpan(&copy), pos);
+        destroyFree(copy);
+        return nil;
+    end;
+
+    -- How many tokens are left to read.
+    generic [R: Region]
+    function tokensLeft(r: &[Reader, R]): Index is
+        let total: Index := bufferLength(tokensRead(r)) / 2;
+        if r->cursor >= total then
+            return 0;
+        end if;
+        return total - r->cursor;
+    end;
+
+    -- The kind of the token a number of tokens on; 0 after the last.
+    generic [R: Region]
+    function kindAhead(r: &[Reader, R], ahead: Index): Index is
+        if hasFailed(r) or (ahead >= tokensLeft(r)) then
+            return 0;
+        end if;
+        return nth(tokensRead(r), (r->cursor + ahead) * 2);
+    end;
+
+    -- The text of the token a number of tokens on.
+    generic [R: Region]
+    function textAhead(r: &[Reader, R], ahead: Index): Index is
+        if hasFailed(r) or (ahead >= tokensLeft(r)) then
+            return 0;
+        end if;
+        return nth(tokensRead(r), ((r->cursor + ahead) * 2) + 1);
+    end;
+
+    -- Whether the token a number of tokens on is of a kind and has the
+    -- text.
+    generic [R: Region]
+    function isAhead(r: &[Reader, R], ahead: Index, kind: Index, text: Span[Nat8, Static]): Bool is
+        if kindAhead(r, ahead) /= kind then
+            return false;
+        end if;
+        return wordIs(r, textAhead(r, ahead), text);
+    end;
+
+    generic [R: Region]
+    function peekName(r: &[Reader, R], text: Span[Nat8, Static]): Bool is
+        return isAhead(r, 0, t_name, text);
+    end;
+
+    generic [R: Region]
+    function peekOp(r: &[Reader, R], text: Span[Nat8, Static]): Bool is
+        return isAhead(r, 0, t_op, text);
+    end;
+
+    generic [R: Region]
+    function advance(r: &![Reader, R]): Unit is
+        if tokensLeft(&r) > 0 then
+            r->cursor := r->cursor + 1;
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function expectOp(r: &![Reader, R], text: Span[Nat8, Static]): Unit is
+        if peekOp(&r, text) then
+            advance(&~r);
+        else
+            let pos: Pos := atPos(&r);
+            refuse(&~r, 7014, pos);
+            sayOn(&~r, "expected ");
+            sayOn(&~r, text);
+        end if;
+        return nil;
+    end;
+
+    -- The name that stands next, read; 0 and a fault when none does.
+    generic [R: Region]
+    function expectName(r: &![Reader, R]): Index is
+        if kindAhead(&r, 0) = t_name then
+            let name: Index := textAhead(&r, 0);
+            advance(&~r);
+            return name;
+        end if;
+        let pos: Pos := atPos(&r);
+        refuse(&~r, 7015, pos);
+        return 0;
+    end;
+
+    -- Keeps a fault at the place of the tokens.
+    generic [R: Region]
+    function refuseHere(r: &![Reader, R], code: Index): Unit is
+        let pos: Pos := atPos(&r);
+        refuse(&~r, code, pos);
+        return nil;
+    end;
+
+    -- One level deeper; false and a fault when that is too deep.
+    generic [R: Region]
+    function deeper(r: &![Reader, R], pos: Pos): Bool is
+        if r->depth >= deepest then
+            refuse(&~r, 7129, pos);
+            return false;
+        end if;
+        r->depth := r->depth + 1;
+        return true;
+    end;
+
+    generic [R: Region]
+    function shallower(r: &![Reader, R]): Unit is
+        if r->depth > 0 then
+            r->depth := r->depth - 1;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Values
+    ---
+
+    -- A cell of a kind with two values below it, at the place of the
+    -- tokens.
+    generic [R: Region]
+    function binary(r: &![Reader, R], kind: Index, left: Index, right: Index): Index is
+        let pos: Pos := atPos(&r);
+        return pairCell(&~r, kind, pos, left, right);
+    end;
+
+    -- The levels, loosest first: the if between two values, or, and,
+    -- not, the comparisons with in and is, the joining of texts, plus and
+    -- minus, times and the two divisions, the minus sign of a number,
+    -- the filters, and what a filter applies to.
+    generic [R: Region]
+    function parseExpr(r: &![Reader, R]): Index is
+        let here: Pos := atPos(&r);
+        if not deeper(&~r, here) then
+            return 0;
+        end if;
+        var made: Index := parseOr(&~r);
+        if peekName(&r, "if") then
+            advance(&~r);
+            let condition: Index := parseOr(&~r);
+            var otherwise: Index := 0;
+            if peekName(&r, "else") then
+                advance(&~r);
+                otherwise := parseExpr(&~r);
+            end if;
+            let chosen: Index := binary(&~r, e_cond, made, condition);
+            setEntry(&~r, chosen, f_c, otherwise);
+            made := chosen;
+        end if;
+        shallower(&~r);
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseOr(r: &![Reader, R]): Index is
+        var left: Index := parseAnd(&~r);
+        while peekName(&r, "or") do
+            advance(&~r);
+            let right: Index := parseAnd(&~r);
+            left := binary(&~r, e_or, left, right);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseAnd(r: &![Reader, R]): Index is
+        var left: Index := parseNot(&~r);
+        while peekName(&r, "and") do
+            advance(&~r);
+            let right: Index := parseNot(&~r);
+            left := binary(&~r, e_and, left, right);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseNot(r: &![Reader, R]): Index is
+        if peekName(&r, "not") then
+            let here: Pos := atPos(&r);
+            if not deeper(&~r, here) then
+                return 0;
+            end if;
+            advance(&~r);
+            let inner: Index := parseNot(&~r);
+            shallower(&~r);
+            return binary(&~r, e_not, inner, 0);
+        end if;
+        return parseCompare(&~r);
+    end;
+
+    -- The number of a comparison by its sign, plus one; 0 for a sign
+    -- that is none.
+    generic [R: Region]
+    function comparisonAhead(r: &[Reader, R]): Index is
+        if kindAhead(r, 0) /= t_op then
+            return 0;
+        end if;
+        let sign: Index := textAhead(r, 0);
+        if wordIs(r, sign, "==") then
+            return 1;
+        else if wordIs(r, sign, "!=") then
+            return 2;
+        else if wordIs(r, sign, "<") then
+            return 3;
+        else if wordIs(r, sign, "<=") then
+            return 4;
+        else if wordIs(r, sign, ">") then
+            return 5;
+        else if wordIs(r, sign, ">=") then
+            return 6;
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function parseCompare(r: &![Reader, R]): Index is
+        let left: Index := parseConcat(&~r);
+        let sign: Index := comparisonAhead(&r);
+        if sign > 0 then
+            advance(&~r);
+            let right: Index := parseConcat(&~r);
+            let made: Index := binary(&~r, e_cmp, left, right);
+            setEntry(&~r, made, f_c, sign - 1);
+            return made;
+        end if;
+        if peekName(&r, "is") then
+            advance(&~r);
+            let negated: Bool := peekName(&r, "not");
+            if negated then
+                advance(&~r);
+            end if;
+            let test: Index := expectName(&~r);
+            let made: Index := binary(&~r, e_test, left, 0);
+            setEntry(&~r, made, f_text, test);
+            if negated then
+                setEntry(&~r, made, f_c, 1);
+            end if;
+            return made;
+        end if;
+        if peekName(&r, "in") then
+            advance(&~r);
+            let right: Index := parseConcat(&~r);
+            return binary(&~r, e_in, left, right);
+        end if;
+        if peekName(&r, "not") and isAhead(&r, 1, t_name, "in") then
+            advance(&~r);
+            advance(&~r);
+            let right: Index := parseConcat(&~r);
+            let made: Index := binary(&~r, e_in, left, right);
+            setEntry(&~r, made, f_c, 1);
+            return made;
+        end if;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseConcat(r: &![Reader, R]): Index is
+        var left: Index := parseAdditive(&~r);
+        while peekOp(&r, "~") do
+            advance(&~r);
+            let right: Index := parseAdditive(&~r);
+            left := binary(&~r, e_concat, left, right);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseAdditive(r: &![Reader, R]): Index is
+        var left: Index := parseMultiplicative(&~r);
+        while peekOp(&r, "+") or peekOp(&r, "-") do
+            let sign: Index := textAhead(&r, 0);
+            advance(&~r);
+            let right: Index := parseMultiplicative(&~r);
+            left := binary(&~r, e_arith, left, right);
+            setEntry(&~r, left, f_text, sign);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseMultiplicative(r: &![Reader, R]): Index is
+        var left: Index := parseUnary(&~r);
+        var going: Bool := true;
+        while going do
+            if peekOp(&r, "*") or peekOp(&r, "//") or peekOp(&r, "%") then
+                let sign: Index := textAhead(&r, 0);
+                advance(&~r);
+                let right: Index := parseUnary(&~r);
+                left := binary(&~r, e_arith, left, right);
+                setEntry(&~r, left, f_text, sign);
+            else
+                if peekOp(&r, "/") then
+                    refuseHere(&~r, 7016);
+                    sayOn(&~r, "the operator / divides into a fraction, and @template has no fractions; // divides into a whole number");
+                end if;
+                going := false;
+            end if;
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseUnary(r: &![Reader, R]): Index is
+        var made: Index := 0;
+        if peekOp(&r, "-") then
+            if kindAhead(&r, 1) = t_int then
+                let digits: Index := textAhead(&r, 1);
+                advance(&~r);
+                advance(&~r);
+                var text: Buffer[Nat8] := allocateEmpty();
+                insertBack(&!text, '-');
+                appendSpan(&!text, wordOf(&r, digits));
+                let kept: Index := keep(&~r, wholeSpan(&text));
+                destroyFree(text);
+                let pos: Pos := atPos(&r);
+                made := textCell(&~r, e_int, pos, kept);
+            else
+                refuseHere(&~r, 7024);
+            end if;
+        else
+            made := parseFiltered(&~r);
+        end if;
+        if peekOp(&r, "**") then
+            refuseHere(&~r, 7016);
+            sayOn(&~r, "the operator ** is not supported: a power leaves every integer type after a few steps");
+        end if;
+        return made;
+    end;
+
+    -- The values between two parentheses, the opening one read already,
+    -- as a list; the closing one is read.  A token that is neither a
+    -- comma nor the closing parenthesis after a value is the fault with
+    -- the number.
+    generic [R: Region]
+    function parseArguments(r: &![Reader, R], code: Index, refuse_named: Bool): Index is
+        let list: Index := newList(&~r);
+        while (not peekOp(&r, ")")) and (not hasFailed(&r)) do
+            if refuse_named then
+                if (kindAhead(&r, 0) = t_name) and isAhead(&r, 1, t_op, "=") then
+                    refuseHere(&~r, 7020);
+                end if;
+            end if;
+            let value: Index := parseExpr(&~r);
+            listAdd(&~r, list, value);
+            if peekOp(&r, ",") then
+                advance(&~r);
+            else if not peekOp(&r, ")") then
+                refuseHere(&~r, code);
+            end if;
+        end while;
+        advance(&~r);
+        return list;
+    end;
+
+    generic [R: Region]
+    function parseFiltered(r: &![Reader, R]): Index is
+        var made: Index := parsePrimary(&~r);
+        while peekOp(&r, "|") do
+            advance(&~r);
+            let name: Index := expectName(&~r);
+            var values: Index := 0;
+            if peekOp(&r, "(") then
+                advance(&~r);
+                values := parseArguments(&~r, 7019, false);
+            else
+                values := newList(&~r);
+            end if;
+            made := binary(&~r, e_filter, made, values);
+            setEntry(&~r, made, f_text, name);
+        end while;
+        return made;
+    end;
+
+    -- The call that gives a text of the catalog: the key first, then
+    -- values under names.  The name and the opening parenthesis are
+    -- read already.
+    generic [R: Region]
+    function parseTranslation(r: &![Reader, R]): Index is
+        var key: Index := 0;
+        if kindAhead(&r, 0) = t_string then
+            key := textAhead(&r, 0);
+            advance(&~r);
+        else
+            refuseHere(&~r, 7115);
+        end if;
+        let list: Index := newList(&~r);
+        while peekOp(&r, ",") do
+            advance(&~r);
+            if (kindAhead(&r, 0) = t_name) and isAhead(&r, 1, t_op, "=") then
+                let name: Index := textAhead(&r, 0);
+                advance(&~r);
+                advance(&~r);
+                if listHasNamed(&r, list, name) then
+                    refuseHere(&~r, 7116);
+                    sayOn(&~r, "_( ) is given ");
+                    sayWord(&~r, name);
+                    sayOn(&~r, " twice");
+                end if;
+                let value: Index := parseExpr(&~r);
+                let pos: Pos := atPos(&r);
+                let named: Index := pairCell(&~r, k_named, pos, value, 0);
+                setEntry(&~r, named, f_text, name);
+                listAdd(&~r, list, named);
+            else
+                refuseHere(&~r, 7125);
+            end if;
+        end while;
+        expectOp(&~r, ")");
+        let made: Index := binary(&~r, e_trans, list, 0);
+        setEntry(&~r, made, f_text, key);
+        return made;
+    end;
+
+    -- The names of a list with periods between them, as one text.
+    generic [R: Region]
+    function joinedNames(r: &![Reader, R], list: Index): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        var item: Index := firstOf(&r, list);
+        while item /= 0 do
+            if bufferLength(&text) > 0 then
+                insertBack(&!text, '.');
+            end if;
+            appendSpan(&!text, wordOf(&r, entry(&r, item, f_text)));
+            item := nextOf(&r, item);
+        end while;
+        let kept: Index := keep(&~r, wholeSpan(&text));
+        destroyFree(text);
+        return kept;
+    end;
+
+    generic [R: Region]
+    function parsePrimary(r: &![Reader, R]): Index is
+        let kind: Index := kindAhead(&r, 0);
+        let pos: Pos := atPos(&r);
+        if kind = t_string then
+            let text: Index := textAhead(&r, 0);
+            advance(&~r);
+            return textCell(&~r, e_str, pos, text);
+        end if;
+        if kind = t_int then
+            let text: Index := textAhead(&r, 0);
+            advance(&~r);
+            return textCell(&~r, e_int, pos, text);
+        end if;
+        if kind = t_name then
+            let first: Index := textAhead(&r, 0);
+            if wordIs(&r, first, "true") or wordIs(&r, first, "True") then
+                advance(&~r);
+                return pairCell(&~r, e_bool, pos, 1, 0);
+            end if;
+            if wordIs(&r, first, "false") or wordIs(&r, first, "False") then
+                advance(&~r);
+                return pairCell(&~r, e_bool, pos, 0, 0);
+            end if;
+            if wordIs(&r, first, "none") or wordIs(&r, first, "None") then
+                advance(&~r);
+                return newCell(&~r, e_none, pos);
+            end if;
+            advance(&~r);
+            let names: Index := newList(&~r);
+            listAddWord(&~r, names, first);
+            var going: Bool := true;
+            while going and (not hasFailed(&r)) do
+                if peekOp(&r, ".") then
+                    advance(&~r);
+                    let name: Index := expectName(&~r);
+                    listAddWord(&~r, names, name);
+                else if peekOp(&r, "[") then
+                    if (kindAhead(&r, 1) = t_string) and isAhead(&r, 2, t_op, "]") then
+                        let key: Index := textAhead(&r, 1);
+                        advance(&~r);
+                        advance(&~r);
+                        advance(&~r);
+                        listAddWord(&~r, names, key);
+                    else
+                        refuseHere(&~r, 7023);
+                    end if;
+                else
+                    going := false;
+                end if;
+            end while;
+            if hasFailed(&r) then
+                return 0;
+            end if;
+            if peekOp(&r, "(") then
+                let count: Index := countOf(&r, names);
+                if (count = 1) and wordIs(&r, first, "_") then
+                    advance(&~r);
+                    return parseTranslation(&~r);
+                end if;
+                if count <= 2 then
+                    advance(&~r);
+                    let values: Index := parseArguments(&~r, 7021, true);
+                    let name: Index := joinedNames(&~r, names);
+                    let made: Index := binary(&~r, e_call, values, 0);
+                    setEntry(&~r, made, f_text, name);
+                    return made;
+                end if;
+                let joined: Index := joinedNames(&~r, names);
+                refuseHere(&~r, 7022);
+                sayOn(&~r, "calling ");
+                sayWord(&~r, joined);
+                sayOn(&~r, " is not supported; a macro is called by its name, or by the name an {% import %} gave and its own");
+                return 0;
+            end if;
+            return pairCell(&~r, e_path, pos, names, 0);
+        end if;
+        if kind = t_op then
+            if peekOp(&r, "(") then
+                advance(&~r);
+                let inner: Index := parseExpr(&~r);
+                expectOp(&~r, ")");
+                return inner;
+            end if;
+            let unexpected: Index := textAhead(&r, 0);
+            refuseHere(&~r, 7025);
+            sayOn(&~r, "unexpected ");
+            sayWord(&~r, unexpected);
+            return 0;
+        end if;
+        refuseHere(&~r, 7026);
+        return 0;
+    end;
+
+    -- The one value a text holds, with nothing after it.
+    generic [R: Region]
+    function parseWhole(r: &![Reader, R], id: Index, pos: Pos): Index is
+        tokenizeWord(&~r, id, pos);
+        let made: Index := parseExpr(&~r);
+        if (not hasFailed(&r)) and (tokensLeft(&r) > 0) then
+            refuse(&~r, 7027, pos);
+        end if;
+        return made;
+    end;
+
+    ---
+    --- Tags
+    ---
+
+    -- A tag: the word it begins with and what stands after it.
+    record Tag: Free is
+        word: Index;
+        rest: Index;
+    end;
+
+    -- Reads a tag as a word and the rest.  One without a word is a
+    -- fault.
+    generic [R: Region]
+    function tagOf(r: &![Reader, R], id: Index, pos: Pos): Tag is
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, wordOf(&r, id));
+        var first: Index := 0;
+        var after: Index := bufferLength(&copy);
+        while (first < after) and isTrimmed(nth(&copy, first)) do
+            first := first + 1;
+        end while;
+        var going: Bool := true;
+        while going and (after > first) do
+            if isTrimmed(nth(&copy, after - 1)) then
+                after := after - 1;
+            else
+                going := false;
+            end if;
+        end while;
+        var stop: Index := first;
+        while (stop < after) and isNameByte(nth(&copy, stop)) do
+            stop := stop + 1;
+        end while;
+        var word: Index := 0;
+        var rest: Index := 0;
+        if stop = first then
+            refuse(&~r, 7028, pos);
+        else
+            word := keep(&~r, substring(wholeSpan(&copy), first, stop));
+            var begin: Index := stop;
+            while (begin < after) and isTrimmed(nth(&copy, begin)) do
+                begin := begin + 1;
+            end while;
+            rest := keep(&~r, substring(wholeSpan(&copy), begin, after));
+        end if;
+        destroyFree(copy);
+        return Tag(word => word, rest => rest);
+    end;
+
+    -- The place of the tag the last reading of parts stopped at.
+    generic [R: Region]
+    function stopPos(r: &[Reader, R]): Pos is
+        return Pos(file => r->lex_file, line => r->stop_line, column => r->stop_column);
+    end;
+
+    -- Whether the last reading of parts stopped at a tag with the word.
+    generic [R: Region]
+    function stoppedAt(r: &[Reader, R], word: Span[Nat8, Static]): Bool is
+        if hasFailed(r) or (r->stop_word = 0) then
+            return false;
+        end if;
+        return wordIs(r, r->stop_word, word);
+    end;
+
+    -- Reads parts up to a tag whose word is one of a list, which is
+    -- read too and kept as the tag the reading stopped at, or up to the
+    -- end.  The answer is the list of the parts.
+    generic [R: Region]
+    function parseNodes(r: &![Reader, R], stop: Span[Nat8, Static]): Index is
+        let list: Index := newList(&~r);
+        var stopped: Bool := false;
+        let here: Pos := atPos(&r);
+        if deeper(&~r, here) then
+            var going: Bool := true;
+            while going and (not hasFailed(&r)) and ((r->chunk_cursor * chunk_width) < bufferLength(chunksRead(&r))) do
+                let base: Index := r->chunk_cursor * chunk_width;
+                let kind: Index := nth(chunksRead(&r), base);
+                let text: Index := nth(chunksRead(&r), base + 1);
+                let line: Index := nth(chunksRead(&r), base + 2);
+                let column: Index := nth(chunksRead(&r), base + 3);
+                let pos: Pos := Pos(file => r->lex_file, line => line, column => column);
+                r->chunk_cursor := r->chunk_cursor + 1;
+                if kind = c_text then
+                    let part: Index := textCell(&~r, n_text, pos, text);
+                    listAdd(&~r, list, part);
+                else if kind = c_var then
+                    let value: Index := parseWhole(&~r, text, pos);
+                    let part: Index := pairCell(&~r, n_out, pos, value, 0);
+                    listAdd(&~r, list, part);
+                else
+                    let tag: Tag := tagOf(&~r, text, pos);
+                    if not hasFailed(&r) then
+                        if inWords(wordOf(&r, tag.word), stop) then
+                            r->stop_word := tag.word;
+                            r->stop_arg := tag.rest;
+                            r->stop_line := line;
+                            r->stop_column := column;
+                            stopped := true;
+                            going := false;
+                        else
+                            let part: Index := parseTag(&~r, tag, pos);
+                            if part /= 0 then
+                                listAdd(&~r, list, part);
+                            end if;
+                        end if;
+                    end if;
+                end if;
+            end while;
+            shallower(&~r);
+        end if;
+        if not stopped then
+            r->stop_word := 0;
+            r->stop_arg := 0;
+            r->stop_line := 0;
+            r->stop_column := 0;
+        end if;
+        return list;
+    end;
+
+    -- The one string a tag takes.  A name in its place would be a
+    -- template chosen when the page is made.
+    generic [R: Region]
+    function onlyString(r: &![Reader, R], keyword: Span[Nat8, Static], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if kindAhead(&r, 0) /= t_string then
+            refuse(&~r, 7031, pos);
+            sayOn(&~r, "{% ");
+            sayOn(&~r, keyword);
+            sayOn(&~r, " %} takes a string literal: a template chosen when the page is rendered cannot be compiled");
+            return 0;
+        end if;
+        if tokensLeft(&r) /= 1 then
+            refuse(&~r, 7030, pos);
+            sayOn(&~r, "{% ");
+            sayOn(&~r, keyword);
+            sayOn(&~r, " %} takes the template's name and nothing after it");
+            return 0;
+        end if;
+        return textAhead(&r, 0);
+    end;
+
+    -- One tag with what belongs to it, as a part; 0 after a fault.
+    generic [R: Region]
+    function parseTag(r: &![Reader, R], tag: Tag, pos: Pos): Index is
+        let word: Index := tag.word;
+        if wordIs(&r, word, "if") then
+            let condition: Index := parseWhole(&~r, tag.rest, pos);
+            return parseIf(&~r, condition, pos);
+        else if wordIs(&r, word, "for") then
+            return parseFor(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "block") then
+            return parseBlock(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "macro") then
+            return parseMacro(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "extends") then
+            let name: Index := onlyString(&~r, "extends", tag.rest, pos);
+            return textCell(&~r, n_extends, pos, name);
+        else if wordIs(&r, word, "include") then
+            let name: Index := onlyString(&~r, "include", tag.rest, pos);
+            return textCell(&~r, n_include, pos, name);
+        else if wordIs(&r, word, "from") then
+            return parseFrom(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "import") then
+            return parseImport(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "set") then
+            return parseSet(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "with") then
+            return parseWith(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "filter") then
+            return parseFilterBlock(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "call") then
+            return parseCall(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "catalog") then
+            tokenizeWord(&~r, tag.rest, pos);
+            if (not hasFailed(&r)) and ((kindAhead(&r, 0) /= t_name) or (tokensLeft(&r) /= 1)) then
+                refuse(&~r, 7117, pos);
+            end if;
+            let name: Index := textAhead(&r, 0);
+            return textCell(&~r, n_catalog, pos, name);
+        else if wordIs(&r, word, "trans") then
+            return parseTrans(&~r, tag.rest, pos);
+        else if wordIs(&r, word, "autoescape") then
+            refuse(&~r, 7033, pos);
+        else if inWords(wordOf(&r, word),
+            "elif else endif endfor endblock endmacro endset endwith endfilter endcall pluralize endtrans") then
+            refuse(&~r, 7034, pos);
+            sayOn(&~r, "{% ");
+            sayWord(&~r, word);
+            sayOn(&~r, " %} without the tag it belongs to");
+        else
+            refuse(&~r, 7029, pos);
+            sayOn(&~r, "{% ");
+            sayWord(&~r, word);
+            sayOn(&~r, " %} is not supported");
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function parseIf(r: &![Reader, R], first_condition: Index, pos: Pos): Index is
+        let branches: Index := newList(&~r);
+        var otherwise: Index := newList(&~r);
+        var condition: Index := first_condition;
+        var condition_pos: Pos := pos;
+        var finished: Bool := false;
+        while (not finished) and (not hasFailed(&r)) do
+            let parts: Index := parseNodes(&~r, "elif else endif");
+            let stop_pos: Pos := stopPos(&r);
+            let branch: Index := pairCell(&~r, k_branch, condition_pos, condition, parts);
+            listAdd(&~r, branches, branch);
+            if stoppedAt(&r, "elif") then
+                let rest: Index := r->stop_arg;
+                condition := parseWhole(&~r, rest, stop_pos);
+                condition_pos := stop_pos;
+            else if stoppedAt(&r, "else") then
+                otherwise := parseNodes(&~r, "endif");
+                if not stoppedAt(&r, "endif") then
+                    refuse(&~r, 7035, stop_pos);
+                end if;
+                finished := true;
+            else if stoppedAt(&r, "endif") then
+                finished := true;
+            else
+                refuse(&~r, 7036, pos);
+            end if;
+        end while;
+        return pairCell(&~r, n_if, pos, branches, otherwise);
+    end;
+
+    generic [R: Region]
+    function parseFor(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let names: Index := newList(&~r);
+        let first: Index := expectName(&~r);
+        listAddWord(&~r, names, first);
+        while peekOp(&r, ",") do
+            advance(&~r);
+            let name: Index := expectName(&~r);
+            listAddWord(&~r, names, name);
+        end while;
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if countOf(&r, names) > 3 then
+            refuse(&~r, 7037, pos);
+            return 0;
+        end if;
+        if peekName(&r, "in") then
+            advance(&~r);
+        else
+            refuse(&~r, 7038, pos);
+            return 0;
+        end if;
+        let sequence: Index := parseOr(&~r);
+        var condition: Index := 0;
+        if peekName(&r, "if") then
+            advance(&~r);
+            condition := parseOr(&~r);
+        end if;
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if tokensLeft(&r) > 0 then
+            refuse(&~r, 7039, pos);
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "else endfor");
+        let stop_pos: Pos := stopPos(&r);
+        var empty: Index := 0;
+        if stoppedAt(&r, "endfor") then
+            empty := newList(&~r);
+        else if stoppedAt(&r, "else") then
+            empty := parseNodes(&~r, "endfor");
+            if not stoppedAt(&r, "endfor") then
+                refuse(&~r, 7040, stop_pos);
+            end if;
+        else
+            refuse(&~r, 7041, pos);
+        end if;
+        let made: Index := pairCell(&~r, n_for, pos, names, sequence);
+        setEntry(&~r, made, f_c, condition);
+        setEntry(&~r, made, f_d, parts);
+        setEntry(&~r, made, f_e, empty);
+        return made;
+    end;
+
+    -- set with a name, an equals sign and a value, or with a name alone
+    -- and the parts up to endset.
+    generic [R: Region]
+    function parseSet(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let name: Index := expectName(&~r);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if tokensLeft(&r) = 0 then
+            let parts: Index := parseNodes(&~r, "endset");
+            if not stoppedAt(&r, "endset") then
+                refuse(&~r, 7100, pos);
+                sayOn(&~r, "{% set ");
+                sayWord(&~r, name);
+                sayOn(&~r, " %} without {% endset %}");
+            end if;
+            let made: Index := pairCell(&~r, n_set_block, pos, parts, 0);
+            setEntry(&~r, made, f_text, name);
+            return made;
+        end if;
+        if not peekOp(&r, "=") then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% set %} takes one name, = and one value");
+            return 0;
+        end if;
+        advance(&~r);
+        let value: Index := parseExpr(&~r);
+        if (not hasFailed(&r)) and (tokensLeft(&r) > 0) then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% set %} takes one name, = and one value");
+        end if;
+        let made: Index := pairCell(&~r, n_set, pos, value, 0);
+        setEntry(&~r, made, f_text, name);
+        return made;
+    end;
+
+    -- Names with an equals sign and a value each, commas between them,
+    -- up to the end of the tokens, as a list.  A name given twice is the
+    -- fault with the number, when one is given.
+    generic [R: Region]
+    function parseBindings(r: &![Reader, R], pos: Pos, twice: Index): Index is
+        let list: Index := newList(&~r);
+        while (tokensLeft(&r) > 0) and (not hasFailed(&r)) do
+            let name: Index := expectName(&~r);
+            expectOp(&~r, "=");
+            if (twice /= 0) and (not hasFailed(&r)) then
+                if listHasNamed(&r, list, name) then
+                    refuse(&~r, twice, pos);
+                    if twice = 7126 then
+                        sayOn(&~r, "{% trans %} is given ");
+                        sayWord(&~r, name);
+                        sayOn(&~r, " twice");
+                    end if;
+                end if;
+            end if;
+            let value: Index := parseExpr(&~r);
+            let named: Index := pairCell(&~r, k_named, pos, value, 0);
+            setEntry(&~r, named, f_text, name);
+            listAdd(&~r, list, named);
+            if peekOp(&r, ",") then
+                advance(&~r);
+            else if tokensLeft(&r) > 0 then
+                refuse(&~r, 7101, pos);
+                if twice = 7126 then
+                    sayOn(&~r, "{% trans %}");
+                else
+                    sayOn(&~r, "{% with %}");
+                end if;
+                sayOn(&~r, " takes names, each with = and a value, separated by commas");
+            end if;
+        end while;
+        return list;
+    end;
+
+    generic [R: Region]
+    function parseWith(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let bindings: Index := parseBindings(&~r, pos, 0);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "endwith");
+        if not stoppedAt(&r, "endwith") then
+            refuse(&~r, 7100, pos);
+            sayOn(&~r, "{% with %} without {% endwith %}");
+        end if;
+        return pairCell(&~r, n_with, pos, bindings, parts);
+    end;
+
+    -- Whether a part is text of white space alone.
+    generic [R: Region]
+    function isBlank(r: &[Reader, R], part: Index): Bool is
+        if kindAt(r, part) /= n_text then
+            return false;
+        end if;
+        let text: Span[Nat8, R] := wordOf(r, entry(r, part, f_text));
+        var i: Index := 0;
+        while i < spanLength(text) do
+            if not isTrimmed(text[i]) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- The key the text of a trans block names: one name, with white
+    -- space around it; 0 and a fault for anything else.
+    generic [R: Region]
+    function transKey(r: &![Reader, R], parts: Index, pos: Pos): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        var item: Index := firstOf(&r, parts);
+        while item /= 0 do
+            let part: Index := valueOf(&r, item);
+            if kindAt(&r, part) = n_text then
+                appendSpan(&!text, wordOf(&r, entry(&r, part, f_text)));
+            else
+                insertBack(&!text, 1);
+            end if;
+            item := nextOf(&r, item);
+        end while;
+        var first: Index := 0;
+        var after: Index := bufferLength(&text);
+        while (first < after) and isTrimmed(nth(&text, first)) do
+            first := first + 1;
+        end while;
+        var going: Bool := true;
+        while going and (after > first) do
+            if isTrimmed(nth(&text, after - 1)) then
+                after := after - 1;
+            else
+                going := false;
+            end if;
+        end while;
+        var good: Bool := after > first;
+        if good then
+            good := isLetter(nth(&text, first));
+        end if;
+        var i: Index := first;
+        while good and (i < after) do
+            good := isNameByte(nth(&text, i));
+            i := i + 1;
+        end while;
+        var key: Index := 0;
+        if good then
+            key := keep(&~r, substring(wholeSpan(&text), first, after));
+        else
+            refuse(&~r, 7118, pos);
+        end if;
+        destroyFree(text);
+        return key;
+    end;
+
+    -- trans with values under names, the key up to pluralize or
+    -- endtrans, and after pluralize nothing up to endtrans.  It stands
+    -- for the call of the catalog with the key and the values.
+    generic [R: Region]
+    function parseTrans(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let values: Index := parseBindings(&~r, pos, 7126);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "pluralize endtrans");
+        let stop_pos: Pos := stopPos(&r);
+        let at_plural: Bool := stoppedAt(&r, "pluralize");
+        let at_end: Bool := stoppedAt(&r, "endtrans");
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let key: Index := transKey(&~r, parts, pos);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if at_plural then
+            let count: Index := keep(&~r, "count");
+            if not listHasNamed(&r, values, count) then
+                refuse(&~r, 7119, stop_pos);
+                return 0;
+            end if;
+            let more: Index := parseNodes(&~r, "endtrans");
+            if not stoppedAt(&r, "endtrans") then
+                refuse(&~r, 7100, pos);
+                sayOn(&~r, "{% trans %} without {% endtrans %}");
+                return 0;
+            end if;
+            var item: Index := firstOf(&r, more);
+            while item /= 0 do
+                if not isBlank(&r, valueOf(&r, item)) then
+                    refuse(&~r, 7120, stop_pos);
+                end if;
+                item := nextOf(&r, item);
+            end while;
+        else if not at_end then
+            refuse(&~r, 7100, pos);
+            sayOn(&~r, "{% trans %} without {% endtrans %}");
+            return 0;
+        end if;
+        let call: Index := pairCell(&~r, e_trans, pos, values, 0);
+        setEntry(&~r, call, f_text, key);
+        return pairCell(&~r, n_out, pos, call, 0);
+    end;
+
+    -- filter with filters and the parts up to endfilter.
+    generic [R: Region]
+    function parseFilterBlock(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let filters: Index := newList(&~r);
+        var going: Bool := true;
+        while going and (not hasFailed(&r)) do
+            let name: Index := expectName(&~r);
+            var values: Index := 0;
+            if peekOp(&r, "(") then
+                advance(&~r);
+                values := parseArguments(&~r, 7019, false);
+            else
+                values := newList(&~r);
+            end if;
+            let filter: Index := pairCell(&~r, k_filter, pos, values, 0);
+            setEntry(&~r, filter, f_text, name);
+            listAdd(&~r, filters, filter);
+            if peekOp(&r, "|") then
+                advance(&~r);
+            else
+                going := false;
+            end if;
+        end while;
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if tokensLeft(&r) > 0 then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% filter %} takes filters separated by |, and nothing else");
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "endfilter");
+        if not stoppedAt(&r, "endfilter") then
+            refuse(&~r, 7100, pos);
+            sayOn(&~r, "{% filter %} without {% endfilter %}");
+        end if;
+        return pairCell(&~r, n_filter_block, pos, filters, parts);
+    end;
+
+    -- call with the call of a macro and the parts up to endcall, which
+    -- are what caller stands for in the macro.
+    generic [R: Region]
+    function parseCall(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        if peekOp(&r, "(") then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% call %} takes one macro call, and caller() takes no parameters: {% call(x) m() %} is not supported");
+            return 0;
+        end if;
+        let value: Index := parseExpr(&~r);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if tokensLeft(&r) > 0 then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% call %} takes one macro call");
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "endcall");
+        if not stoppedAt(&r, "endcall") then
+            refuse(&~r, 7100, pos);
+            sayOn(&~r, "{% call %} without {% endcall %}");
+            return 0;
+        end if;
+        if kindAt(&r, value) /= e_call then
+            refuse(&~r, 7101, pos);
+            sayOn(&~r, "{% call %} takes one macro call");
+            return 0;
+        end if;
+        let name: Index := entry(&r, value, f_text);
+        let values: Index := entry(&r, value, f_a);
+        let made: Index := pairCell(&~r, n_call_block, pos, values, parts);
+        setEntry(&~r, made, f_text, name);
+        return made;
+    end;
+
+    -- import with a string, as and a name.
+    generic [R: Region]
+    function parseImport(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let good: Bool := (tokensLeft(&r) = 3) and (kindAhead(&r, 0) = t_string) and isAhead(&r, 1, t_name, "as")
+            and (kindAhead(&r, 2) = t_name);
+        if not good then
+            refuse(&~r, 7032, pos);
+            sayOn(&~r, "{% import %} takes ");
+            if (tokensLeft(&r) = 5) and (kindAhead(&r, 0) = t_string) and isAhead(&r, 1, t_name, "as")
+                and (kindAhead(&r, 2) = t_name) and (isAhead(&r, 3, t_name, "with") or isAhead(&r, 3, t_name, "without"))
+                and isAhead(&r, 4, t_name, "context") then
+                sayOn(&~r, "no `with context': an imported macro does not see the template's data, as in Jinja2 without it");
+            else
+                sayOn(&~r, "a string literal, `as' and a name: {% import \"file\" as name %}");
+            end if;
+            return 0;
+        end if;
+        let file: Index := textAhead(&r, 0);
+        let name: Index := textAhead(&r, 2);
+        let made: Index := pairCell(&~r, n_import_as, pos, name, 0);
+        setEntry(&~r, made, f_text, file);
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseBlock(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let count: Index := tokensLeft(&r);
+        let named: Bool := kindAhead(&r, 0) = t_name;
+        var scoped: Bool := false;
+        var good: Bool := false;
+        if named and (count = 1) then
+            good := true;
+        else if named and (count = 2) and isAhead(&r, 1, t_name, "scoped") then
+            good := true;
+            scoped := true;
+        end if;
+        if not good then
+            if named and (isAhead(&r, 1, t_name, "required")
+                or (isAhead(&r, 1, t_name, "scoped") and isAhead(&r, 2, t_name, "required"))) then
+                refuse(&~r, 7042, pos);
+            else
+                refuse(&~r, 7043, pos);
+            end if;
+            return 0;
+        end if;
+        let name: Index := textAhead(&r, 0);
+        let parts: Index := parseNodes(&~r, "endblock");
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if not stoppedAt(&r, "endblock") then
+            refuse(&~r, 7044, pos);
+            sayOn(&~r, "{% block ");
+            sayWord(&~r, name);
+            sayOn(&~r, " %} without {% endblock %}");
+            return 0;
+        end if;
+        let closing: Index := r->stop_arg;
+        if (closing /= 0) and (closing /= name) then
+            let stop_pos: Pos := stopPos(&r);
+            refuse(&~r, 7045, stop_pos);
+            sayOn(&~r, "{% endblock ");
+            sayWord(&~r, closing);
+            sayOn(&~r, " %} closes {% block ");
+            sayWord(&~r, name);
+            sayOn(&~r, " %}");
+            return 0;
+        end if;
+        let made: Index := pairCell(&~r, n_block, pos, parts, 0);
+        setEntry(&~r, made, f_text, name);
+        if scoped then
+            setEntry(&~r, made, f_b, 1);
+        end if;
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseMacro(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        let name: Index := expectName(&~r);
+        expectOp(&~r, "(");
+        let parameters: Index := newList(&~r);
+        while (not peekOp(&r, ")")) and (not hasFailed(&r)) do
+            let parameter: Index := expectName(&~r);
+            var standing: Index := 0;
+            if peekOp(&r, "=") then
+                advance(&~r);
+                standing := parsePrimary(&~r);
+                if not hasFailed(&r) then
+                    let kind: Index := kindAt(&r, standing);
+                    if not ((kind = e_str) or (kind = e_int) or (kind = e_bool)) then
+                        refuse(&~r, 7046, pos);
+                    end if;
+                end if;
+            end if;
+            let made: Index := pairCell(&~r, k_param, pos, standing, 0);
+            setEntry(&~r, made, f_text, parameter);
+            listAdd(&~r, parameters, made);
+            if peekOp(&r, ",") then
+                advance(&~r);
+            else if not peekOp(&r, ")") then
+                refuse(&~r, 7047, pos);
+            end if;
+        end while;
+        advance(&~r);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if tokensLeft(&r) > 0 then
+            refuse(&~r, 7048, pos);
+            return 0;
+        end if;
+        let parts: Index := parseNodes(&~r, "endmacro");
+        if not stoppedAt(&r, "endmacro") then
+            refuse(&~r, 7049, pos);
+            sayOn(&~r, "{% macro ");
+            sayWord(&~r, name);
+            sayOn(&~r, " %} without {% endmacro %}");
+            return 0;
+        end if;
+        let made: Index := pairCell(&~r, n_macro, pos, parameters, parts);
+        setEntry(&~r, made, f_text, name);
+        return made;
+    end;
+
+    -- from with a string, import and the names of macros.
+    generic [R: Region]
+    function parseFrom(r: &![Reader, R], rest: Index, pos: Pos): Index is
+        tokenizeWord(&~r, rest, pos);
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        if not ((kindAhead(&r, 0) = t_string) and isAhead(&r, 1, t_name, "import")) then
+            refuse(&~r, 7052, pos);
+            return 0;
+        end if;
+        let file: Index := textAhead(&r, 0);
+        advance(&~r);
+        advance(&~r);
+        let names: Index := newList(&~r);
+        var going: Bool := true;
+        while going and (not hasFailed(&r)) do
+            if kindAhead(&r, 0) /= t_name then
+                refuse(&~r, 7051, pos);
+            else if tokensLeft(&r) = 1 then
+                let name: Index := textAhead(&r, 0);
+                listAddWord(&~r, names, name);
+                advance(&~r);
+                going := false;
+            else if isAhead(&r, 1, t_op, ",") then
+                let name: Index := textAhead(&r, 0);
+                listAddWord(&~r, names, name);
+                advance(&~r);
+                advance(&~r);
+            else if isAhead(&r, 1, t_name, "as") then
+                refuse(&~r, 7050, pos);
+            else
+                refuse(&~r, 7051, pos);
+            end if;
+        end while;
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let made: Index := pairCell(&~r, n_from_import, pos, names, 0);
+        setEntry(&~r, made, f_text, file);
+        return made;
+    end;
+
+    ---
+    --- Files
+    ---
+
+    -- The place of a file among the ones handed in, plus one; 0 for a
+    -- name that none has.  The last one of a name counts.
+    generic [R: Region]
+    function fileRow(r: &[Reader, R], name: Index): Index is
+        var row: Index := bufferLength(fileRowsRead(r)) / 3;
+        while row > 0 do
+            row := row - 1;
+            if nth(fileRowsRead(r), row * 3) = name then
+                return row + 1;
+            end if;
+        end while;
+        return 0;
+    end;
+
+    -- Whether a name is a path that begins at the root or leaves the
+    -- directory: the number of the fault, 0 for a name that does
+    -- neither.
+    generic [S: Region]
+    function nameFault(name: Span[Nat8, S]): Index is
+        let size: Index := spanLength(name);
+        if size = 0 then
+            return 7001;
+        end if;
+        if name[0] = '/' then
+            return 7002;
+        end if;
+        var start: Index := 0;
+        while start <= size do
+            var stop: Index := start;
+            while (stop < size) and (name[stop] /= '/') do
+                stop := stop + 1;
+            end while;
+            if (stop - start) = 2 then
+                if (name[start] = '.') and (name[start + 1] = '.') then
+                    return 7003;
+                end if;
+            end if;
+            start := stop + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The parts of a file by its name, read once.  A name that is not
+    -- allowed and a file that was not handed in are faults at the place
+    -- that asks for it.
+    generic [R: Region]
+    function load(r: &![Reader, R], pos: Pos, name: Index): Index is
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        let count: Index := bufferLength(loadedRead(&r)) / 2;
+        var k: Index := 0;
+        while k < count do
+            if nth(loadedRead(&r), k * 2) = name then
+                return nth(loadedRead(&r), (k * 2) + 1);
+            end if;
+            k := k + 1;
+        end while;
+        let fault: Index := nameFault(wordOf(&r, name));
+        if fault /= 0 then
+            refuse(&~r, fault, pos);
+            if (fault = 7002) or (fault = 7003) then
+                sayOn(&~r, "\"");
+                sayWord(&~r, name);
+                if fault = 7002 then
+                    sayOn(&~r, "\": the path is absolute, and a template may only be read from beside the module");
+                else
+                    sayOn(&~r, "\": the path leaves the module's own directory, which is not allowed");
+                end if;
+            end if;
+            return 0;
+        end if;
+        let row: Index := fileRow(&r, name);
+        if row = 0 then
+            refuse(&~r, 7004, pos);
+            sayOn(&~r, "\"");
+            sayWord(&~r, name);
+            sayOn(&~r, "\": cannot read it: ");
+            return 0;
+        end if;
+        let start: Index := nth(fileRowsRead(&r), ((row - 1) * 3) + 1);
+        let size: Index := nth(fileRowsRead(&r), ((row - 1) * 3) + 2);
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, substring(wholeSpan(fileBytesRead(&r)), start, start + size));
+        splitText(&~r, name, wholeSpan(&copy));
+        destroyFree(copy);
+        let parts: Index := parseNodes(&~r, "");
+        if hasFailed(&r) then
+            return 0;
+        end if;
+        insertBack(loadedMut(&~r), name);
+        insertBack(loadedMut(&~r), parts);
+        return parts;
+    end;
+
+    ---
+    --- Inheritance, include and macros
+    ---
+
+    generic [R: Region]
+    function stackHas(r: &[Reader, R], name: Index): Bool is
+        let count: Index := bufferLength(stackRead(r));
+        var k: Index := 0;
+        while k < count do
+            if nth(stackRead(r), k) = name then
+                return true;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    -- The place of a macro by its key, plus one; 0 for a key that none
+    -- has.
+    generic [R: Region]
+    function macroRow(r: &[Reader, R], key: Index): Index is
+        let count: Index := bufferLength(macrosRead(r)) / macro_width;
+        var k: Index := 0;
+        while k < count do
+            if nth(macrosRead(r), k * macro_width) = key then
+                return k + 1;
+            end if;
+            k := k + 1;
+        end while;
+        return 0;
+    end;
+
+    -- Two names with a period between them, as one text.
+    generic [R: Region]
+    function dotted(r: &![Reader, R], space: Index, name: Index): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, wordOf(&r, space));
+        insertBack(&!text, '.');
+        appendSpan(&!text, wordOf(&r, name));
+        let kept: Index := keep(&~r, wholeSpan(&text));
+        destroyFree(text);
+        return kept;
+    end;
+
+    -- Whether a macro has a key that begins with a name and a period.
+    generic [R: Region]
+    function hasSpace(r: &[Reader, R], space: Index): Bool is
+        let prefix: Span[Nat8, R] := wordOf(r, space);
+        let size: Index := spanLength(prefix);
+        let count: Index := bufferLength(macrosRead(r)) / macro_width;
+        var k: Index := 0;
+        while k < count do
+            let key: Span[Nat8, R] := wordOf(r, nth(macrosRead(r), k * macro_width));
+            if spanLength(key) > size then
+                if key[size] = '.' then
+                    var same: Bool := true;
+                    var i: Index := 0;
+                    while same and (i < size) do
+                        same := key[i] = prefix[i];
+                        i := i + 1;
+                    end while;
+                    if same then
+                        return true;
+                    end if;
+                end if;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    -- The macros a list of parts defines at its top, and the ones a
+    -- from or an import brings in, go into the table.  A key defined at
+    -- two places is a fault.
+    generic [R: Region]
+    function collectMacros(r: &![Reader, R], imported: Bool, space: Index, parts: Index): Unit is
+        var item: Index := firstOf(&r, parts);
+        while (item /= 0) and (not hasFailed(&r)) do
+            let part: Index := valueOf(&r, item);
+            let kind: Index := kindAt(&r, part);
+            let pos: Pos := posOf(&r, part);
+            if kind = n_macro then
+                var key: Index := entry(&r, part, f_text);
+                if space /= 0 then
+                    key := dotted(&~r, space, key);
+                end if;
+                let row: Index := macroRow(&r, key);
+                if row /= 0 then
+                    let base: Index := (row - 1) * macro_width;
+                    let there: Pos := Pos(file => nth(macrosRead(&r), base + 3), line => nth(macrosRead(&r), base + 4),
+                        column => nth(macrosRead(&r), base + 5));
+                    if not samePos(there, pos) then
+                        refuse(&~r, 7054, pos);
+                        sayOn(&~r, "the macro ");
+                        sayWord(&~r, key);
+                        sayOn(&~r, " is defined twice");
+                    end if;
+                else
+                    let parameters: Index := entry(&r, part, f_a);
+                    let body_parts: Index := entry(&r, part, f_b);
+                    insertBack(macrosMut(&~r), key);
+                    insertBack(macrosMut(&~r), parameters);
+                    insertBack(macrosMut(&~r), body_parts);
+                    insertBack(macrosMut(&~r), pos.file);
+                    insertBack(macrosMut(&~r), pos.line);
+                    insertBack(macrosMut(&~r), pos.column);
+                    if imported then
+                        insertBack(macrosMut(&~r), 1);
+                    else
+                        insertBack(macrosMut(&~r), 0);
+                    end if;
+                    insertBack(macrosMut(&~r), space);
+                end if;
+            else if kind = n_from_import then
+                let file: Index := entry(&r, part, f_text);
+                if stackHas(&r, file) then
+                    refuse(&~r, 7055, pos);
+                    sayOn(&~r, "\"");
+                    sayWord(&~r, file);
+                    sayOn(&~r, "\" imports from itself");
+                else
+                    let loaded: Index := load(&~r, pos, file);
+                    if not hasFailed(&r) then
+                        insertBack(stackMut(&~r), file);
+                        collectMacros(&~r, true, 0, loaded);
+                        ignore(removeLast(stackMut(&~r)));
+                    end if;
+                    var name: Index := firstOf(&r, entry(&r, part, f_a));
+                    while (name /= 0) and (not hasFailed(&r)) do
+                        let wanted: Index := entry(&r, name, f_text);
+                        if macroRow(&r, wanted) = 0 then
+                            refuse(&~r, 7056, pos);
+                            sayOn(&~r, "\"");
+                            sayWord(&~r, file);
+                            sayOn(&~r, "\" has no macro ");
+                            sayWord(&~r, wanted);
+                        end if;
+                        name := nextOf(&r, name);
+                    end while;
+                end if;
+            else if kind = n_import_as then
+                let file: Index := entry(&r, part, f_text);
+                let name: Index := entry(&r, part, f_a);
+                if stackHas(&r, file) then
+                    refuse(&~r, 7055, pos);
+                    sayOn(&~r, "\"");
+                    sayWord(&~r, file);
+                    sayOn(&~r, "\" imports from itself");
+                else
+                    var known: Bool := false;
+                    let count: Index := bufferLength(spacesRead(&r)) / 2;
+                    var k: Index := 0;
+                    while k < count do
+                        if (nth(spacesRead(&r), k * 2) = name) and (nth(spacesRead(&r), (k * 2) + 1) = file) then
+                            known := true;
+                        end if;
+                        k := k + 1;
+                    end while;
+                    if hasSpace(&r, name) and (not known) then
+                        refuse(&~r, 7102, pos);
+                        sayOn(&~r, "the name ");
+                        sayWord(&~r, name);
+                        sayOn(&~r, " is given to two imports");
+                    else
+                        insertBack(spacesMut(&~r), name);
+                        insertBack(spacesMut(&~r), file);
+                        let loaded: Index := load(&~r, pos, file);
+                        if not hasFailed(&r) then
+                            insertBack(stackMut(&~r), file);
+                            collectMacros(&~r, true, name, loaded);
+                            ignore(removeLast(stackMut(&~r)));
+                        end if;
+                    end if;
+                end if;
+            end if;
+            item := nextOf(&r, item);
+        end while;
+        return nil;
+    end;
+
+    -- The blocks a list of parts defines, also inside its ifs, loops and
+    -- other parts with parts of their own, put at the end of a list in
+    -- the order they are written.
+    generic [R: Region]
+    function collectBlocks(r: &![Reader, R], parts: Index, found: Index): Unit is
+        var item: Index := firstOf(&r, parts);
+        while item /= 0 do
+            let part: Index := valueOf(&r, item);
+            let kind: Index := kindAt(&r, part);
+            if kind = n_block then
+                let pos: Pos := posOf(&r, part);
+                let body_parts: Index := entry(&r, part, f_a);
+                let scoped: Index := entry(&r, part, f_b);
+                let name: Index := entry(&r, part, f_text);
+                let definition: Index := pairCell(&~r, k_block_def, pos, body_parts, scoped);
+                setEntry(&~r, definition, f_text, name);
+                listAdd(&~r, found, definition);
+                collectBlocks(&~r, body_parts, found);
+            else if kind = n_if then
+                var branch: Index := firstOf(&r, entry(&r, part, f_a));
+                while branch /= 0 do
+                    let inner: Index := entry(&r, valueOf(&r, branch), f_b);
+                    collectBlocks(&~r, inner, found);
+                    branch := nextOf(&r, branch);
+                end while;
+                let otherwise: Index := entry(&r, part, f_b);
+                collectBlocks(&~r, otherwise, found);
+            else if kind = n_for then
+                let inner: Index := entry(&r, part, f_d);
+                collectBlocks(&~r, inner, found);
+                let empty: Index := entry(&r, part, f_e);
+                collectBlocks(&~r, empty, found);
+            else if kind = n_set_block then
+                let inner: Index := entry(&r, part, f_a);
+                collectBlocks(&~r, inner, found);
+            else if (kind = n_with) or (kind = n_filter_block) or (kind = n_call_block) then
+                let inner: Index := entry(&r, part, f_b);
+                collectBlocks(&~r, inner, found);
+            end if;
+            item := nextOf(&r, item);
+        end while;
+        return nil;
+    end;
+
+    -- The definitions a list of overrides has for a name, as a list; 0
+    -- when it has none.
+    generic [R: Region]
+    function overridesOf(r: &[Reader, R], overrides: Index, name: Index): Index is
+        if overrides = 0 then
+            return 0;
+        end if;
+        var item: Index := firstOf(r, overrides);
+        while item /= 0 do
+            let one: Index := valueOf(r, item);
+            if entry(r, one, f_text) = name then
+                return entry(r, one, f_a);
+            end if;
+            item := nextOf(r, item);
+        end while;
+        return 0;
+    end;
+
+    -- A part that stands after extends outside a block: nothing for
+    -- what may stand there, a fault for everything else.
+    generic [R: Region]
+    function checkAfterExtends(r: &![Reader, R], part: Index, extends_pos: Pos): Unit is
+        let kind: Index := kindAt(&r, part);
+        let pos: Pos := posOf(&r, part);
+        if kind = n_extends then
+            refuse(&~r, 7058, pos);
+        else if kind = n_text then
+            if not isBlank(&r, part) then
+                refuse(&~r, 7059, pos);
+            end if;
+        else if kind = n_out then
+            refuse(&~r, 7060, pos);
+        else if (kind = n_if) or (kind = n_for) then
+            refuse(&~r, 7061, extends_pos);
+            sayOn(&~r, "an if or a for after {% extends %} and outside a block is dropped by Jinja2; here it is refused");
+        else if (kind = n_set) or (kind = n_set_block) then
+            refuse(&~r, 7103, pos);
+        else if (kind = n_with) or (kind = n_filter_block) or (kind = n_call_block) then
+            refuse(&~r, 7061, pos);
+            sayOn(&~r, "a with, a filter or a call after {% extends %} and outside a block is dropped by Jinja2; here it is refused");
+        else if kind = n_include then
+            refuse(&~r, 7062, pos);
+        else if kind = n_catalog then
+            refuse(&~r, 7128, pos);
+        end if;
+        return nil;
+    end;
+
+    -- The overrides of a template that extends another: for every name
+    -- the definitions handed down to it, then its own.
+    generic [R: Region]
+    function mergedOverrides(r: &![Reader, R], overrides: Index, definitions: Index): Index is
+        let merged: Index := newList(&~r);
+        if overrides /= 0 then
+            var item: Index := firstOf(&r, overrides);
+            while item /= 0 do
+                let one: Index := valueOf(&r, item);
+                let name: Index := entry(&r, one, f_text);
+                let chain: Index := newList(&~r);
+                let handed: Index := entry(&r, one, f_a);
+                listAppend(&~r, chain, handed);
+                let made: Index := pairCell(&~r, k_override, noPos(), chain, 0);
+                setEntry(&~r, made, f_text, name);
+                listAdd(&~r, merged, made);
+                item := nextOf(&r, item);
+            end while;
+        end if;
+        var definition: Index := firstOf(&r, definitions);
+        while definition /= 0 do
+            let one: Index := valueOf(&r, definition);
+            let name: Index := entry(&r, one, f_text);
+            var chain: Index := overridesOf(&r, merged, name);
+            if chain = 0 then
+                chain := newList(&~r);
+                let made: Index := pairCell(&~r, k_override, noPos(), chain, 0);
+                setEntry(&~r, made, f_text, name);
+                listAdd(&~r, merged, made);
+            end if;
+            listAdd(&~r, chain, one);
+            definition := nextOf(&r, definition);
+        end while;
+        return merged;
+    end;
+
+    -- The parts of a template with its includes and blocks resolved, at
+    -- the end of a list.  A template that extends another gives what
+    -- stands before extends and then the other template, with its own
+    -- blocks as overrides; the other template is read first.
+    generic [R: Region]
+    function expandTemplate(r: &![Reader, R], pos: Pos, name: Index, overrides: Index, out: Index): Unit is
+        if hasFailed(&r) then
+            return nil;
+        end if;
+        if stackHas(&r, name) then
+            refuse(&~r, 7057, pos);
+            sayOn(&~r, "\"");
+            sayWord(&~r, name);
+            sayOn(&~r, "\" includes or extends itself: ");
+            let count: Index := bufferLength(stackRead(&r));
+            var k: Index := 0;
+            while k < count do
+                let earlier: Index := nth(stackRead(&r), k);
+                sayWord(&~r, earlier);
+                sayOn(&~r, " -> ");
+                k := k + 1;
+            end while;
+            sayWord(&~r, name);
+            return nil;
+        end if;
+        if bufferLength(stackRead(&r)) >= deepest then
+            refuse(&~r, 7129, pos);
+            return nil;
+        end if;
+        insertBack(stackMut(&~r), name);
+        let parts: Index := load(&~r, pos, name);
+        if not hasFailed(&r) then
+            collectMacros(&~r, false, 0, parts);
+        end if;
+        if not hasFailed(&r) then
+            var extends_item: Index := 0;
+            var item: Index := firstOf(&r, parts);
+            while (item /= 0) and (extends_item = 0) do
+                if kindAt(&r, valueOf(&r, item)) = n_extends then
+                    extends_item := item;
+                end if;
+                item := nextOf(&r, item);
+            end while;
+            if extends_item = 0 then
+                let first: Index := firstOf(&r, parts);
+                expandItems(&~r, overrides, 0, first, 0, out);
+            else
+                let extends_part: Index := valueOf(&r, extends_item);
+                let extends_pos: Pos := posOf(&r, extends_part);
+                let parent: Index := entry(&r, extends_part, f_text);
+                let after: Index := newList(&~r);
+                item := nextOf(&r, extends_item);
+                while (item /= 0) and (not hasFailed(&r)) do
+                    let part: Index := valueOf(&r, item);
+                    checkAfterExtends(&~r, part, extends_pos);
+                    listAdd(&~r, after, part);
+                    item := nextOf(&r, item);
+                end while;
+                if not hasFailed(&r) then
+                    let definitions: Index := newList(&~r);
+                    collectBlocks(&~r, after, definitions);
+                    var definition: Index := firstOf(&r, definitions);
+                    while definition /= 0 do
+                        let one: Index := valueOf(&r, definition);
+                        let at: Pos := posOf(&r, one);
+                        let one_text: Index := entry(&r, one, f_text);
+                        insertBack(definedMut(&~r), one_text);
+                        insertBack(definedMut(&~r), at.file);
+                        insertBack(definedMut(&~r), at.line);
+                        insertBack(definedMut(&~r), at.column);
+                        definition := nextOf(&r, definition);
+                    end while;
+                    let merged: Index := mergedOverrides(&~r, overrides, definitions);
+                    let above: Index := newList(&~r);
+                    expandTemplate(&~r, extends_pos, parent, merged, above);
+                    let parts_first: Index := firstOf(&r, parts);
+                    expandItems(&~r, overrides, 0, parts_first, extends_item, out);
+                    listAppend(&~r, out, above);
+                end if;
+            end if;
+        end if;
+        if not hasFailed(&r) then
+            ignore(removeLast(stackMut(&~r)));
+        end if;
+        return nil;
+    end;
+
+    -- Resolves the parts of a chain of items up to one of them, at the
+    -- end of a list.  supers is the item of the chain of definitions
+    -- above the block being resolved: what super stands for in it.
+    generic [R: Region]
+    function expandItems(r: &![Reader, R], overrides: Index, supers: Index, first: Index, stop: Index, out: Index): Unit is
+        var item: Index := first;
+        while (item /= stop) and (item /= 0) and (not hasFailed(&r)) do
+            let item_value: Index := valueOf(&r, item);
+            expandPart(&~r, overrides, supers, item_value, out);
+            item := nextOf(&r, item);
+        end while;
+        return nil;
+    end;
+
+    -- The parts of a list resolved, as a list of its own.
+    generic [R: Region]
+    function expandList(r: &![Reader, R], overrides: Index, supers: Index, parts: Index): Index is
+        let out: Index := newList(&~r);
+        let parts_first: Index := firstOf(&r, parts);
+        expandItems(&~r, overrides, supers, parts_first, 0, out);
+        return out;
+    end;
+
+    -- The definition of a block that wins, with super in it standing
+    -- for the rest of its chain.  Whether it sees the names of the loops
+    -- around it is said by the block at the place it is put.
+    generic [R: Region]
+    function expandChain(r: &![Reader, R], overrides: Index, chain_item: Index, scoped: Index): Index is
+        var inner: Index := 0;
+        if chain_item = 0 then
+            inner := newList(&~r);
+        else
+            let definition: Index := valueOf(&r, chain_item);
+            let above: Index := nextOf(&r, chain_item);
+            let definition_a: Index := entry(&r, definition, f_a);
+            inner := expandList(&~r, overrides, above, definition_a);
+        end if;
+        return pairCell(&~r, n_scope, noPos(), inner, scoped);
+    end;
+
+    generic [R: Region]
+    function expandPart(r: &![Reader, R], overrides: Index, supers: Index, part: Index, out: Index): Unit is
+        let kind: Index := kindAt(&r, part);
+        let pos: Pos := posOf(&r, part);
+        if not deeper(&~r, pos) then
+            return nil;
+        end if;
+        if kind = n_block then
+            let name: Index := entry(&r, part, f_text);
+            let scoped: Index := entry(&r, part, f_b);
+            insertBack(usedMut(&~r), name);
+            let chain: Index := newList(&~r);
+            let handed: Index := overridesOf(&r, overrides, name);
+            if handed /= 0 then
+                listAppend(&~r, chain, handed);
+            end if;
+            let part_a: Index := entry(&r, part, f_a);
+            let own: Index := pairCell(&~r, k_block_def, pos, part_a, scoped);
+            listAdd(&~r, chain, own);
+            let chain_first: Index := firstOf(&r, chain);
+            let made: Index := expandChain(&~r, overrides, chain_first, scoped);
+            listAdd(&~r, out, made);
+        else if kind = n_out then
+            let value: Index := entry(&r, part, f_a);
+            var is_super: Bool := false;
+            if value /= 0 then
+                if kindAt(&r, value) = e_call then
+                    is_super := wordIs(&r, entry(&r, value, f_text), "super");
+                end if;
+            end if;
+            if not is_super then
+                listAdd(&~r, out, part);
+            else if countOf(&r, entry(&r, value, f_a)) /= 0 then
+                refuse(&~r, 7064, pos);
+            else if supers = 0 then
+                refuse(&~r, 7063, pos);
+            else
+                let made: Index := expandChain(&~r, overrides, supers, 1);
+                listAdd(&~r, out, made);
+            end if;
+        else if kind = n_include then
+            let inner: Index := newList(&~r);
+            let part_text: Index := entry(&r, part, f_text);
+            expandTemplate(&~r, pos, part_text, 0, inner);
+            let made: Index := pairCell(&~r, n_included, noPos(), inner, 0);
+            listAdd(&~r, out, made);
+        else if kind = n_if then
+            let part_b: Index := entry(&r, part, f_b);
+            let otherwise: Index := expandList(&~r, overrides, supers, part_b);
+            let branches: Index := newList(&~r);
+            var item: Index := firstOf(&r, entry(&r, part, f_a));
+            while (item /= 0) and (not hasFailed(&r)) do
+                let branch: Index := valueOf(&r, item);
+                let branch_b: Index := entry(&r, branch, f_b);
+                let inner: Index := expandList(&~r, overrides, supers, branch_b);
+                let branch_pos: Pos := posOf(&r, branch);
+                let branch_a: Index := entry(&r, branch, f_a);
+                let made: Index := pairCell(&~r, k_branch, branch_pos, branch_a, inner);
+                listAdd(&~r, branches, made);
+                item := nextOf(&r, item);
+            end while;
+            let made: Index := pairCell(&~r, n_if, pos, branches, otherwise);
+            listAdd(&~r, out, made);
+        else if kind = n_for then
+            let part_e: Index := entry(&r, part, f_e);
+            let empty: Index := expandList(&~r, overrides, supers, part_e);
+            let part_d: Index := entry(&r, part, f_d);
+            let inner: Index := expandList(&~r, overrides, supers, part_d);
+            let part_a: Index := entry(&r, part, f_a);
+            let part_b: Index := entry(&r, part, f_b);
+            let made: Index := pairCell(&~r, n_for, pos, part_a, part_b);
+            let part_c: Index := entry(&r, part, f_c);
+            setEntry(&~r, made, f_c, part_c);
+            setEntry(&~r, made, f_d, inner);
+            setEntry(&~r, made, f_e, empty);
+            listAdd(&~r, out, made);
+        else if kind = n_set_block then
+            let part_a: Index := entry(&r, part, f_a);
+            let inner: Index := expandList(&~r, overrides, supers, part_a);
+            let made: Index := pairCell(&~r, n_set_block, pos, inner, 0);
+            let part_text: Index := entry(&r, part, f_text);
+            setEntry(&~r, made, f_text, part_text);
+            listAdd(&~r, out, made);
+        else if (kind = n_with) or (kind = n_filter_block) or (kind = n_call_block) then
+            let part_b: Index := entry(&r, part, f_b);
+            let inner: Index := expandList(&~r, overrides, supers, part_b);
+            let part_a: Index := entry(&r, part, f_a);
+            let made: Index := pairCell(&~r, kind, pos, part_a, inner);
+            let part_text: Index := entry(&r, part, f_text);
+            setEntry(&~r, made, f_text, part_text);
+            listAdd(&~r, out, made);
+        else if (kind = n_macro) or (kind = n_from_import) or (kind = n_import_as) then
+            skip;
+        else if kind = n_extends then
+            refuse(&~r, 7065, pos);
+        else
+            listAdd(&~r, out, part);
+        end if;
+        shallower(&~r);
+        return nil;
+    end;
+
+    -- Reads a template by its name and resolves it: the parts of the
+    -- whole, the macros with their own includes resolved, and a fault
+    -- for a block that is defined over one no template above has.
+    generic [R: Region]
+    function resolveAll(r: &![Reader, R], pos: Pos, name: Index): Unit is
+        let out: Index := newList(&~r);
+        r->root := out;
+        expandTemplate(&~r, pos, name, 0, out);
+        if hasFailed(&r) then
+            return nil;
+        end if;
+        let count: Index := bufferLength(macrosRead(&r)) / macro_width;
+        var k: Index := count;
+        while (k > 0) and (not hasFailed(&r)) do
+            k := k - 1;
+            let base: Index := k * macro_width;
+            let body_parts: Index := nth(macrosRead(&r), base + 2);
+            r->depth := 0;
+            let resolved: Index := expandList(&~r, 0, 0, body_parts);
+            storeNth(macrosMut(&~r), base + 2, resolved);
+        end while;
+        while bufferLength(macrosRead(&r)) > (count * macro_width) do
+            ignore(removeLast(macrosMut(&~r)));
+        end while;
+        let blocks: Index := bufferLength(definedRead(&r)) / 4;
+        k := 0;
+        while (k < blocks) and (not hasFailed(&r)) do
+            let block_name: Index := nth(definedRead(&r), k * 4);
+            var is_used: Bool := false;
+            let uses: Index := bufferLength(usedRead(&r));
+            var u: Index := 0;
+            while (u < uses) and (not is_used) do
+                is_used := nth(usedRead(&r), u) = block_name;
+                u := u + 1;
+            end while;
+            if not is_used then
+                let at: Pos := Pos(file => nth(definedRead(&r), (k * 4) + 1), line => nth(definedRead(&r), (k * 4) + 2),
+                    column => nth(definedRead(&r), (k * 4) + 3));
+                refuse(&~r, 7066, at);
+                sayOn(&~r, "the block ");
+                sayWord(&~r, block_name);
+                sayOn(&~r, " is defined here, and no template this one extends has a block of that name; Jinja2 drops it without a word, and here it is refused");
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- A literal in the place of a name
+    ---
+
+    -- A value with a literal in the place of a name.  A field of the
+    -- name is a fault: a literal has none.
+    generic [R: Region]
+    function substValue(r: &![Reader, R], parameter: Index, literal: Index, value: Index): Index is
+        if (value = 0) or hasFailed(&r) then
+            return value;
+        end if;
+        let kind: Index := kindAt(&r, value);
+        let pos: Pos := posOf(&r, value);
+        let text: Index := entry(&r, value, f_text);
+        let a: Index := entry(&r, value, f_a);
+        let b: Index := entry(&r, value, f_b);
+        let c: Index := entry(&r, value, f_c);
+        if kind = e_path then
+            let first: Index := firstOf(&r, a);
+            if entry(&r, first, f_text) /= parameter then
+                return value;
+            end if;
+            if countOf(&r, a) = 1 then
+                return literal;
+            end if;
+            refuse(&~r, 7088, pos);
+            sayOn(&~r, "the parameter ");
+            sayWord(&~r, parameter);
+            sayOn(&~r, " is a literal here, and a literal has no fields");
+            return value;
+        end if;
+        if kind = e_filter then
+            let values: Index := substValues(&~r, parameter, literal, b);
+            let inner: Index := substValue(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, inner, values);
+            setEntry(&~r, made, f_text, text);
+            return made;
+        end if;
+        if (kind = e_not) or (kind = e_test) then
+            let inner: Index := substValue(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, inner, 0);
+            setEntry(&~r, made, f_text, text);
+            setEntry(&~r, made, f_c, c);
+            return made;
+        end if;
+        if (kind = e_and) or (kind = e_or) or (kind = e_cmp) or (kind = e_concat) or (kind = e_arith) or (kind = e_in) then
+            let right: Index := substValue(&~r, parameter, literal, b);
+            let left: Index := substValue(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, left, right);
+            setEntry(&~r, made, f_text, text);
+            setEntry(&~r, made, f_c, c);
+            return made;
+        end if;
+        if kind = e_call then
+            let values: Index := substValues(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, values, 0);
+            setEntry(&~r, made, f_text, text);
+            return made;
+        end if;
+        if kind = e_cond then
+            let otherwise: Index := substValue(&~r, parameter, literal, c);
+            let condition: Index := substValue(&~r, parameter, literal, b);
+            let chosen: Index := substValue(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, chosen, condition);
+            setEntry(&~r, made, f_c, otherwise);
+            return made;
+        end if;
+        if kind = e_trans then
+            let values: Index := substNamed(&~r, parameter, literal, a);
+            let made: Index := pairCell(&~r, kind, pos, values, 0);
+            setEntry(&~r, made, f_text, text);
+            return made;
+        end if;
+        return value;
+    end;
+
+    -- A list of values, each with the literal in the place of the name.
+    generic [R: Region]
+    function substValues(r: &![Reader, R], parameter: Index, literal: Index, values: Index): Index is
+        let made: Index := newList(&~r);
+        var item: Index := firstOf(&r, values);
+        while item /= 0 do
+            let item_value: Index := valueOf(&r, item);
+            let one: Index := substValue(&~r, parameter, literal, item_value);
+            listAdd(&~r, made, one);
+            item := nextOf(&r, item);
+        end while;
+        return made;
+    end;
+
+    -- A list of values under names, each value with the literal in the
+    -- place of the name.
+    generic [R: Region]
+    function substNamed(r: &![Reader, R], parameter: Index, literal: Index, values: Index): Index is
+        let made: Index := newList(&~r);
+        var item: Index := firstOf(&r, values);
+        while item /= 0 do
+            let named: Index := valueOf(&r, item);
+            let named_a: Index := entry(&r, named, f_a);
+            let one: Index := substValue(&~r, parameter, literal, named_a);
+            let named_pos: Pos := posOf(&r, named);
+            let copy: Index := pairCell(&~r, k_named, named_pos, one, 0);
+            let named_text: Index := entry(&r, named, f_text);
+            setEntry(&~r, copy, f_text, named_text);
+            listAdd(&~r, made, copy);
+            item := nextOf(&r, item);
+        end while;
+        return made;
+    end;
+
+    -- One part with the literal in the place of the name.
+    generic [R: Region]
+    function substPart(r: &![Reader, R], parameter: Index, literal: Index, part: Index, bindings: Index): Index is
+        let kind: Index := kindAt(&r, part);
+        let pos: Pos := posOf(&r, part);
+        let text: Index := entry(&r, part, f_text);
+        let a: Index := entry(&r, part, f_a);
+        let b: Index := entry(&r, part, f_b);
+        var made: Index := part;
+        if (kind = n_set) or (kind = n_out) then
+            let value: Index := substValue(&~r, parameter, literal, a);
+            made := pairCell(&~r, kind, pos, value, 0);
+            setEntry(&~r, made, f_text, text);
+        else if kind = n_set_block then
+            let inner: Index := substParts(&~r, parameter, literal, a);
+            made := pairCell(&~r, kind, pos, inner, 0);
+            setEntry(&~r, made, f_text, text);
+        else if kind = n_if then
+            let otherwise: Index := substParts(&~r, parameter, literal, b);
+            let branches: Index := newList(&~r);
+            var item: Index := firstOf(&r, a);
+            while item /= 0 do
+                let branch: Index := valueOf(&r, item);
+                let branch_b: Index := entry(&r, branch, f_b);
+                let inner: Index := substParts(&~r, parameter, literal, branch_b);
+                let branch_a: Index := entry(&r, branch, f_a);
+                let condition: Index := substValue(&~r, parameter, literal, branch_a);
+                let branch_pos: Pos := posOf(&r, branch);
+                let copy: Index := pairCell(&~r, k_branch, branch_pos, condition, inner);
+                listAdd(&~r, branches, copy);
+                item := nextOf(&r, item);
+            end while;
+            made := pairCell(&~r, kind, pos, branches, otherwise);
+        else if kind = n_for then
+            let condition: Index := entry(&r, part, f_c);
+            let parts: Index := entry(&r, part, f_d);
+            let part_e: Index := entry(&r, part, f_e);
+            let empty: Index := substParts(&~r, parameter, literal, part_e);
+            var inner: Index := parts;
+            var checked: Index := condition;
+            if not listHasWord(&r, a, parameter) then
+                inner := substParts(&~r, parameter, literal, parts);
+                checked := substValue(&~r, parameter, literal, condition);
+            end if;
+            let sequence: Index := substValue(&~r, parameter, literal, b);
+            made := pairCell(&~r, kind, pos, a, sequence);
+            setEntry(&~r, made, f_c, checked);
+            setEntry(&~r, made, f_d, inner);
+            setEntry(&~r, made, f_e, empty);
+        else if kind = n_with then
+            let hidden: Bool := listHasNamed(&r, a, parameter);
+            var inner: Index := b;
+            if not hidden then
+                inner := substParts(&~r, parameter, literal, b);
+            end if;
+            made := pairCell(&~r, kind, pos, bindings, inner);
+        else if kind = n_filter_block then
+            let inner: Index := substParts(&~r, parameter, literal, b);
+            let filters: Index := newList(&~r);
+            var item: Index := firstOf(&r, a);
+            while item /= 0 do
+                let filter: Index := valueOf(&r, item);
+                let filter_a: Index := entry(&r, filter, f_a);
+                let values: Index := substValues(&~r, parameter, literal, filter_a);
+                let filter_pos: Pos := posOf(&r, filter);
+                let copy: Index := pairCell(&~r, k_filter, filter_pos, values, 0);
+                let filter_text: Index := entry(&r, filter, f_text);
+                setEntry(&~r, copy, f_text, filter_text);
+                listAdd(&~r, filters, copy);
+                item := nextOf(&r, item);
+            end while;
+            made := pairCell(&~r, kind, pos, filters, inner);
+        else if kind = n_call_block then
+            let inner: Index := substParts(&~r, parameter, literal, b);
+            let values: Index := substValues(&~r, parameter, literal, a);
+            made := pairCell(&~r, kind, pos, values, inner);
+            setEntry(&~r, made, f_text, text);
+        else if kind = n_scope then
+            let inner: Index := substParts(&~r, parameter, literal, a);
+            made := pairCell(&~r, kind, pos, inner, b);
+        else if kind = n_included then
+            let inner: Index := substParts(&~r, parameter, literal, a);
+            made := pairCell(&~r, kind, pos, inner, 0);
+        end if;
+        return made;
+    end;
+
+    -- A chain of items with the literal in the place of the name, as a
+    -- chain of its own.  A set of the name hides the literal from the
+    -- items after it, which are kept as they are.  The values of every
+    -- with are made first, in their order, and then the items from the
+    -- last one to the first, as the compiler makes them.
+    generic [R: Region]
+    function substItems(r: &![Reader, R], parameter: Index, literal: Index, first: Index): Index is
+        var items: Buffer[Index] := allocateEmpty();
+        var early: Buffer[Index] := allocateEmpty();
+        var rest: Index := 0;
+        var item: Index := first;
+        var going: Bool := true;
+        while going and (item /= 0) do
+            insertBack(&!items, item);
+            let part: Index := valueOf(&r, item);
+            let kind: Index := kindAt(&r, part);
+            var bindings: Index := 0;
+            if kind = n_with then
+                let part_a: Index := entry(&r, part, f_a);
+                bindings := substNamed(&~r, parameter, literal, part_a);
+            end if;
+            insertBack(&!early, bindings);
+            if ((kind = n_set) or (kind = n_set_block)) and (entry(&r, part, f_text) = parameter) then
+                rest := nextOf(&r, item);
+                going := false;
+            end if;
+            item := nextOf(&r, item);
+        end while;
+        var k: Index := bufferLength(&items);
+        while k > 0 do
+            k := k - 1;
+            let part: Index := valueOf(&r, nth(&items, k));
+            let made: Index := substPart(&~r, parameter, literal, part, nth(&early, k));
+            let copy: Index := newCell(&~r, k_item, noPos());
+            setEntry(&~r, copy, f_a, made);
+            setEntry(&~r, copy, f_next, rest);
+            rest := copy;
+        end while;
+        destroyFree(items);
+        destroyFree(early);
+        return rest;
+    end;
+
+    -- A list of parts with the literal in the place of the name.
+    generic [R: Region]
+    function substParts(r: &![Reader, R], parameter: Index, literal: Index, parts: Index): Index is
+        let made: Index := newList(&~r);
+        let parts_first: Index := firstOf(&r, parts);
+        let first: Index := substItems(&~r, parameter, literal, parts_first);
+        setEntry(&~r, made, f_a, first);
+        return made;
+    end;
+
+    ---
+    --- The HTML around a value
+    ---
+
+    -- Where in the HTML a text has come to.
+    constant x_text: Index := 0;
+    constant x_lt: Index := 1;
+    constant x_bang: Index := 2;
+    constant x_comment: Index := 3;
+    constant x_decl: Index := 4;
+    constant x_tag_name: Index := 5;
+    constant x_in_tag: Index := 6;
+    constant x_in_end_tag: Index := 7;
+    constant x_attr_name: Index := 8;
+    constant x_after_attr: Index := 9;
+    constant x_before_value: Index := 10;
+    constant x_value: Index := 11;
+    constant x_raw: Index := 12;
+    constant x_script: Index := 13;
+    constant x_style: Index := 14;
+
+    -- What the value of an attribute is.
+    constant v_normal: Index := 0;
+    constant v_url: Index := 1;
+    constant v_js: Index := 2;
+    constant v_css: Index := 3;
+
+    -- Where in a script a text has come to.
+    constant j_code: Index := 1;
+    constant j_word: Index := 2;
+    constant j_slash: Index := 3;
+    constant j_str: Index := 4;
+    constant j_str_esc: Index := 5;
+    constant j_template: Index := 6;
+    constant j_template_esc: Index := 7;
+    constant j_line_comment: Index := 8;
+    constant j_block_comment: Index := 9;
+    constant j_regex: Index := 10;
+    constant j_regex_esc: Index := 11;
+
+    -- Where in a style a text has come to.
+    constant s_code: Index := 1;
+    constant s_slash: Index := 2;
+    constant s_str: Index := 3;
+    constant s_str_esc: Index := 4;
+    constant s_comment: Index := 5;
+    constant s_url: Index := 6;
+
+    -- How the value of an attribute is quoted.
+    constant q_double: Index := 1;
+    constant q_single: Index := 2;
+    constant q_none: Index := 3;
+
+    -- A place in the HTML.  A name it holds is a run of bytes of the
+    -- reader, given by where it begins and how long it is.  count is
+    -- the number of dashes seen, or how much of an end tag.  mark says
+    -- whether a tag name is the one of an end tag, and which element a
+    -- raw text belongs to.  What a place has no use for is 0, so that
+    -- two places are the same when all their entries are.
+    record Place: Free is
+        state: Index;
+        count: Index;
+        mark: Index;
+        tag_at: Index;
+        tag_size: Index;
+        name_at: Index;
+        name_size: Index;
+        quote: Index;
+        kind: Index;
+        part: Index;
+        inner: Index;
+        flag: Index;
+        word_at: Index;
+        word_size: Index;
+    end;
+
+    -- A place in a script or a style: where it is, a yes or no or a
+    -- quote that belongs to it, and a run of bytes.
+    record Inner: Free is
+        state: Index;
+        flag: Index;
+        at: Index;
+        size: Index;
+    end;
+
+    generic [R: Region]
+    function placeBytesRead(r: &[Reader, R]): &[Buffer[Nat8], R] is
+        return &(r->place_bytes);
+    end;
+
+    generic [R: Region]
+    function placeBytesMut(r: &![Reader, R]): &![Buffer[Nat8], R] is
+        return &!(r->place_bytes);
+    end;
+
+    function bit(yes: Bool): Index is
+        if yes then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    function plain(state: Index): Place is
+        return Place(state => state, count => 0, mark => 0, tag_at => 0, tag_size => 0, name_at => 0, name_size => 0, quote => 0, kind => 0, part => 0, inner => 0, flag => 0, word_at => 0, word_size => 0);
+    end;
+
+    function counted(state: Index, count: Index): Place is
+        return Place(state => state, count => count, mark => 0, tag_at => 0, tag_size => 0, name_at => 0, name_size => 0, quote => 0, kind => 0, part => 0, inner => 0, flag => 0, word_at => 0, word_size => 0);
+    end;
+
+    -- A place that keeps the tag of another.
+    function tagged(state: Index, x: Place): Place is
+        return Place(state => state, count => 0, mark => 0, tag_at => x.tag_at, tag_size => x.tag_size, name_at => 0, name_size => 0, quote => 0, kind => 0, part => 0, inner => 0, flag => 0, word_at => 0, word_size => 0);
+    end;
+
+    -- A place that keeps the tag and the attribute of another.
+    function placeNamed(state: Index, x: Place): Place is
+        return Place(state => state, count => 0, mark => 0, tag_at => x.tag_at, tag_size => x.tag_size, name_at => x.name_at, name_size => x.name_size, quote => 0, kind => 0, part => 0, inner => 0, flag => 0, word_at => 0, word_size => 0);
+    end;
+
+    function sub(state: Index, flag: Index): Inner is
+        return Inner(state => state, flag => flag, at => 0, size => 0);
+    end;
+
+    function subWord(state: Index, at: Index, size: Index): Inner is
+        return Inner(state => state, flag => 0, at => at, size => size);
+    end;
+
+    function innerOf(x: Place): Inner is
+        return Inner(state => x.inner, flag => x.flag, at => x.word_at, size => x.word_size);
+    end;
+
+    -- A place with another script or style in it.
+    function withInner(x: Place, j: Inner): Place is
+        return Place(state => x.state, count => x.count, mark => x.mark, tag_at => x.tag_at, tag_size => x.tag_size, name_at => x.name_at, name_size => x.name_size, quote => x.quote, kind => x.kind, part => x.part, inner => j.state, flag => j.flag, word_at => j.at, word_size => j.size);
+    end;
+
+    -- A script or a style with its count of the end tag.
+    function element(state: Index, j: Inner, count: Index): Place is
+        return Place(state => state, count => count, mark => 0, tag_at => 0, tag_size => 0, name_at => 0, name_size => 0, quote => 0, kind => 0, part => 0, inner => j.state, flag => j.flag, word_at => j.at, word_size => j.size);
+    end;
+
+    -- Where a run of bytes with one more byte begins.  A run that ends
+    -- where the bytes end grows in place; another is written anew, so a
+    -- run that is held elsewhere stays as it is.
+    generic [R: Region]
+    function grown(r: &![Reader, R], at: Index, size: Index, byte: Nat8): Index is
+        let total: Index := bufferLength(placeBytesRead(&r));
+        if (size > 0) and ((at + size) = total) then
+            insertBack(placeBytesMut(&~r), byte);
+            return at;
+        end if;
+        var k: Index := 0;
+        while k < size do
+            let moved: Nat8 := nth(placeBytesRead(&r), at + k);
+            insertBack(placeBytesMut(&~r), moved);
+            k := k + 1;
+        end while;
+        insertBack(placeBytesMut(&~r), byte);
+        return total;
+    end;
+
+    -- Whether a run of bytes is a word, small and capital letters
+    -- counted as the same.
+    -- Where in a script a place stands, as the texts of faults add it.
+    function jsWhere(inner: Index, flag: Index): Span[Nat8, Static] is
+        if (inner = j_slash) and (flag /= 0) then
+            return ", at the start of a regular expression";
+        end if;
+        if inner = j_word then
+            return ", right after a name or a number";
+        end if;
+        if (inner = j_str) or (inner = j_str_esc) then
+            return ", in a string";
+        end if;
+        if (inner = j_template) or (inner = j_template_esc) then
+            return ", in a template literal";
+        end if;
+        if (inner = j_line_comment) or (inner = j_block_comment) then
+            return ", in a comment";
+        end if;
+        if (inner = j_regex) or (inner = j_regex_esc) then
+            return ", in a regular expression";
+        end if;
+        return "";
+    end;
+
+    -- Where in a style a place stands, as the texts of faults add it.
+    function cssWhere(inner: Index): Span[Nat8, Static] is
+        if (inner = s_str) or (inner = s_str_esc) then
+            return ", in a string";
+        end if;
+        if inner = s_comment then
+            return ", in a comment";
+        end if;
+        if inner = s_url then
+            return ", in url( )";
+        end if;
+        return "";
+    end;
+
+    -- The words for an attribute: what is said of it, and its name.
+    generic [R: Region, O: Region]
+    function describeAttribute(r: &[Reader, R], x: Place, said: Span[Nat8, Static], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, said);
+        appendSpan(&~out, substring(wholeSpan(placeBytesRead(r)), x.name_at, x.name_at + x.name_size));
+        return nil;
+    end;
+
+    generic [R: Region, O: Region]
+    function describePlace(reader: &[Reader, R], place: Place, out: &![Buffer[Nat8], O]): Unit is
+        let x: Place := place;
+        if x.state = x_text then
+            appendSpan(&~out, "HTML text");
+        else if x.state = x_lt then
+            appendSpan(&~out, "right after <, where a tag name goes");
+        else if (x.state = x_bang) or (x.state = x_decl) then
+            appendSpan(&~out, "a <! declaration");
+        else if x.state = x_comment then
+            appendSpan(&~out, "an HTML comment");
+        else if x.state = x_tag_name then
+            appendSpan(&~out, "a tag name");
+        else if x.state = x_in_tag then
+            appendSpan(&~out, "a tag, between its attributes");
+        else if x.state = x_in_end_tag then
+            appendSpan(&~out, "an end tag");
+        else if x.state = x_attr_name then
+            appendSpan(&~out, "an attribute name");
+        else if x.state = x_after_attr then
+            describeAttribute(reader, x, "a tag, after the attribute name ", &~out);
+        else if (x.state = x_before_value) or ((x.state = x_value) and (x.quote = q_none)) then
+            describeAttribute(reader, x, "the unquoted value of the attribute ", &~out);
+            appendSpan(&~out, " (quote the value)");
+        else if x.state = x_value then
+            describeValue(reader, x, &~out);
+        else if x.state = x_script then
+            appendSpan(&~out, "a <script> element");
+            appendSpan(&~out, jsWhere(x.inner, x.flag));
+        else if x.state = x_style then
+            appendSpan(&~out, "a <style> element");
+            appendSpan(&~out, cssWhere(x.inner));
+        else if x.mark = 1 then
+            appendSpan(&~out, "a <title> element");
+        else
+            appendSpan(&~out, "a <textarea> element");
+        end if;
+        return nil;
+    end;
+
+    -- The words for the quoted value of an attribute.
+    generic [R: Region, O: Region]
+    function describeValue(r: &[Reader, R], x: Place, out: &![Buffer[Nat8], O]): Unit is
+        if x.kind = v_url then
+            if x.part = 0 then
+                describeAttribute(r, x, "the start of the URL in the attribute ", &~out);
+            else if x.part = 1 then
+                describeAttribute(r, x, "the path of the URL in the attribute ", &~out);
+            else
+                describeAttribute(r, x, "the query of the URL in the attribute ", &~out);
+            end if;
+        else if x.kind = v_js then
+            describeAttribute(r, x, "the JavaScript of the attribute ", &~out);
+            appendSpan(&~out, jsWhere(x.inner, x.flag));
+        else if x.kind = v_css then
+            describeAttribute(r, x, "the CSS of the attribute ", &~out);
+            appendSpan(&~out, cssWhere(x.inner));
+        else
+            describeAttribute(r, x, "the value of the attribute ", &~out);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function runIs(r: &[Reader, R], at: Index, size: Index, word: Span[Nat8, Static]): Bool is
+        if size /= spanLength(word) then
+            return false;
+        end if;
+        var k: Index := 0;
+        while k < size do
+            if lowerByte(nth(placeBytesRead(r), at + k)) /= word[k] then
+                return false;
+            end if;
+            k := k + 1;
+        end while;
+        return true;
+    end;
+
+    generic [R: Region]
+    function sameRun(r: &[Reader, R], left: Index, left_size: Index, right: Index, right_size: Index): Bool is
+        if left_size /= right_size then
+            return false;
+        end if;
+        var k: Index := 0;
+        while k < left_size do
+            if nth(placeBytesRead(r), left + k) /= nth(placeBytesRead(r), right + k) then
+                return false;
+            end if;
+            k := k + 1;
+        end while;
+        return true;
+    end;
+
+    function quoteOf(byte: Nat8): Index is
+        if byte = double_quote then
+            return q_double;
+        end if;
+        return q_single;
+    end;
+
+    function quoteByte(quote: Index): Nat8 is
+        if quote = q_double then
+            return double_quote;
+        end if;
+        return single_quote;
+    end;
+
+    -- Where the text goes on after the tag a place stands in.
+    generic [R: Region]
+    function closeTag(r: &[Reader, R], x: Place): Place is
+        if runIs(r, x.tag_at, x.tag_size, "script") then
+            return element(x_script, sub(j_code, 1), 0);
+        end if;
+        if runIs(r, x.tag_at, x.tag_size, "style") then
+            return element(x_style, sub(s_code, 0), 0);
+        end if;
+        if runIs(r, x.tag_at, x.tag_size, "title") then
+            var raw: Place := plain(x_raw);
+            raw.mark := 1;
+            return raw;
+        end if;
+        if runIs(r, x.tag_at, x.tag_size, "textarea") then
+            var raw: Place := plain(x_raw);
+            raw.mark := 2;
+            return raw;
+        end if;
+        return plain(x_text);
+    end;
+
+    -- What the value of an attribute is, by its name in small letters.
+    generic [A: Region]
+    function kindOfName(name: Span[Nat8, A]): Index is
+        var text: Span[Nat8, A] := name;
+        if (spanLength(text) > 5) and startsAt(text, spanLength(text), 0, "data-") then
+            text := substring(text, 5, spanLength(text));
+        end if;
+        let size: Index := spanLength(text);
+        var colon: Index := 0;
+        while (colon < size) and (text[colon] /= ':') do
+            colon := colon + 1;
+        end while;
+        if colon < size then
+            if equal(substring(text, 0, colon), "xmlns") then
+                return v_url;
+            end if;
+            text := substring(text, colon + 1, size);
+        end if;
+        let left: Index := spanLength(text);
+        if (left > 2) and startsAt(text, left, 0, "on") then
+            return v_js;
+        end if;
+        if equal(text, "style") then
+            return v_css;
+        end if;
+        if inWords(text, "action archive background cite classid codebase data formaction href icon longdesc manifest ping poster profile src srcset usemap xmlns") then
+            return v_url;
+        end if;
+        if holdsWord(text, "src") or holdsWord(text, "uri") or holdsWord(text, "url") then
+            return v_url;
+        end if;
+        return v_normal;
+    end;
+
+    -- The place at the first byte of the value of an attribute.
+    generic [R: Region]
+    function valuePlace(r: &[Reader, R], x: Place, quote: Index): Place is
+        var lowered: Buffer[Nat8] := allocateEmpty();
+        var k: Index := 0;
+        while k < x.name_size do
+            insertBack(&!lowered, lowerByte(nth(placeBytesRead(r), x.name_at + k)));
+            k := k + 1;
+        end while;
+        let kind: Index := kindOfName(wholeSpan(&lowered));
+        destroyFree(lowered);
+        var made: Place := placeNamed(x_value, x);
+        made.quote := quote;
+        made.kind := kind;
+        if kind = v_js then
+            made.inner := j_code;
+            made.flag := 1;
+        else if kind = v_css then
+            made.inner := s_code;
+        end if;
+        return made;
+    end;
+
+    generic [R: Region]
+    function isKeyword(r: &[Reader, R], at: Index, size: Index): Bool is
+        return inWords(substring(wholeSpan(placeBytesRead(r)), at, at + size), "return typeof void delete in instanceof new throw case do else yield await");
+    end;
+
+    -- A script after one more byte.  A slash begins a regular expression
+    -- after an operator, an opening bracket, a comma or a word that
+    -- takes a value, and is a division after a name, a number or a
+    -- closing bracket.
+    generic [R: Region]
+    function jsStep(r: &![Reader, R], j: Inner, c: Nat8): Inner is
+        if j.state = j_code then
+            if (c = double_quote) or (c = single_quote) then
+                return sub(j_str, quoteOf(c));
+            end if;
+            if c = '`' then
+                return sub(j_template, 0);
+            end if;
+            if c = '/' then
+                return sub(j_slash, j.flag);
+            end if;
+            if isSpace(c) then
+                return sub(j_code, j.flag);
+            end if;
+            if isNameByte(c) or (c = '$') then
+                let at: Index := grown(&~r, 0, 0, c);
+                return subWord(j_word, at, 1);
+            end if;
+            if (c = ')') or (c = ']') or (c = '}') or (c = '.') then
+                return sub(j_code, 0);
+            end if;
+            return sub(j_code, 1);
+        end if;
+        if j.state = j_word then
+            if isNameByte(c) or (c = '$') then
+                let at: Index := grown(&~r, j.at, j.size, c);
+                return subWord(j_word, at, j.size + 1);
+            end if;
+            let keyword: Bool := isKeyword(&r, j.at, j.size);
+            return jsStep(&~r, sub(j_code, bit(keyword)), c);
+        end if;
+        if j.state = j_slash then
+            if c = '/' then
+                return sub(j_line_comment, 0);
+            end if;
+            if c = '*' then
+                return sub(j_block_comment, 0);
+            end if;
+            if j.flag = 1 then
+                return jsStep(&~r, sub(j_regex, 0), c);
+            end if;
+            return jsStep(&~r, sub(j_code, 1), c);
+        end if;
+        if j.state = j_str then
+            if c = backslash then
+                return sub(j_str_esc, j.flag);
+            end if;
+            if c = quoteByte(j.flag) then
+                return sub(j_code, 0);
+            end if;
+            return j;
+        end if;
+        if j.state = j_str_esc then
+            return sub(j_str, j.flag);
+        end if;
+        if j.state = j_template then
+            if c = backslash then
+                return sub(j_template_esc, 0);
+            end if;
+            if c = '`' then
+                return sub(j_code, 0);
+            end if;
+            return j;
+        end if;
+        if j.state = j_template_esc then
+            return sub(j_template, 0);
+        end if;
+        if j.state = j_line_comment then
+            if c = '\n' then
+                return sub(j_code, 1);
+            end if;
+            return j;
+        end if;
+        if j.state = j_block_comment then
+            if (j.flag = 1) and (c = '/') then
+                return sub(j_code, 1);
+            end if;
+            return sub(j_block_comment, bit(c = '*'));
+        end if;
+        if j.state = j_regex then
+            if c = backslash then
+                return sub(j_regex_esc, j.flag);
+            end if;
+            if c = '[' then
+                return sub(j_regex, 1);
+            end if;
+            if c = ']' then
+                return sub(j_regex, 0);
+            end if;
+            if (c = '/') and (j.flag = 0) then
+                return sub(j_code, 0);
+            end if;
+            return j;
+        end if;
+        return sub(j_regex, j.flag);
+    end;
+
+    -- Whether the last three bytes of a run are url.
+    generic [R: Region]
+    function endsInUrl(r: &[Reader, R], at: Index, size: Index): Bool is
+        if size < 3 then
+            return false;
+        end if;
+        let first: Index := (at + size) - 3;
+        return (nth(placeBytesRead(r), first) = 'u') and (nth(placeBytesRead(r), first + 1) = 'r') and (nth(placeBytesRead(r), first + 2) = 'l');
+    end;
+
+    -- A style after one more byte.  The code keeps its last four bytes
+    -- in small letters, to see where url( begins.
+    generic [R: Region]
+    function cssStep(r: &![Reader, R], s: Inner, c: Nat8): Inner is
+        if s.state = s_code then
+            if (c = double_quote) or (c = single_quote) then
+                return sub(s_str, quoteOf(c));
+            end if;
+            if c = '/' then
+                return subWord(s_slash, s.at, s.size);
+            end if;
+            if c = '(' then
+                let url: Bool := endsInUrl(&r, s.at, s.size);
+                if url then
+                    return sub(s_url, 0);
+                end if;
+            end if;
+            let at: Index := grown(&~r, s.at, s.size, lowerByte(c));
+            let size: Index := s.size + 1;
+            if size > 4 then
+                return subWord(s_code, (at + size) - 4, 4);
+            end if;
+            return subWord(s_code, at, size);
+        end if;
+        if s.state = s_slash then
+            if c = '*' then
+                return sub(s_comment, 0);
+            end if;
+            return cssStep(&~r, subWord(s_code, s.at, s.size), c);
+        end if;
+        if s.state = s_str then
+            if c = backslash then
+                return sub(s_str_esc, s.flag);
+            end if;
+            if c = quoteByte(s.flag) then
+                return sub(s_code, 0);
+            end if;
+            return s;
+        end if;
+        if s.state = s_str_esc then
+            return sub(s_str, s.flag);
+        end if;
+        if s.state = s_comment then
+            if (s.flag = 1) and (c = '/') then
+                return sub(s_code, 0);
+            end if;
+            return sub(s_comment, bit(c = '*'));
+        end if;
+        if c = ')' then
+            return sub(s_code, 0);
+        end if;
+        return s;
+    end;
+
+    -- How much of an end tag is seen after a byte, from what was seen
+    -- before it.
+    function closerStep(closer: Span[Nat8, Static], seen: Index, c: Nat8): Index is
+        if (seen < spanLength(closer)) and (lowerByte(c) = closer[seen]) then
+            return seen + 1;
+        end if;
+        if c = '<' then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    -- A place after one more byte of the text.
+    generic [R: Region]
+    function stepPlace(r: &![Reader, R], x: Place, c: Nat8): Place is
+        let state: Index := x.state;
+        if state = x_text then
+            if c = '<' then
+                return plain(x_lt);
+            end if;
+            return x;
+        end if;
+        if state = x_lt then
+            if isLetter(c) then
+                var made: Place := plain(x_tag_name);
+                made.tag_at := grown(&~r, 0, 0, c);
+                made.tag_size := 1;
+                return made;
+            end if;
+            if c = '/' then
+                var made: Place := plain(x_tag_name);
+                made.mark := 1;
+                return made;
+            end if;
+            if c = '!' then
+                return plain(x_bang);
+            end if;
+            if c = '<' then
+                return x;
+            end if;
+            return plain(x_text);
+        end if;
+        if state = x_bang then
+            if c = '-' then
+                if x.count = 1 then
+                    return plain(x_comment);
+                end if;
+                return counted(x_bang, 1);
+            end if;
+            if c = '>' then
+                return plain(x_text);
+            end if;
+            return plain(x_decl);
+        end if;
+        if state = x_decl then
+            if c = '>' then
+                return plain(x_text);
+            end if;
+            return x;
+        end if;
+        if state = x_comment then
+            if c = '-' then
+                if x.count >= 1 then
+                    return counted(x_comment, 2);
+                end if;
+                return counted(x_comment, 1);
+            end if;
+            if (c = '>') and (x.count = 2) then
+                return plain(x_text);
+            end if;
+            return plain(x_comment);
+        end if;
+        if state = x_tag_name then
+            if isLetter(c) or isDigit(c) or (c = '-') or (c = ':') then
+                var made: Place := plain(x_tag_name);
+                made.mark := x.mark;
+                made.tag_at := grown(&~r, x.tag_at, x.tag_size, c);
+                made.tag_size := x.tag_size + 1;
+                return made;
+            end if;
+            if x.mark = 1 then
+                if c = '>' then
+                    return plain(x_text);
+                end if;
+                return plain(x_in_end_tag);
+            end if;
+            if c = '>' then
+                return closeTag(&r, x);
+            end if;
+            return tagged(x_in_tag, x);
+        end if;
+        if state = x_in_end_tag then
+            if c = '>' then
+                return plain(x_text);
+            end if;
+            return x;
+        end if;
+        if state = x_in_tag then
+            if c = '>' then
+                return closeTag(&r, x);
+            end if;
+            if isSpace(c) or (c = '/') then
+                return x;
+            end if;
+            var made: Place := tagged(x_attr_name, x);
+            made.name_at := grown(&~r, 0, 0, c);
+            made.name_size := 1;
+            return made;
+        end if;
+        if (state = x_attr_name) or (state = x_after_attr) then
+            if c = '=' then
+                return placeNamed(x_before_value, x);
+            end if;
+            if c = '>' then
+                return closeTag(&r, x);
+            end if;
+            if isSpace(c) then
+                return placeNamed(x_after_attr, x);
+            end if;
+            if c = '/' then
+                return tagged(x_in_tag, x);
+            end if;
+            var made: Place := tagged(x_attr_name, x);
+            if state = x_attr_name then
+                made.name_at := grown(&~r, x.name_at, x.name_size, c);
+                made.name_size := x.name_size + 1;
+            else
+                made.name_at := grown(&~r, 0, 0, c);
+                made.name_size := 1;
+            end if;
+            return made;
+        end if;
+        if state = x_before_value then
+            if isSpace(c) then
+                return x;
+            end if;
+            if (c = double_quote) or (c = single_quote) then
+                return valuePlace(&r, x, quoteOf(c));
+            end if;
+            if c = '>' then
+                return closeTag(&r, x);
+            end if;
+            return valuePlace(&r, x, q_none);
+        end if;
+        if state = x_value then
+            if x.quote = q_none then
+                if isSpace(c) then
+                    return tagged(x_in_tag, x);
+                end if;
+                if c = '>' then
+                    return closeTag(&r, x);
+                end if;
+                return x;
+            end if;
+            if c = quoteByte(x.quote) then
+                return tagged(x_in_tag, x);
+            end if;
+            if x.kind = v_url then
+                var made: Place := x;
+                if (c = '?') or (c = '#') then
+                    made.part := 2;
+                else if x.part = 0 then
+                    made.part := 1;
+                end if;
+                return made;
+            end if;
+            if x.kind = v_js then
+                let j: Inner := jsStep(&~r, innerOf(x), c);
+                return withInner(x, j);
+            end if;
+            if x.kind = v_css then
+                let s: Inner := cssStep(&~r, innerOf(x), c);
+                return withInner(x, s);
+            end if;
+            return x;
+        end if;
+        if state = x_raw then
+            var seen: Index := 0;
+            var whole: Index := 7;
+            if x.mark = 1 then
+                seen := closerStep("</title", x.count, c);
+            else
+                seen := closerStep("</textarea", x.count, c);
+                whole := 10;
+            end if;
+            if seen = whole then
+                return plain(x_in_end_tag);
+            end if;
+            var made: Place := counted(x_raw, seen);
+            made.mark := x.mark;
+            return made;
+        end if;
+        if state = x_script then
+            let seen: Index := closerStep("</script", x.count, c);
+            if seen = 8 then
+                return plain(x_in_end_tag);
+            end if;
+            let j: Inner := jsStep(&~r, innerOf(x), c);
+            return element(x_script, j, seen);
+        end if;
+        let seen: Index := closerStep("</style", x.count, c);
+        if seen = 7 then
+            return plain(x_in_end_tag);
+        end if;
+        let s: Inner := cssStep(&~r, innerOf(x), c);
+        return element(x_style, s, seen);
+    end;
+
+    function startPlace(): Place is
+        return plain(x_text);
+    end;
+
+    function isTextPlace(place: Place): Bool is
+        return place.state = x_text;
+    end;
+
+    generic [R: Region]
+    function advancePlace(reader: &![Reader, R], place: Place, text: Index): Place is
+        var copy: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copy, wordOf(&reader, text));
+        let size: Index := bufferLength(&copy);
+        var y: Place := place;
+        var k: Index := 0;
+        while k < size do
+            let c: Nat8 := nth(&copy, k);
+            y := stepPlace(&~reader, y, c);
+            k := k + 1;
+        end while;
+        destroyFree(copy);
+        return y;
+    end;
+
+    function writerOf(place: Place): Index is
+        let x: Place := place;
+        let quoted: Bool := (x.quote = q_double) or (x.quote = q_single);
+        if (x.state = x_text) or (x.state = x_raw) then
+            return 1;
+        end if;
+        if (x.state = x_value) and quoted then
+            if x.kind = v_normal then
+                return 1;
+            end if;
+            if x.kind = v_url then
+                if x.part = 0 then
+                    return 2;
+                end if;
+                if x.part = 1 then
+                    return 3;
+                end if;
+                return 4;
+            end if;
+            if x.kind = v_js then
+                if (x.inner = j_code) or ((x.inner = j_slash) and (x.flag = 0)) then
+                    return 6;
+                end if;
+                if x.inner = j_str then
+                    return 8;
+                end if;
+                return 0;
+            end if;
+            if x.inner = s_code then
+                return 10;
+            end if;
+            if x.inner = s_str then
+                return 12;
+            end if;
+            return 0;
+        end if;
+        if x.state = x_script then
+            if (x.inner = j_code) or ((x.inner = j_slash) and (x.flag = 0)) then
+                return 5;
+            end if;
+            if x.inner = j_str then
+                return 7;
+            end if;
+            return 0;
+        end if;
+        if x.state = x_style then
+            if x.inner = s_code then
+                return 9;
+            end if;
+            if x.inner = s_str then
+                return 11;
+            end if;
+        end if;
+        return 0;
+    end;
+
+    function afterValue(place: Place): Place is
+        let x: Place := place;
+        if (x.state = x_script) or ((x.state = x_value) and (x.kind = v_js)) then
+            return withInner(x, sub(j_code, 0));
+        end if;
+        return x;
+    end;
+
+    generic [R: Region]
+    function samePlace(reader: &[Reader, R], left: Place, right: Place): Bool is
+        let r: &[Reader, R] := reader;
+        if (left.state /= right.state) or (left.count /= right.count) or (left.mark /= right.mark) then
+            return false;
+        end if;
+        if (left.quote /= right.quote) or (left.kind /= right.kind) or (left.part /= right.part) then
+            return false;
+        end if;
+        if (left.inner /= right.inner) or (left.flag /= right.flag) then
+            return false;
+        end if;
+        if not sameRun(r, left.tag_at, left.tag_size, right.tag_at, right.tag_size) then
+            return false;
+        end if;
+        if not sameRun(r, left.name_at, left.name_size, right.name_at, right.name_size) then
+            return false;
+        end if;
+        return sameRun(r, left.word_at, left.word_size, right.word_at, right.word_size);
+    end;
+
+    ---
+    --- What a user of the module calls
+    ---
+
+    function makeReader(): Reader is
+        let words: Interner := makeInterner();
+        let file_bytes: Buffer[Nat8] := allocateEmpty();
+        let file_rows: Buffer[Index] := allocateEmpty();
+        let cells: Buffer[Index] := allocateEmpty();
+        let chunks: Buffer[Index] := allocateEmpty();
+        let lines: Buffer[Index] := allocateEmpty();
+        let tokens: Buffer[Index] := allocateEmpty();
+        let loaded: Buffer[Index] := allocateEmpty();
+        let macros: Buffer[Index] := allocateEmpty();
+        let used: Buffer[Index] := allocateEmpty();
+        let defined: Buffer[Index] := allocateEmpty();
+        let spaces: Buffer[Index] := allocateEmpty();
+        let stack: Buffer[Index] := allocateEmpty();
+        let place_bytes: Buffer[Nat8] := allocateEmpty();
+        let said: Buffer[Nat8] := allocateEmpty();
+        var made: Reader := Reader(
+            words => words,
+            file_bytes => file_bytes,
+            file_rows => file_rows,
+            cells => cells,
+            chunks => chunks,
+            lines => lines,
+            tokens => tokens,
+            loaded => loaded,
+            macros => macros,
+            used => used,
+            defined => defined,
+            spaces => spaces,
+            stack => stack,
+            place_bytes => place_bytes,
+            cursor => 0,
+            chunk_cursor => 0,
+            lex_file => 0,
+            at_file => 0,
+            at_line => 0,
+            at_column => 0,
+            stop_word => 0,
+            stop_arg => 0,
+            stop_line => 0,
+            stop_column => 0,
+            depth => 0,
+            trim_blocks => false,
+            lstrip_blocks => false,
+            root => 0,
+            code => 0,
+            fault_line => 0,
+            fault_column => 0,
+            fault_file => 0,
+            said => said,
+            saying => false
+        );
+        -- The cell 0 stands for no cell.
+        ignore(newCell(&!made, 0, noPos()));
+        return made;
+    end;
+
+    function destroyReader(reader: Reader): Unit is
+        let {
+            words: Interner,
+            file_bytes: Buffer[Nat8],
+            file_rows: Buffer[Index],
+            cells: Buffer[Index],
+            chunks: Buffer[Index],
+            lines: Buffer[Index],
+            tokens: Buffer[Index],
+            loaded: Buffer[Index],
+            macros: Buffer[Index],
+            used: Buffer[Index],
+            defined: Buffer[Index],
+            spaces: Buffer[Index],
+            stack: Buffer[Index],
+            place_bytes: Buffer[Nat8],
+            cursor: Index,
+            chunk_cursor: Index,
+            lex_file: Index,
+            at_file: Index,
+            at_line: Index,
+            at_column: Index,
+            stop_word: Index,
+            stop_arg: Index,
+            stop_line: Index,
+            stop_column: Index,
+            depth: Index,
+            trim_blocks: Bool,
+            lstrip_blocks: Bool,
+            root: Index,
+            code: Index,
+            fault_line: Index,
+            fault_column: Index,
+            fault_file: Index,
+            said: Buffer[Nat8],
+            saying: Bool
+        } := reader;
+        destroyFree(said);
+        destroyInterner(words);
+        destroyFree(file_bytes);
+        destroyFree(file_rows);
+        destroyFree(cells);
+        destroyFree(chunks);
+        destroyFree(lines);
+        destroyFree(tokens);
+        destroyFree(loaded);
+        destroyFree(macros);
+        destroyFree(used);
+        destroyFree(defined);
+        destroyFree(spaces);
+        destroyFree(stack);
+        destroyFree(place_bytes);
+        return nil;
+    end;
+
+    generic [R: Region, N: Region, C: Region]
+    function addFile(reader: &![Reader, R], name: Span[Nat8, N], content: Span[Nat8, C]): Unit is
+        let id: Index := keep(&~reader, name);
+        let start: Index := bufferLength(fileBytesRead(&reader));
+        appendSpan(fileBytesMut(&~reader), content);
+        insertBack(fileRowsMut(&~reader), id);
+        insertBack(fileRowsMut(&~reader), start);
+        insertBack(fileRowsMut(&~reader), spanLength(content));
+        return nil;
+    end;
+
+    generic [R: Region, N: Region]
+    function hasFile(reader: &[Reader, R], name: Span[Nat8, N]): Bool is
+        let known: Index := knownWord(reader, name);
+        if known = 0 then
+            return false;
+        end if;
+        return fileRow(reader, known - 1) /= 0;
+    end;
+
+    generic [R: Region, N: Region]
+    function readTemplate(reader: &![Reader, R], name: Span[Nat8, N], trim_blocks: Bool, lstrip_blocks: Bool, line: Index,
+        column: Index): Unit is
+        reader->trim_blocks := trim_blocks;
+        reader->lstrip_blocks := lstrip_blocks;
+        reader->depth := 0;
+        let id: Index := keep(&~reader, name);
+        resolveAll(&~reader, Pos(file => 0, line => line, column => column), id);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function isRefused(reader: &[Reader, R]): Bool is
+        return reader->code /= 0;
+    end;
+
+    generic [R: Region]
+    function refusalCode(reader: &[Reader, R]): Index is
+        return reader->code;
+    end;
+
+    generic [R: Region]
+    function refusalLine(reader: &[Reader, R]): Index is
+        return reader->fault_line;
+    end;
+
+    generic [R: Region]
+    function refusalColumn(reader: &[Reader, R]): Index is
+        return reader->fault_column;
+    end;
+
+    generic [R: Region]
+    function refusalFile(reader: &[Reader, R]): Index is
+        return reader->fault_file;
+    end;
+
+    generic [R: Region]
+    function refusalText(reader: &[Reader, R]): Span[Nat8, R] is
+        return wholeSpan(&(reader->said));
+    end;
+
+    function templateText(code: Index): Span[Nat8, Static] is
+        if code = 7001 then
+            return "the template name is empty";
+        end if;
+        if code = 7006 then
+            return "this comment is never closed with #}";
+        end if;
+        if code = 7007 then
+            return "this {% raw %} is never closed with {% endraw %}";
+        end if;
+        if code = 7008 then
+            return "{% endraw %} is not closed with %}";
+        end if;
+        if code = 7009 then
+            return "only whole decimal numbers are supported";
+        end if;
+        if code = 7015 then
+            return "expected a name";
+        end if;
+        if code = 7019 then
+            return "expected , or )";
+        end if;
+        if code = 7020 then
+            return "keyword arguments are not supported";
+        end if;
+        if code = 7021 then
+            return "expected , or )";
+        end if;
+        if code = 7023 then
+            return "[ ] takes a name in quotes, as in a[\"b\"]: an index into a list fails when the page is rendered if the list is shorter, which a compiled template cannot allow";
+        end if;
+        if code = 7024 then
+            return "a minus sign stands before a number only; write 0 - x to subtract from zero";
+        end if;
+        if code = 7026 then
+            return "an expression is missing";
+        end if;
+        if code = 7027 then
+            return "unexpected text after the expression";
+        end if;
+        if code = 7028 then
+            return "a {% %} tag must begin with a keyword";
+        end if;
+        if code = 7033 then
+            return "{% autoescape %} is refused: escaping cannot be switched off for a stretch of template -- write |safe on the one value that is meant to go out unescaped, where a grep finds it";
+        end if;
+        if code = 7035 then
+            return "{% else %} without {% endif %}";
+        end if;
+        if code = 7036 then
+            return "{% if %} without {% endif %}";
+        end if;
+        if code = 7037 then
+            return "{% for %} takes one name, or two or three that unpack a Pair or a Triple of Standard.Tuples";
+        end if;
+        if code = 7038 then
+            return "expected `in' in {% for %}";
+        end if;
+        if code = 7039 then
+            return "after {% for ... in ... %} only `if' and a condition may follow";
+        end if;
+        if code = 7040 then
+            return "{% else %} without {% endfor %}";
+        end if;
+        if code = 7041 then
+            return "{% for %} without {% endfor %}";
+        end if;
+        if code = 7042 then
+            return "a `required' block is not supported";
+        end if;
+        if code = 7043 then
+            return "{% block %} takes a name, and `scoped' after it";
+        end if;
+        if code = 7046 then
+            return "a macro parameter's default is a literal";
+        end if;
+        if code = 7047 then
+            return "expected , or ) in the macro's parameters";
+        end if;
+        if code = 7048 then
+            return "unexpected text after the macro's parameters";
+        end if;
+        if code = 7050 then
+            return "`as' in {% from ... import %} is not supported";
+        end if;
+        if code = 7051 then
+            return "{% from \"file\" import a, b %} names the macros to import, and nothing else";
+        end if;
+        if code = 7052 then
+            return "{% from %} takes a string literal and `import'";
+        end if;
+        if code = 7058 then
+            return "a template extends one other template, once";
+        end if;
+        if code = 7059 then
+            return "text after {% extends %} and outside a block is dropped by Jinja2; here it is refused";
+        end if;
+        if code = 7060 then
+            return "a value after {% extends %} and outside a block is dropped by Jinja2; here it is refused";
+        end if;
+        if code = 7062 then
+            return "an include after {% extends %} and outside a block is dropped by Jinja2; here it is refused";
+        end if;
+        if code = 7063 then
+            return "super() in a block that no template above this one has";
+        end if;
+        if code = 7064 then
+            return "super() takes no arguments";
+        end if;
+        if code = 7065 then
+            return "{% extends %} stands at the top level of a template, once";
+        end if;
+        if code = 7069 then
+            return "`loop' can only be asked for loop.index, loop.index0, loop.revindex, loop.revindex0, loop.length, loop.first, loop.last and loop.cycle(...), inside a {% for %}";
+        end if;
+        if code = 7071 then
+            return "`loop' only exists inside a {% for %}";
+        end if;
+        if code = 7072 then
+            return "this number is too large";
+        end if;
+        if code = 7075 then
+            return "|length is supported on a name of the data only";
+        end if;
+        if code = 7077 then
+            return "none cannot be printed: an Option is printed by asking `is not none' first";
+        end if;
+        if code = 7079 then
+            return "a macro call stands alone in {{ }}, without filters";
+        end if;
+        if code = 7082 then
+            return "`is defined' cannot be asked: the template is compiled against one data type, so every name is known when the programme is compiled, and a name that does not exist is a compile error already";
+        end if;
+        if code = 7083 then
+            return "`is none' is supported on a name of the data only";
+        end if;
+        if code = 7085 then
+            return "a string can only be compared with == and !=";
+        end if;
+        if code = 7086 then
+            return "only a name compared with a literal, or with a computed number, is supported";
+        end if;
+        if code = 7087 then
+            return "this cannot be used as a condition";
+        end if;
+        if code = 7096 then
+            return "{% for %} walks over a name of the data only";
+        end if;
+        if code = 7099 then
+            return "a module that uses @template imports Standard.Template -- e.g. `import Standard.Template (Render);' -- because the generated code calls it, and its instances come with the import";
+        end if;
+        if code = 7103 then
+            return "a {% set %} after {% extends %} and outside a block is refused: whether a block sees it depends on the order in which Jinja2 runs the two templates";
+        end if;
+        if code = 7107 then
+            return "~ joins texts that are escaped when printed; a |safe value or a {% set %} block's text cannot be joined to them -- print it on its own";
+        end if;
+        if code = 7115 then
+            return "_( ) takes the key first, as a string literal, as in _(\"Greeting\")";
+        end if;
+        if code = 7117 then
+            return "{% catalog %} takes the name of a function of no arguments that gives the catalog, as in {% catalog messages %}";
+        end if;
+        if code = 7118 then
+            return "the text of a {% trans %} block is its key, one name such as Greeting; the texts of the languages stand in the catalog";
+        end if;
+        if code = 7119 then
+            return "{% pluralize %} needs count=... in its {% trans %}: the count chooses the form";
+        end if;
+        if code = 7120 then
+            return "between {% pluralize %} and {% endtrans %} nothing may stand: the plural forms are in the catalog";
+        end if;
+        if code = 7121 then
+            return "a template names its catalog once, with one {% catalog %}";
+        end if;
+        if code = 7122 then
+            return "a translation needs the template's catalog: {% catalog name %} before it";
+        end if;
+        if code = 7124 then
+            return "a translation stands alone in {{ }} or a {% trans %} block, without filters and without ~";
+        end if;
+        if code = 7125 then
+            return "after the key, _( ) takes its arguments as name=value";
+        end if;
+        if code = 7127 then
+            return "a module whose template translates imports Standard.I18n -- e.g. import Standard.I18n (Catalog); -- because the generated code calls it";
+        end if;
+        if code = 7128 then
+            return "{% catalog %} after {% extends %} stands in the template that is extended or in a block, where the text it serves is";
+        end if;
+        if code = 7093 then
+            return "a macro argument is a name or a literal";
+        end if;
+        if code = 7098 then
+            return "the {% else %} of this {% for %} ends in a different place in the HTML than it begins";
+        end if;
+        if code = 7106 then
+            return "this is not a number: + - * // % take numbers, names of the data and the numbers of loop";
+        end if;
+        if code = 7129 then
+            return "the template is nested deeper than 100: values in parentheses, tags in tags, files that include files and macros that call macros each count one level";
+        end if;
+        return "";
+    end;
+
+    generic [R: Region]
+    function rootItem(reader: &[Reader, R]): Index is
+        if reader->root = 0 then
+            return 0;
+        end if;
+        return firstOf(reader, reader->root);
+    end;
+
+    generic [R: Region]
+    function firstItem(reader: &[Reader, R], list: Index): Index is
+        if list = 0 then
+            return 0;
+        end if;
+        return firstOf(reader, list);
+    end;
+
+    generic [R: Region]
+    function nextItem(reader: &[Reader, R], item: Index): Index is
+        return nextOf(reader, item);
+    end;
+
+    generic [R: Region]
+    function partOf(reader: &[Reader, R], item: Index): Index is
+        return valueOf(reader, item);
+    end;
+
+    generic [R: Region]
+    function itemCount(reader: &[Reader, R], list: Index): Index is
+        var count: Index := 0;
+        var item: Index := firstItem(reader, list);
+        while item /= 0 do
+            count := count + 1;
+            item := nextOf(reader, item);
+        end while;
+        return count;
+    end;
+
+    generic [R: Region]
+    function kindOf(reader: &[Reader, R], cell: Index): Index is
+        return kindAt(reader, cell);
+    end;
+
+    generic [R: Region]
+    function textOf(reader: &[Reader, R], cell: Index): Index is
+        return entry(reader, cell, f_text);
+    end;
+
+    generic [R: Region]
+    function entryOf(reader: &[Reader, R], cell: Index, which: Index): Index is
+        return entry(reader, cell, f_text + which);
+    end;
+
+    generic [R: Region]
+    function lineOf(reader: &[Reader, R], cell: Index): Index is
+        return entry(reader, cell, f_line);
+    end;
+
+    generic [R: Region]
+    function columnOf(reader: &[Reader, R], cell: Index): Index is
+        return entry(reader, cell, f_column);
+    end;
+
+    generic [R: Region]
+    function fileOf(reader: &[Reader, R], cell: Index): Index is
+        return entry(reader, cell, f_file);
+    end;
+
+    generic [R: Region, T: Region]
+    function oneName(reader: &![Reader, R], text: Span[Nat8, T]): Index is
+        let word: Index := keep(&~reader, text);
+        let names: Index := newList(&~reader);
+        listAddWord(&~reader, names, word);
+        return names;
+    end;
+
+    generic [R: Region]
+    function wordBytes(reader: &[Reader, R], word: Index): Span[Nat8, R] is
+        return wordOf(reader, word);
+    end;
+
+    generic [R: Region]
+    function isWord(reader: &[Reader, R], word: Index, text: Span[Nat8, Static]): Bool is
+        return wordIs(reader, word, text);
+    end;
+
+    generic [R: Region]
+    function hasPeriod(reader: &[Reader, R], word: Index): Bool is
+        let text: Span[Nat8, R] := wordOf(reader, word);
+        let size: Index := spanLength(text);
+        var k: Index := 0;
+        while k < size do
+            if text[k] = '.' then
+                return true;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    generic [R: Region]
+    function findMacro(reader: &![Reader, R], space: Index, name: Index): Index is
+        let dots: Bool := hasPeriod(&reader, name);
+        if (space /= 0) and (not dots) then
+            let key: Index := dotted(&~reader, space, name);
+            let row: Index := macroRow(&reader, key);
+            if row /= 0 then
+                return row;
+            end if;
+        end if;
+        return macroRow(&reader, name);
+    end;
+
+    generic [R: Region]
+    function macroEntry(reader: &[Reader, R], macro: Index, which: Index): Index is
+        return nth(macrosRead(reader), ((macro - 1) * macro_width) + which);
+    end;
+
+    generic [R: Region]
+    function macroKey(reader: &[Reader, R], macro: Index): Index is
+        return macroEntry(reader, macro, 0);
+    end;
+
+    generic [R: Region]
+    function macroParameters(reader: &[Reader, R], macro: Index): Index is
+        return macroEntry(reader, macro, 1);
+    end;
+
+    generic [R: Region]
+    function macroParts(reader: &[Reader, R], macro: Index): Index is
+        return macroEntry(reader, macro, 2);
+    end;
+
+    generic [R: Region]
+    function macroIsImported(reader: &[Reader, R], macro: Index): Bool is
+        return macroEntry(reader, macro, 6) = 1;
+    end;
+
+    generic [R: Region]
+    function macroSpace(reader: &[Reader, R], macro: Index): Index is
+        return macroEntry(reader, macro, 7);
+    end;
+
+    generic [R: Region]
+    function isImportName(reader: &[Reader, R], word: Index): Bool is
+        return hasSpace(reader, word);
+    end;
+
+    generic [R: Region]
+    function substituted(reader: &![Reader, R], parameter: Index, literal: Index, item: Index): Index is
+        return substItems(&~reader, parameter, literal, item);
+    end;
+
+    -- The names of the files a list of parts asks for, also inside its
+    -- parts with parts of their own, each followed by a byte 0.  A name
+    -- that holds a byte 0 is no name of a file and is left out.
+    generic [R: Region, W: Region]
+    function namesIn(r: &[Reader, R], parts: Index, out: &![Buffer[Nat8], W]): Index is
+        var count: Index := 0;
+        var item: Index := firstItem(r, parts);
+        while item /= 0 do
+            let part: Index := valueOf(r, item);
+            let kind: Index := kindAt(r, part);
+            if (kind = n_extends) or (kind = n_include) or (kind = n_from_import) or (kind = n_import_as) then
+                let name: Span[Nat8, R] := wordOf(r, entry(r, part, f_text));
+                var no_zero: Bool := true;
+                var at: Index := 0;
+                while at < spanLength(name) do
+                    if name[at] = (0 : Nat8) then
+                        no_zero := false;
+                    end if;
+                    at := at + 1;
+                end while;
+                if no_zero then
+                    appendSpan(&~out, name);
+                    insertBack(&~out, 0);
+                    count := count + 1;
+                end if;
+            else if kind = n_if then
+                var branch: Index := firstItem(r, entry(r, part, f_a));
+                while branch /= 0 do
+                    count := count + namesIn(r, entry(r, valueOf(r, branch), f_b), &~out);
+                    branch := nextOf(r, branch);
+                end while;
+                count := count + namesIn(r, entry(r, part, f_b), &~out);
+            else if kind = n_for then
+                count := count + namesIn(r, entry(r, part, f_d), &~out);
+                count := count + namesIn(r, entry(r, part, f_e), &~out);
+            else if (kind = n_set_block) or (kind = n_block) then
+                count := count + namesIn(r, entry(r, part, f_a), &~out);
+            else if (kind = n_with) or (kind = n_filter_block) or (kind = n_call_block) or (kind = n_macro) then
+                count := count + namesIn(r, entry(r, part, f_b), &~out);
+            end if;
+            item := nextOf(r, item);
+        end while;
+        return count;
+    end;
+
+    generic [T: Region, W: Region]
+    function templateNames(text: Span[Nat8, T], out: &![Buffer[Nat8], W]): Index is
+        var reader: Reader := makeReader();
+        addFile(&!reader, "t", text);
+        let name: Index := keep(&!reader, "t");
+        let parts: Index := load(&!reader, noPos(), name);
+        var count: Index := 0;
+        if not hasFailed(&reader) then
+            count := namesIn(&reader, parts, &~out);
+        end if;
+        destroyReader(reader);
+        return count;
+    end;
+
+    function valuePath(): Index is
+        return e_path;
+    end;
+
+    function valueString(): Index is
+        return e_str;
+    end;
+
+    function valueInt(): Index is
+        return e_int;
+    end;
+
+    function valueBool(): Index is
+        return e_bool;
+    end;
+
+    function valueNone(): Index is
+        return e_none;
+    end;
+
+    function valueFilter(): Index is
+        return e_filter;
+    end;
+
+    function valueNot(): Index is
+        return e_not;
+    end;
+
+    function valueAnd(): Index is
+        return e_and;
+    end;
+
+    function valueOr(): Index is
+        return e_or;
+    end;
+
+    function valueCompared(): Index is
+        return e_cmp;
+    end;
+
+    function valueTest(): Index is
+        return e_test;
+    end;
+
+    function valueCall(): Index is
+        return e_call;
+    end;
+
+    function valueJoined(): Index is
+        return e_concat;
+    end;
+
+    function valueArithmetic(): Index is
+        return e_arith;
+    end;
+
+    function valueIn(): Index is
+        return e_in;
+    end;
+
+    function valueChosen(): Index is
+        return e_cond;
+    end;
+
+    function valueTranslated(): Index is
+        return e_trans;
+    end;
+
+    function partText(): Index is
+        return n_text;
+    end;
+
+    function partOut(): Index is
+        return n_out;
+    end;
+
+    function partIf(): Index is
+        return n_if;
+    end;
+
+    function partFor(): Index is
+        return n_for;
+    end;
+
+    function partSet(): Index is
+        return n_set;
+    end;
+
+    function partSetBlock(): Index is
+        return n_set_block;
+    end;
+
+    function partWith(): Index is
+        return n_with;
+    end;
+
+    function partFilterBlock(): Index is
+        return n_filter_block;
+    end;
+
+    function partCallBlock(): Index is
+        return n_call_block;
+    end;
+
+    function partScope(): Index is
+        return n_scope;
+    end;
+
+    function partIncluded(): Index is
+        return n_included;
+    end;
+
+    function partCatalog(): Index is
+        return n_catalog;
+    end;
+end module body.

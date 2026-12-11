@@ -1,0 +1,1951 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+--
+-- The work: the monomorphic code of every module is walked, and the calls
+-- and embeds it holds become an index; the report is then a walk over that
+-- index from the roots.  Lines that name the same thing are put together
+-- with their count, and the lines of every part of the report are sorted,
+-- so two runs over one programme give the same report.
+--
+import Standard.Buffer (
+    Buffer,
+    insert,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    nthRef,
+    insertBack,
+    removeFirst,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.String (
+    String,
+    fromSpan,
+    fromByteBuffer,
+    destroyString,
+    asSpan
+);
+import Standard.Text (
+    equal,
+    startsWith
+);
+import Standard.Sort (
+    sort
+);
+import Standard.Order (
+    TotalOrder
+);
+import Standard.Hash (
+    Hashable
+);
+import Standard.HashMap (
+    HashMap,
+    makeHashMap,
+    destroyFree as destroyHashMap,
+    size as mapSize,
+    contains as mapContains,
+    get as mapGet,
+    put as mapPut
+);
+import Standard.Interner (
+    Interner,
+    makeInterner,
+    destroyInterner,
+    intern,
+    nameOf,
+    size as internSize
+);
+import Standard.SyntaxAst (
+    Ast,
+    AstKind,
+    AstFunction,
+    AstForeignFunction,
+    AstFunctionMonomorph,
+    AstMethodMonomorph,
+    AstInstance,
+    AstConstant,
+    AstMethodDefinition,
+    AstRecordMonomorph,
+    AstUnionMonomorph,
+    AstConcreteCall,
+    AstGenericCall,
+    AstConcreteFunVar,
+    AstGenericFunVar,
+    AstConcreteMethodCall,
+    AstGenericMethodCall,
+    AstEmbed,
+    AstWord,
+    astKindNumber,
+    sameAstKind,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    hasSymbol,
+    symbolOf,
+    hasText,
+    textOf,
+    nameText
+);
+import Standard.SyntaxExtract (
+    Extractor,
+    declarationTotal,
+    exportTotal,
+    exportEntry,
+    moduleNumber,
+    moduleName,
+    declarationsBefore,
+    methodsBefore,
+    declarationEntry
+);
+import Standard.SyntaxMono (
+    Monomorphs,
+    monoNoted,
+    monomorphEntry
+);
+import Standard.SyntaxAdvisories (
+    Advisories,
+    appendVulnerabilities
+);
+import Standard.SyntaxCompile (
+    Compilation,
+    compilationAst,
+    compilationExtractor,
+    compilationMonomorphs,
+    compilationModules,
+    compilationLibraries,
+    compilationHeaders
+);
+
+module body Standard.SyntaxGuard is
+    ---
+    --- What a node in the index stands for
+    ---
+
+    -- A node of the walk is one of three things; the number says which and
+    -- which one.  It is the number of the thing, four times, plus the kind.
+    constant node_decl: Index := 0;
+    constant node_mono: Index := 1;
+    constant node_method: Index := 2;
+    constant node_unit: Index := 4;
+
+    -- The entries of what was written out: what it is, and the number of
+    -- its declaration.
+    constant row_what: Index := 0;
+    constant row_declaration: Index := 1;
+    constant of_function: Index := 3;
+
+    -- The entries of a node of the monomorphic code: the number of what was
+    -- written out for it, and the declaration or definition it names.
+    constant info_number: Index := 2;
+    constant info_target: Index := 3;
+
+    -- The entries of a declaration of the extractor: its module and its name.
+    constant x_module: Index := 1;
+    constant x_name: Index := 2;
+
+    -- What an embed stands in: the body of a function, or the value of a
+    -- constant.
+    constant site_body: Index := 0;
+    constant site_constant: Index := 1;
+
+    function encode(kind: Index, id: Index): Index is
+        return (id * node_unit) + kind;
+    end;
+
+    function nodeKind(value: Index): Index is
+        return value % node_unit;
+    end;
+
+    function nodeId(value: Index): Index is
+        return value / node_unit;
+    end;
+
+    ---
+    --- Text
+    ---
+
+    generic [O: Region]
+    function appendNumber(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        if value = 0 then
+            insertBack(&~out, '0');
+            return nil;
+        end if;
+        var digits: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := value;
+        while rest > 0 do
+            insertBack(&!digits, figures[rest % 10]);
+            rest := rest / 10;
+        end while;
+        var i: Index := length(&digits);
+        while i > 0 do
+            i := i - 1;
+            insertBack(&~out, nth(&digits, i));
+        end while;
+        destroyFree(digits);
+        return nil;
+    end;
+
+    -- A byte as a count.
+    function wideOf(byte: Nat8): Index is
+        var wide: Index := 0;
+        case toIndex(byte) of
+            when Some(value as found: Index) do
+                wide := found;
+            when None do
+                skip;
+        end case;
+        return wide;
+    end;
+
+    -- Appends a line and the line feed after it.
+    generic [T: Region, O: Region]
+    function putLine(out: &![Buffer[Nat8], O], text: Span[Nat8, T]): Unit is
+        appendSpan(&~out, text);
+        insertBack(&~out, '\n');
+        return nil;
+    end;
+
+    -- A line of text as a String of its own.
+    function lineString(out: Buffer[Nat8]): String is
+        return fromByteBuffer(out);
+    end;
+
+    -- Whether a module is one built into the compiler, which every
+    -- programme has: its name begins with Hilde. and is longer than that.
+    generic [T: Region]
+    function builtIn(name: Span[Nat8, T]): Bool is
+        return (spanLength(name) > 6) and startsWith(name, "Hilde.");
+    end;
+
+    -- A text with every line break and tab made a blank, so it stands on
+    -- one line.
+    generic [T: Region, O: Region]
+    function appendOneLine(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if (byte = '\n') or (byte = '\r') or (byte = '\t') then
+                insertBack(&~out, ' ');
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Whether a line of the report says that its function is reached.
+    generic [T: Region]
+    function startsReachable(line: Span[Nat8, T]): Bool is
+        if spanLength(line) <= 11 then
+            return false;
+        end if;
+        return equal(spanPart(line, 2, 9), "reachable");
+    end;
+
+    generic [L: Region]
+    function countReachable(lines: &[Buffer[String], L]): Index is
+        var count: Index := 0;
+        var i: Index := 0;
+        while i < length(lines) do
+            if startsReachable(asSpan(nthRef(lines, i))) then
+                count := count + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return count;
+    end;
+
+    -- The lines sorted, each distinct one once, with its count when it
+    -- stands more than once.  The buffer given is used up.
+    function grouped(raw: Buffer[String]): Buffer[String] is
+        var sorted: Buffer[String] := sort(raw);
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(&sorted) do
+            let first: String := fromSpan(asSpan(nthRef(&sorted, i)));
+            var j: Index := i + 1;
+            while (j < length(&sorted)) and equal(asSpan(&first), asSpan(nthRef(&sorted, j))) do
+                j := j + 1;
+            end while;
+            let count: Index := j - i;
+            if count = 1 then
+                insertBack(&!out, fromSpan(asSpan(&first)));
+            else
+                var text: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!text, asSpan(&first));
+                appendSpan(&!text, " (");
+                appendNumber(count, &!text);
+                appendSpan(&!text, " times)");
+                insertBack(&!out, lineString(text));
+            end if;
+            destroyString(first);
+            i := j;
+        end while;
+        while length(&sorted) > 0 do
+            destroyString(removeLast(&!sorted));
+        end while;
+        destroyEmpty(sorted);
+        return out;
+    end;
+
+    function destroyLines(taken: Buffer[String]): Unit is
+        var lines: Buffer[String] := taken;
+        while length(&lines) > 0 do
+            destroyString(removeLast(&!lines));
+        end while;
+        destroyEmpty(lines);
+        return nil;
+    end;
+
+    ---
+    --- The modules the report is given
+    ---
+
+    record Modules: Linear is
+        texts: Interner;
+        names: Buffer[Index];
+        paths: Buffer[Index];
+        unsafe: Buffer[Index];
+    end;
+
+    function makeModules(): Modules is
+        return Modules(texts => makeInterner(), names => allocateEmpty(), paths => allocateEmpty(),
+            unsafe => allocateEmpty());
+    end;
+
+    function destroyModules(modules: Modules): Unit is
+        let { texts: Interner, names: Buffer[Index], paths: Buffer[Index], unsafe: Buffer[Index] } := modules;
+        destroyInterner(texts);
+        destroyFree(names);
+        destroyFree(paths);
+        destroyFree(unsafe);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function moduleCount(modules: &[Modules, R]): Index is
+        return length(&(modules->names));
+    end;
+
+    generic [R: Region]
+    function moduleTextsMut(modules: &![Modules, R]): &![Interner, R] is
+        return &!(modules->texts);
+    end;
+
+    generic [R: Region]
+    function moduleNamesMut(modules: &![Modules, R]): &![Buffer[Index], R] is
+        return &!(modules->names);
+    end;
+
+    generic [R: Region]
+    function modulePathsMut(modules: &![Modules, R]): &![Buffer[Index], R] is
+        return &!(modules->paths);
+    end;
+
+    generic [R: Region]
+    function moduleUnsafeMut(modules: &![Modules, R]): &![Buffer[Index], R] is
+        return &!(modules->unsafe);
+    end;
+
+    -- The flags of a module are kept as one number: 1 when it is marked
+    -- unsafe, plus 2 when it names a C library.
+    generic [R: Region, N: Region, P: Region]
+    function addModule(modules: &![Modules, R], name: Span[Nat8, N], path: Span[Nat8, P], unsafe: Bool, library: Bool): Unit is
+        let name_symbol: Index := intern(moduleTextsMut(&~modules), name);
+        let path_symbol: Index := intern(moduleTextsMut(&~modules), path);
+        insertBack(moduleNamesMut(&~modules), name_symbol);
+        insertBack(modulePathsMut(&~modules), path_symbol);
+        var flags: Index := 0;
+        if unsafe then
+            flags := 1;
+        end if;
+        if library then
+            flags := flags + 2;
+        end if;
+        insertBack(moduleUnsafeMut(&~modules), flags);
+        return nil;
+    end;
+
+    -- Whether a module of the list names a C library.
+    generic [R: Region]
+    function moduleLibrary(modules: &[Modules, R], place: Index): Bool is
+        return nth(&(modules->unsafe), place) >= 2;
+    end;
+
+    generic [R: Region]
+    function moduleNameOf(modules: &[Modules, R], place: Index): Span[Nat8, R] is
+        return nameOf(&(modules->texts), nth(&(modules->names), place));
+    end;
+
+    generic [R: Region]
+    function modulePathOf(modules: &[Modules, R], place: Index): Span[Nat8, R] is
+        return nameOf(&(modules->texts), nth(&(modules->paths), place));
+    end;
+
+    generic [R: Region]
+    function moduleUnsafe(modules: &[Modules, R], place: Index): Bool is
+        return (nth(&(modules->unsafe), place) % 2) = 1;
+    end;
+
+    ---
+    --- The packages of a build
+    ---
+
+    -- Each package has its prefix, manifest and rust flag at one place of
+    -- the first three buffers, and its capabilities declared_count of
+    -- declared from declared_first.
+    record Packages: Linear is
+        prefixes: Buffer[String];
+        manifests: Buffer[String];
+        rust: Buffer[Index];
+        declared_first: Buffer[Index];
+        declared_count: Buffer[Index];
+        declared: Buffer[String];
+        invariant length(&prefixes) = length(&manifests);
+        invariant length(&prefixes) = length(&rust);
+        invariant length(&prefixes) = length(&declared_count);
+    end;
+
+    function makePackages(): Packages is
+        return Packages(prefixes => allocateEmpty(), manifests => allocateEmpty(), rust => allocateEmpty(),
+            declared_first => allocateEmpty(), declared_count => allocateEmpty(), declared => allocateEmpty());
+    end;
+
+    function destroyPackages(packages: Packages): Unit is
+        let { prefixes: Buffer[String], manifests: Buffer[String], rust: Buffer[Index], declared_first: Buffer[Index],
+            declared_count: Buffer[Index], declared: Buffer[String] } := packages;
+        destroyLines(prefixes);
+        destroyLines(manifests);
+        destroyFree(rust);
+        destroyFree(declared_first);
+        destroyFree(declared_count);
+        destroyLines(declared);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function packageCount(packages: &[Packages, R]): Index is
+        return length(&(packages->prefixes));
+    end;
+
+    generic [R: Region]
+    function packagePrefix(packages: &[Packages, R], place: Index): Span[Nat8, R] is
+        return asSpan(nthRef(&(packages->prefixes), place));
+    end;
+
+    generic [R: Region]
+    function packageManifest(packages: &[Packages, R], place: Index): Span[Nat8, R] is
+        return asSpan(nthRef(&(packages->manifests), place));
+    end;
+
+    generic [R: Region]
+    function packageRust(packages: &[Packages, R], place: Index): Bool is
+        return nth(&(packages->rust), place) /= 0;
+    end;
+
+    generic [P: Region, M: Region, D: Region]
+    function addPackage(packages: Packages, prefix: Span[Nat8, P], manifest: Span[Nat8, M], declared: &[Buffer[String], D],
+        rust: Bool): Packages is
+        let { prefixes as taken_prefixes: Buffer[String], manifests as taken_manifests: Buffer[String],
+            rust as taken_rust: Buffer[Index], declared_first as taken_first: Buffer[Index],
+            declared_count as taken_count: Buffer[Index], declared as taken_declared: Buffer[String] } := packages;
+        var all_prefixes: Buffer[String] := taken_prefixes;
+        var all_manifests: Buffer[String] := taken_manifests;
+        var all_rust: Buffer[Index] := taken_rust;
+        var all_first: Buffer[Index] := taken_first;
+        var all_count: Buffer[Index] := taken_count;
+        var all_declared: Buffer[String] := taken_declared;
+        insertBack(&!all_prefixes, fromSpan(prefix));
+        insertBack(&!all_manifests, fromSpan(manifest));
+        if rust then
+            insertBack(&!all_rust, 1);
+        else
+            insertBack(&!all_rust, 0);
+        end if;
+        insertBack(&!all_first, length(&all_declared));
+        insertBack(&!all_count, length(declared));
+        var i: Index := 0;
+        while i < length(declared) do
+            insertBack(&!all_declared, fromSpan(asSpan(nthRef(declared, i))));
+            i := i + 1;
+        end while;
+        return Packages(prefixes => all_prefixes, manifests => all_manifests, rust => all_rust, declared_first => all_first,
+            declared_count => all_count, declared => all_declared);
+    end;
+
+    -- Whether a module is the prefix or lies below it.
+    generic [M: Region, P: Region]
+    function belongs(name: Span[Nat8, M], prefix: Span[Nat8, P]): Bool is
+        if equal(name, prefix) then
+            return true;
+        end if;
+        if spanLength(name) <= spanLength(prefix) then
+            return false;
+        end if;
+        return startsWith(name, prefix) and (name[spanLength(prefix)] = '.');
+    end;
+
+    -- The place of the package a module belongs to, the one with the
+    -- longest prefix and of those the first; the number of packages when
+    -- it belongs to none.
+    generic [P: Region, M: Region]
+    function ownerOf(packages: &[Packages, P], name: Span[Nat8, M]): Index is
+        let none: Index := length(&(packages->prefixes));
+        var best: Index := none;
+        var i: Index := 0;
+        while i < none do
+            let prefix: Span[Nat8, P] := asSpan(nthRef(&(packages->prefixes), i));
+            if belongs(name, prefix) then
+                var better: Bool := best = none;
+                if not better then
+                    better := spanLength(asSpan(nthRef(&(packages->prefixes), best))) < spanLength(prefix);
+                end if;
+                if better then
+                    best := i;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        return best;
+    end;
+
+    -- Notes in used that the package of a module uses a capability, as a
+    -- line of the place of the package and the capability.
+    generic [P: Region, M: Region, C: Region, U: Region]
+    function noteUse(packages: &[Packages, P], name: Span[Nat8, M], capability: Span[Nat8, C], used: &![Buffer[String], U]): Unit is
+        let owner: Index := ownerOf(packages, name);
+        if owner < length(&(packages->prefixes)) then
+            insertBack(&~used, useKey(owner, capability));
+        end if;
+        return nil;
+    end;
+
+    -- The key of a use: the place of the package, a blank and the capability.
+    generic [C: Region]
+    function useKey(owner: Index, capability: Span[Nat8, C]): String is
+        var key: Buffer[Nat8] := allocateEmpty();
+        appendNumber(owner, &!key);
+        insertBack(&!key, ' ');
+        appendSpan(&!key, capability);
+        return lineString(key);
+    end;
+
+    -- Whether a list of texts holds a text.
+    generic [L: Region, T: Region]
+    function holdsText(list: &[Buffer[String], L], text: Span[Nat8, T]): Bool is
+        var i: Index := 0;
+        while i < length(list) do
+            if equal(asSpan(nthRef(list, i)), text) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- Whether a package declares a capability.
+    generic [P: Region, C: Region]
+    function declares(packages: &[Packages, P], place: Index, capability: Span[Nat8, C]): Bool is
+        let first: Index := nth(&(packages->declared_first), place);
+        let count: Index := nth(&(packages->declared_count), place);
+        var k: Index := first;
+        while k < first + count do
+            if equal(asSpan(nthRef(&(packages->declared), k)), capability) then
+                return true;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    -- The capability of a number: unsafe, foreign, embed and ffi, in the
+    -- order the report names them.
+    function capabilityName(number: Index): Span[Nat8, Static] is
+        if number = 0 then
+            return "unsafe";
+        else if number = 1 then
+            return "foreign";
+        else if number = 2 then
+            return "embed";
+        end if;
+        return "ffi";
+    end;
+
+    generic [R: Region, M: Region, P: Region, O: Region]
+    function appendCapabilities(report: &[GuardReport, R], modules: &[Modules, M], packages: &[Packages, P],
+        out: &![Buffer[Nat8], O]): Index is
+        let total: Index := length(&(packages->prefixes));
+        if total = 0 then
+            return 0;
+        end if;
+        var used: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < moduleCount(modules) do
+            if moduleUnsafe(modules, i) then
+                noteUse(packages, moduleNameOf(modules, i), "unsafe", &!used);
+            end if;
+            if moduleLibrary(modules, i) then
+                noteUse(packages, moduleNameOf(modules, i), "ffi", &!used);
+            end if;
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < length(&(report->foreign_homes)) do
+            noteUse(packages, asSpan(nthRef(&(report->foreign_homes), i)), "foreign", &!used);
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < length(&(report->embed_homes)) do
+            noteUse(packages, asSpan(nthRef(&(report->embed_homes), i)), "embed", &!used);
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < total do
+            if nth(&(packages->rust), i) /= 0 then
+                insertBack(&!used, useKey(i, "ffi"));
+            end if;
+            i := i + 1;
+        end while;
+        -- The packages in the order of their prefixes, the first of equal
+        -- ones first.
+        var order: Buffer[Index] := allocateEmpty();
+        i := 0;
+        while i < total do
+            var at: Index := length(&order);
+            while (at > 0) and isAfter(packages, nth(&order, at - 1), i) do
+                at := at - 1;
+            end while;
+            insert(&!order, at, i);
+            i := i + 1;
+        end while;
+        var lines: Buffer[Nat8] := allocateEmpty();
+        var undeclared: Index := 0;
+        var k: Index := 0;
+        while k < total do
+            let p: Index := nth(&order, k);
+            let prefix: Span[Nat8, P] := asSpan(nthRef(&(packages->prefixes), p));
+            let manifest: Span[Nat8, P] := asSpan(nthRef(&(packages->manifests), p));
+            appendSpan(&!lines, "  ");
+            appendSpan(&!lines, prefix);
+            appendSpan(&!lines, " (");
+            appendSpan(&!lines, manifest);
+            appendSpan(&!lines, "): declares ");
+            let first: Index := nth(&(packages->declared_first), p);
+            let count: Index := nth(&(packages->declared_count), p);
+            if count = 0 then
+                appendSpan(&!lines, "none");
+            end if;
+            var d: Index := first;
+            while d < first + count do
+                if d > first then
+                    insertBack(&!lines, ' ');
+                end if;
+                appendSpan(&!lines, asSpan(nthRef(&(packages->declared), d)));
+                d := d + 1;
+            end while;
+            appendSpan(&!lines, "; uses ");
+            var uses: Index := 0;
+            var c: Index := 0;
+            while c < 4 do
+                let key: String := useKey(p, capabilityName(c));
+                if holdsText(&used, asSpan(&key)) then
+                    if uses > 0 then
+                        insertBack(&!lines, ' ');
+                    end if;
+                    appendSpan(&!lines, capabilityName(c));
+                    uses := uses + 1;
+                end if;
+                destroyString(key);
+                c := c + 1;
+            end while;
+            if uses = 0 then
+                appendSpan(&!lines, "none");
+            end if;
+            insertBack(&!lines, '\n');
+            c := 0;
+            while c < 4 do
+                let key: String := useKey(p, capabilityName(c));
+                if holdsText(&used, asSpan(&key)) and not declares(packages, p, capabilityName(c)) then
+                    undeclared := undeclared + 1;
+                    appendSpan(&!lines, "  undeclared: ");
+                    appendSpan(&!lines, prefix);
+                    appendSpan(&!lines, " uses ");
+                    appendSpan(&!lines, capabilityName(c));
+                    appendSpan(&!lines, ", which ");
+                    appendSpan(&!lines, manifest);
+                    appendSpan(&!lines, " does not name in [package] capabilities\n");
+                end if;
+                destroyString(key);
+                c := c + 1;
+            end while;
+            k := k + 1;
+        end while;
+        appendSpan(&~out, "capabilities of the packages: ");
+        appendNumber(total, &~out);
+        appendSpan(&~out, ", undeclared: ");
+        appendNumber(undeclared, &~out);
+        insertBack(&~out, '\n');
+        appendSpan(&~out, wholeSpan(&lines));
+        destroyFree(lines);
+        destroyFree(order);
+        destroyLines(used);
+        return undeclared;
+    end;
+
+    -- Whether the package at place a comes after the one at place b by its
+    -- prefix, compared byte by byte.
+    generic [P: Region]
+    function isAfter(packages: &[Packages, P], a: Index, b: Index): Bool is
+        let left: Span[Nat8, P] := asSpan(nthRef(&(packages->prefixes), a));
+        let right: Span[Nat8, P] := asSpan(nthRef(&(packages->prefixes), b));
+        var i: Index := 0;
+        while (i < spanLength(left)) and (i < spanLength(right)) do
+            if left[i] /= right[i] then
+                return left[i] > right[i];
+            end if;
+            i := i + 1;
+        end while;
+        return spanLength(left) > spanLength(right);
+    end;
+
+    ---
+    --- The entrypoint
+    ---
+
+    record Entry: Linear is
+        home: String;
+        callee: String;
+        given: Bool;
+    end;
+
+    function noEntry(): Entry is
+        return Entry(home => fromSpan(""), callee => fromSpan(""), given => false);
+    end;
+
+    generic [M: Region, F: Region]
+    function makeEntry(home: Span[Nat8, M], callee: Span[Nat8, F]): Entry is
+        return Entry(home => fromSpan(home), callee => fromSpan(callee), given => true);
+    end;
+
+    function destroyEntry(entry: Entry): Unit is
+        let { home: String, callee: String, given: Bool } := entry;
+        destroyString(home);
+        destroyString(callee);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function entryGiven(entry: &[Entry, R]): Bool is
+        return entry->given;
+    end;
+
+    generic [R: Region]
+    function entryModule(entry: &[Entry, R]): Span[Nat8, R] is
+        return asSpan(&(entry->home));
+    end;
+
+    generic [R: Region]
+    function entryFunction(entry: &[Entry, R]): Span[Nat8, R] is
+        return asSpan(&(entry->callee));
+    end;
+
+    ---
+    --- The index
+    ---
+
+    -- The calls and embeds of the monomorphic code: the edges of every
+    -- function, the embeds of each, the foreign functions, the functions
+    -- with a body, and what the values of the constants call.  Linear:
+    -- destroyGraph gives it back.
+    record Graph: Linear is
+        row_of: HashMap[Index, Index];
+        row_start: Buffer[Index];
+        row_count: Buffer[Index];
+        edge_values: Buffer[Index];
+        bodies: Buffer[Index];
+        body_decl: Buffer[Index];
+        constant_calls: Buffer[Index];
+        foreign_node: Buffer[Index];
+        foreign_home: Buffer[Index];
+        foreign_name: Buffer[Index];
+        foreign_c: Buffer[Index];
+        embed_kind: Buffer[Index];
+        embed_value: Buffer[Index];
+        embed_home: Buffer[Index];
+        embed_where: Buffer[Index];
+        embed_text: Buffer[Index];
+        seen: HashMap[Index, Index];
+        texts: Interner;
+    end;
+
+    function makeGraph(): Graph is
+        return Graph(
+            row_of => makeHashMap(),
+            row_start => allocateEmpty(),
+            row_count => allocateEmpty(),
+            edge_values => allocateEmpty(),
+            bodies => allocateEmpty(),
+            body_decl => allocateEmpty(),
+            constant_calls => allocateEmpty(),
+            foreign_node => allocateEmpty(),
+            foreign_home => allocateEmpty(),
+            foreign_name => allocateEmpty(),
+            foreign_c => allocateEmpty(),
+            embed_kind => allocateEmpty(),
+            embed_value => allocateEmpty(),
+            embed_home => allocateEmpty(),
+            embed_where => allocateEmpty(),
+            embed_text => allocateEmpty(),
+            seen => makeHashMap(),
+            texts => makeInterner()
+        );
+    end;
+
+    function destroyGraph(graph: Graph): Unit is
+        let { row_of: HashMap[Index, Index], row_start: Buffer[Index], row_count: Buffer[Index],
+            edge_values: Buffer[Index], bodies: Buffer[Index], body_decl: Buffer[Index],
+            constant_calls: Buffer[Index], foreign_node: Buffer[Index], foreign_home: Buffer[Index],
+            foreign_name: Buffer[Index], foreign_c: Buffer[Index], embed_kind: Buffer[Index],
+            embed_value: Buffer[Index], embed_home: Buffer[Index], embed_where: Buffer[Index],
+            embed_text: Buffer[Index], seen: HashMap[Index, Index], texts: Interner } := graph;
+        destroyHashMap(row_of);
+        destroyHashMap(seen);
+        destroyInterner(texts);
+        destroyFree(row_start);
+        destroyFree(row_count);
+        destroyFree(edge_values);
+        destroyFree(bodies);
+        destroyFree(body_decl);
+        destroyFree(constant_calls);
+        destroyFree(foreign_node);
+        destroyFree(foreign_home);
+        destroyFree(foreign_name);
+        destroyFree(foreign_c);
+        destroyFree(embed_kind);
+        destroyFree(embed_value);
+        destroyFree(embed_home);
+        destroyFree(embed_where);
+        destroyFree(embed_text);
+        return nil;
+    end;
+
+    generic [G: Region]
+    function rowOfRead(g: &[Graph, G]): &[HashMap[Index, Index], G] is
+        return &(g->row_of);
+    end;
+
+    generic [G: Region]
+    function rowOfMut(g: &![Graph, G]): &![HashMap[Index, Index], G] is
+        return &!(g->row_of);
+    end;
+
+    generic [G: Region]
+    function seenRead(g: &[Graph, G]): &[HashMap[Index, Index], G] is
+        return &(g->seen);
+    end;
+
+    generic [G: Region]
+    function seenMut(g: &![Graph, G]): &![HashMap[Index, Index], G] is
+        return &!(g->seen);
+    end;
+
+    generic [G: Region]
+    function textsMut(g: &![Graph, G]): &![Interner, G] is
+        return &!(g->texts);
+    end;
+
+    generic [G: Region]
+    function textsRead(g: &[Graph, G]): &[Interner, G] is
+        return &(g->texts);
+    end;
+
+    generic [G: Region]
+    function rowStartRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->row_start);
+    end;
+
+    generic [G: Region]
+    function rowStartMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->row_start);
+    end;
+
+    generic [G: Region]
+    function rowCountRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->row_count);
+    end;
+
+    generic [G: Region]
+    function rowCountMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->row_count);
+    end;
+
+    generic [G: Region]
+    function edgeValuesRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->edge_values);
+    end;
+
+    generic [G: Region]
+    function edgeValuesMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->edge_values);
+    end;
+
+    generic [G: Region]
+    function bodiesMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->bodies);
+    end;
+
+    generic [G: Region]
+    function bodiesRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->bodies);
+    end;
+
+    generic [G: Region]
+    function bodyDeclMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->body_decl);
+    end;
+
+    generic [G: Region]
+    function bodyDeclRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->body_decl);
+    end;
+
+    generic [G: Region]
+    function constantCallsMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->constant_calls);
+    end;
+
+    generic [G: Region]
+    function constantCallsRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->constant_calls);
+    end;
+
+    generic [G: Region]
+    function foreignNodeRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->foreign_node);
+    end;
+
+    generic [G: Region]
+    function foreignNodeMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->foreign_node);
+    end;
+
+    generic [G: Region]
+    function foreignHomeRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->foreign_home);
+    end;
+
+    generic [G: Region]
+    function foreignHomeMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->foreign_home);
+    end;
+
+    generic [G: Region]
+    function foreignNameRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->foreign_name);
+    end;
+
+    generic [G: Region]
+    function foreignNameMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->foreign_name);
+    end;
+
+    generic [G: Region]
+    function foreignCRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->foreign_c);
+    end;
+
+    generic [G: Region]
+    function foreignCMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->foreign_c);
+    end;
+
+    generic [G: Region]
+    function embedKindRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->embed_kind);
+    end;
+
+    generic [G: Region]
+    function embedKindMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->embed_kind);
+    end;
+
+    generic [G: Region]
+    function embedValueRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->embed_value);
+    end;
+
+    generic [G: Region]
+    function embedValueMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->embed_value);
+    end;
+
+    generic [G: Region]
+    function embedHomeRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->embed_home);
+    end;
+
+    generic [G: Region]
+    function embedHomeMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->embed_home);
+    end;
+
+    generic [G: Region]
+    function embedWhereRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->embed_where);
+    end;
+
+    generic [G: Region]
+    function embedWhereMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->embed_where);
+    end;
+
+    generic [G: Region]
+    function embedTextRead(g: &[Graph, G]): &[Buffer[Index], G] is
+        return &(g->embed_text);
+    end;
+
+    generic [G: Region]
+    function embedTextMut(g: &![Graph, G]): &![Buffer[Index], G] is
+        return &!(g->embed_text);
+    end;
+
+    ---
+    --- Reading the tree
+    ---
+
+    -- The digits after a number sign a node has at a place, 0 when it has
+    -- none there.
+    generic [A: Region]
+    function numberAfter(a: &[Ast, A], node: Index, slot: Index): Index is
+        if not hasSymbol(a, node, slot) then
+            return 0;
+        end if;
+        let word: Span[Nat8, A] := nameText(a, symbolOf(a, node, slot));
+        var found: Index := 0;
+        var i: Index := 1;
+        while i < spanLength(word) do
+            let byte: Nat8 := word[i];
+            if (byte >= '0') and (byte <= '9') then
+                found := (found * 10) + (wideOf(byte) - 48);
+            end if;
+            i := i + 1;
+        end while;
+        return found;
+    end;
+
+    -- The number a word carries after its number sign, and 0 for a node
+    -- that is no word: the definition of a method has its number in a
+    -- word of its own, not in one of its names.
+    generic [A: Region]
+    function wordNumber(a: &[Ast, A], node: Index): Index is
+        if not sameAstKind(kindOf(a, node), AstWord()) then
+            return 0;
+        end if;
+        return numberAfter(a, node, 0);
+    end;
+
+    -- The number of a method in its module: the number its definition
+    -- carries, in a name of it or in a word below it.
+    generic [A: Region]
+    function methodNumber(a: &[Ast, A], definition: Index): Index is
+        let named: Index := numberAfter(a, definition, 1);
+        if named /= 0 then
+            return named;
+        end if;
+        var child: Index := firstChildOf(a, definition);
+        while child /= 0 do
+            let found: Index := wordNumber(a, child);
+            if found /= 0 then
+                return found;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The number of the method a call of a method of an instance names:
+    -- the methods before its module, and the number of its definition in
+    -- that module.
+    generic [A: Region, X: Region, M: Region]
+    function methodId(a: &[Ast, A], x: &[Extractor, X], m: &[Monomorphs, M], node: Index): Index is
+        let instance_no: Index := monoEntry(m, node, info_number);
+        let definition: Index := monoEntry(m, node, info_target);
+        var member: Index := 0;
+        if (instance_no > 0) and (instance_no <= declarationTotal(x)) then
+            member := declarationEntry(x, instance_no, x_module);
+        end if;
+        return methodsBefore(x, member) + methodNumber(a, definition);
+    end;
+
+    -- What was noted for a node of a module written out, by its place.
+    generic [M: Region]
+    function monoEntry(m: &[Monomorphs, M], node: Index, entry: Index): Index is
+        return monoNoted(m, node, entry);
+    end;
+
+    -- Appends the calls and the embeds of a node and of everything below
+    -- it: a call or a function taken as a pointer is an edge, and an embed
+    -- is its C text.
+    generic [A: Region, X: Region, M: Region, C: Region, E: Region, T: Region]
+    function collect(a: &[Ast, A], x: &[Extractor, X], m: &[Monomorphs, M], node: Index, calls: &![Buffer[Index], C],
+        embeds: &![Buffer[Index], E], texts: &![Interner, T]): Unit is
+        let kind: AstKind := kindOf(a, node);
+        if sameAstKind(kind, AstConcreteCall()) or sameAstKind(kind, AstConcreteFunVar()) then
+            insertBack(&~calls, encode(node_decl, monoEntry(m, node, info_target)));
+        else if sameAstKind(kind, AstGenericCall()) or sameAstKind(kind, AstGenericFunVar()) then
+            insertBack(&~calls, encode(node_mono, monoEntry(m, node, info_number)));
+        else if sameAstKind(kind, AstGenericMethodCall()) then
+            insertBack(&~calls, encode(node_mono, monoEntry(m, node, info_number)));
+        else if sameAstKind(kind, AstConcreteMethodCall()) then
+            insertBack(&~calls, encode(node_method, methodId(a, x, m, node)));
+        else if sameAstKind(kind, AstEmbed()) then
+            insertBack(&~embeds, intern(&~texts, textOf(a, node)));
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            collect(a, x, m, child, &~calls, &~embeds, &~texts);
+            child := nextSiblingOf(a, child);
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- Building the index
+    ---
+
+    -- Gives a node the edges of a list of calls, one row of the index.
+    generic [G: Region, C: Region]
+    function putEdges(g: &![Graph, G], node: Index, calls: &[Buffer[Index], C]): Unit is
+        let row: Index := mapSize(rowOfRead(&~g));
+        let start: Index := length(edgeValuesRead(&~g));
+        let count: Index := length(calls);
+        ignore(mapPut(rowOfMut(&~g), node, row));
+        insertBack(rowStartMut(&~g), start);
+        insertBack(rowCountMut(&~g), count);
+        var i: Index := 0;
+        while i < count do
+            insertBack(edgeValuesMut(&~g), nth(calls, i));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- A text of two names with a full stop between them, kept in the graph.
+    generic [G: Region, A: Region]
+    function internDot(g: &![Graph, G], a: &[Ast, A], left: Index, right: Index): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, nameText(a, left));
+        insertBack(&!text, '.');
+        appendSpan(&!text, nameText(a, right));
+        let symbol: Index := intern(textsMut(&~g), wholeSpan(&text));
+        destroyFree(text);
+        return symbol;
+    end;
+
+    generic [G: Region, A: Region]
+    function internName(g: &![Graph, G], a: &[Ast, A], symbol: Index): Index is
+        return intern(textsMut(&~g), nameText(a, symbol));
+    end;
+
+    -- Adds an embed of a body.
+    generic [G: Region]
+    function addBodyEmbed(g: &![Graph, G], node: Index, home: Index, where: Index, text: Index): Unit is
+        insertBack(embedKindMut(&~g), site_body);
+        insertBack(embedValueMut(&~g), node);
+        insertBack(embedHomeMut(&~g), home);
+        insertBack(embedWhereMut(&~g), where);
+        insertBack(embedTextMut(&~g), text);
+        return nil;
+    end;
+
+    -- Adds an embed of the value of a constant.
+    generic [G: Region]
+    function addConstantEmbed(g: &![Graph, G], declaration: Index, home: Index, where: Index, text: Index): Unit is
+        insertBack(embedKindMut(&~g), site_constant);
+        insertBack(embedValueMut(&~g), declaration);
+        insertBack(embedHomeMut(&~g), home);
+        insertBack(embedWhereMut(&~g), where);
+        insertBack(embedTextMut(&~g), text);
+        return nil;
+    end;
+
+    -- Walks the body at node, a function or a method, and gives it its
+    -- edges and its embeds.
+    generic [G: Region, A: Region, X: Region, M: Region]
+    function bodyOf(g: &![Graph, G], a: &[Ast, A], x: &[Extractor, X], m: &[Monomorphs, M], node: Index,
+        walk: Index, declaration: Index, home: Index, where: Index): Unit is
+        var calls: Buffer[Index] := allocateEmpty();
+        var embeds: Buffer[Index] := allocateEmpty();
+        collect(a, x, m, walk, &!calls, &!embeds, textsMut(&~g));
+        putEdges(&~g, node, &calls);
+        insertBack(bodiesMut(&~g), node);
+        insertBack(bodyDeclMut(&~g), declaration);
+        var i: Index := 0;
+        while i < length(&embeds) do
+            addBodyEmbed(&~g, node, home, where, nth(&embeds, i));
+            i := i + 1;
+        end while;
+        destroyFree(embeds);
+        destroyFree(calls);
+        return nil;
+    end;
+
+    -- Walks the value of a constant: its calls are the roots' own, and its
+    -- embeds are reached with it.
+    generic [G: Region, A: Region, X: Region, M: Region]
+    function constantOf(g: &![Graph, G], a: &[Ast, A], x: &[Extractor, X], m: &[Monomorphs, M], node: Index,
+        declaration: Index, home: Index, where: Index): Unit is
+        var calls: Buffer[Index] := allocateEmpty();
+        var embeds: Buffer[Index] := allocateEmpty();
+        collect(a, x, m, node, &!calls, &!embeds, textsMut(&~g));
+        var i: Index := 0;
+        while i < length(&calls) do
+            insertBack(constantCallsMut(&~g), nth(&calls, i));
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < length(&embeds) do
+            addConstantEmbed(&~g, declaration, home, where, nth(&embeds, i));
+            i := i + 1;
+        end while;
+        destroyFree(embeds);
+        destroyFree(calls);
+        return nil;
+    end;
+
+    -- The module a declaration stands in, kept in the graph; home is the
+    -- module whose text was walked, for a declaration nothing names.
+    generic [G: Region, A: Region, X: Region]
+    function declarationHome(g: &![Graph, G], a: &[Ast, A], x: &[Extractor, X], declaration: Index, home: Index): Index is
+        if (declaration < 1) or (declaration > declarationTotal(x)) then
+            return home;
+        end if;
+        return internName(&~g, a, moduleName(x, declarationEntry(x, declaration, x_module)));
+    end;
+
+    -- One declaration of a module written out, in the index.
+    generic [G: Region, A: Region, X: Region, M: Region]
+    function declarationOf(g: &![Graph, G], a: &[Ast, A], x: &[Extractor, X], m: &[Monomorphs, M], node: Index,
+        module_symbol: Index, member: Index): Unit is
+        let kind: AstKind := kindOf(a, node);
+        let decl_base: Index := declarationsBefore(x, member);
+        let method_base: Index := methodsBefore(x, member);
+        let home: Index := internName(&~g, a, module_symbol);
+        if sameAstKind(kind, AstFunction()) then
+            let id: Index := decl_base + numberAfter(a, node, 1);
+            let where: Index := internDot(&~g, a, module_symbol, symbolOf(a, node, 0));
+            bodyOf(&~g, a, x, m, encode(node_decl, id), node, id, home, where);
+        else if sameAstKind(kind, AstForeignFunction()) then
+            let id: Index := decl_base + numberAfter(a, node, 1);
+            let own_name: Index := internName(&~g, a, symbolOf(a, node, 0));
+            let c_text: Index := intern(textsMut(&~g), textOf(a, node));
+            insertBack(foreignNodeMut(&~g), encode(node_decl, id));
+            insertBack(foreignHomeMut(&~g), home);
+            insertBack(foreignNameMut(&~g), own_name);
+            insertBack(foreignCMut(&~g), c_text);
+        else if sameAstKind(kind, AstFunctionMonomorph()) or sameAstKind(kind, AstMethodMonomorph()) then
+            let id: Index := monoEntry(m, node, info_number);
+            let where: Index := internDot(&~g, a, symbolOf(a, node, 1), symbolOf(a, node, 2));
+            let declaration: Index := monomorphEntry(m, id, row_declaration);
+            let mono_home: Index := declarationHome(&~g, a, x, declaration, home);
+            bodyOf(&~g, a, x, m, encode(node_mono, id), node, declaration, mono_home, where);
+        else if sameAstKind(kind, AstInstance()) then
+            var definition: Index := firstChildOf(a, node);
+            while definition /= 0 do
+                if sameAstKind(kindOf(a, definition), AstMethodDefinition()) then
+                    let id: Index := method_base + methodNumber(a, definition);
+                    let where: Index := internDot(&~g, a, module_symbol, symbolOf(a, definition, 0));
+                    bodyOf(&~g, a, x, m, encode(node_method, id), definition, 0, home, where);
+                end if;
+                definition := nextSiblingOf(a, definition);
+            end while;
+        else if sameAstKind(kind, AstConstant()) then
+            let id: Index := decl_base + numberAfter(a, node, 1);
+            let where: Index := internDot(&~g, a, module_symbol, symbolOf(a, node, 0));
+            constantOf(&~g, a, x, m, node, id, home, where);
+        end if;
+        return nil;
+    end;
+
+    -- Walks the monomorphic code of every module and makes the index.
+    generic [G: Region, R: Region]
+    function buildGraph(compilation: &[Compilation, R], g: &![Graph, G]): Unit is
+        let a: &[Ast, R] := compilationAst(compilation);
+        let x: &[Extractor, R] := compilationExtractor(compilation);
+        let m: &[Monomorphs, R] := compilationMonomorphs(compilation);
+        let modules: &[Buffer[Index], R] := compilationModules(compilation);
+        var i: Index := 0;
+        while i < length(modules) do
+            let module_node: Index := nth(modules, i);
+            let module_symbol: Index := symbolOf(a, module_node, 0);
+            let numbered: Index := moduleNumber(x, module_symbol);
+            var member: Index := 0;
+            if numbered > 0 then
+                member := numbered - 1;
+            end if;
+            var child: Index := firstChildOf(a, module_node);
+            while child /= 0 do
+                declarationOf(&~g, a, x, m, child, module_symbol, member);
+                child := nextSiblingOf(a, child);
+            end while;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- The walk from the roots
+    ---
+
+    -- Every node the roots reach, the roots included, in the graph's seen.
+    generic [G: Region, R: Region]
+    function reach(g: &![Graph, G], roots: &[Buffer[Index], R]): Unit is
+        var pending: Buffer[Index] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(roots) do
+            insertBack(&!pending, nth(roots, i));
+            i := i + 1;
+        end while;
+        while length(&pending) > 0 do
+            let n: Index := removeLast(&!pending);
+            if not mapContains(seenRead(&~g), &n) then
+                ignore(mapPut(seenMut(&~g), n, 1));
+                let has_row: Bool := mapContains(rowOfRead(&~g), &n);
+                var start: Index := 0;
+                var count: Index := 0;
+                if has_row then
+                    case mapGet(rowOfRead(&~g), &n) of
+                        when Some(value as row: Index) do
+                            start := nth(rowStartRead(&~g), row);
+                            count := nth(rowCountRead(&~g), row);
+                        when None do
+                            skip;
+                    end case;
+                end if;
+                var k: Index := 0;
+                while k < count do
+                    insertBack(&!pending, nth(edgeValuesRead(&~g), start + k));
+                    k := k + 1;
+                end while;
+            end if;
+        end while;
+        destroyFree(pending);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function containsValue(values: &[Buffer[Index], R], wanted: Index): Bool is
+        var i: Index := 0;
+        while i < length(values) do
+            if nth(values, i) = wanted then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- Whether the compilation wrote out a module of a name.
+    generic [C: Region, E: Region]
+    function hasModule(compilation: &[Compilation, C], name: Span[Nat8, E]): Bool is
+        let a: &[Ast, C] := compilationAst(compilation);
+        let modules: &[Buffer[Index], C] := compilationModules(compilation);
+        var i: Index := 0;
+        while i < length(modules) do
+            if equal(nameText(a, symbolOf(a, nth(modules, i), 0)), name) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The declaration a function of a module is named by, the module and
+    -- the function as texts; 0 when the compilation has none.
+    generic [C: Region, E: Region]
+    function findEntry(compilation: &[Compilation, C], entry: &[Entry, E]): Index is
+        let a: &[Ast, C] := compilationAst(compilation);
+        let x: &[Extractor, C] := compilationExtractor(compilation);
+        let modules: &[Buffer[Index], C] := compilationModules(compilation);
+        let wanted_module: Span[Nat8, E] := entryModule(entry);
+        let wanted_function: Span[Nat8, E] := entryFunction(entry);
+        var i: Index := 0;
+        while i < length(modules) do
+            let module_node: Index := nth(modules, i);
+            let module_symbol: Index := symbolOf(a, module_node, 0);
+            if equal(nameText(a, module_symbol), wanted_module) then
+                let numbered: Index := moduleNumber(x, module_symbol);
+                var member: Index := 0;
+                if numbered > 0 then
+                    member := numbered - 1;
+                end if;
+                let decl_base: Index := declarationsBefore(x, member);
+                var child: Index := firstChildOf(a, module_node);
+                while child /= 0 do
+                    if sameAstKind(kindOf(a, child), AstFunction()) then
+                        if hasSymbol(a, child, 0) and equal(nameText(a, symbolOf(a, child, 0)), wanted_function) then
+                            return decl_base + numberAfter(a, child, 1);
+                        end if;
+                    end if;
+                    child := nextSiblingOf(a, child);
+                end while;
+            end if;
+            i := i + 1;
+        end while;
+        return 0;
+    end;
+
+    ---
+    --- The report
+    ---
+
+    -- Beside its text a report keeps what the checks after it need: the
+    -- libraries the programme links, the C names of the foreign functions
+    -- it reaches, and the modules of the foreign functions and of the
+    -- embeds it reaches.
+    record GuardReport: Linear is
+        text: Buffer[Nat8];
+        reached: Index;
+        fault: Index;
+        libraries: Buffer[String];
+        called: Buffer[String];
+        foreign_homes: Buffer[String];
+        embed_homes: Buffer[String];
+    end;
+
+    function destroyGuardReport(report: GuardReport): Unit is
+        let { text: Buffer[Nat8], reached: Index, fault: Index, libraries: Buffer[String], called: Buffer[String],
+            foreign_homes: Buffer[String], embed_homes: Buffer[String] } := report;
+        destroyFree(text);
+        destroyLines(libraries);
+        destroyLines(called);
+        destroyLines(foreign_homes);
+        destroyLines(embed_homes);
+        return nil;
+    end;
+
+    -- A report that ended at the fault with this number, holding nothing.
+    function faultReport(fault: Index): GuardReport is
+        return GuardReport(text => allocateEmpty(), reached => 0, fault => fault, libraries => allocateEmpty(),
+            called => allocateEmpty(), foreign_homes => allocateEmpty(), embed_homes => allocateEmpty());
+    end;
+
+    generic [A: Region, S: Region, N: Region, V: Region]
+    function checkVulnerabilities(report: GuardReport, advisories: &[Advisories, A], source: Span[Nat8, S],
+        names: &[Buffer[String], N], versions: &[Buffer[String], V]): GuardReport is
+        let { text as taken_text: Buffer[Nat8], reached: Index, fault: Index, libraries: Buffer[String],
+            called: Buffer[String], foreign_homes: Buffer[String], embed_homes: Buffer[String] } := report;
+        var text: Buffer[Nat8] := taken_text;
+        var found: Index := reached;
+        if fault = 0 then
+            found := appendVulnerabilities(advisories, source, &libraries, &called, names, versions, &!text);
+        end if;
+        return GuardReport(text => text, reached => found, fault => fault, libraries => libraries, called => called,
+            foreign_homes => foreign_homes, embed_homes => embed_homes);
+    end;
+
+    -- The names an interner holds, in its order.
+    generic [R: Region]
+    function namesOf(names: &[Interner, R]): Buffer[String] is
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < internSize(names) do
+            insertBack(&!out, fromSpan(nameOf(names, i)));
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    -- The C names of the foreign functions the walk reached.
+    generic [G: Region]
+    function calledNames(g: &[Graph, G]): Buffer[String] is
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(foreignNodeRead(g)) do
+            if isReached(g, nth(foreignNodeRead(g), i)) then
+                insertBack(&!out, fromSpan(nameOf(textsRead(g), nth(foreignCRead(g), i))));
+            end if;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    -- The modules of the foreign functions the walk reached.
+    generic [G: Region]
+    function foreignHomes(g: &[Graph, G]): Buffer[String] is
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(foreignNodeRead(g)) do
+            if isReached(g, nth(foreignNodeRead(g), i)) then
+                insertBack(&!out, fromSpan(nameOf(textsRead(g), nth(foreignHomeRead(g), i))));
+            end if;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    -- The modules of the embeds the walk reached: one of a body with its
+    -- function, one of a constant always.
+    generic [G: Region]
+    function embedHomes(g: &[Graph, G]): Buffer[String] is
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(embedKindRead(g)) do
+            var reached: Bool := true;
+            if nth(embedKindRead(g), i) = site_body then
+                reached := isReached(g, nth(embedValueRead(g), i));
+            end if;
+            if reached then
+                insertBack(&!out, fromSpan(nameOf(textsRead(g), nth(embedHomeRead(g), i))));
+            end if;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    generic [R: Region]
+    function reportReached(report: &[GuardReport, R]): Index is
+        return report->reached;
+    end;
+
+    generic [R: Region]
+    function reportFault(report: &[GuardReport, R]): Index is
+        return report->fault;
+    end;
+
+    -- Whether a node was reached by the walk.
+    generic [G: Region]
+    function isReached(g: &[Graph, G], node: Index): Bool is
+        return mapContains(seenRead(g), &node);
+    end;
+
+    -- Appends the label of a declaration: its module and its name.
+    generic [R: Region, X: Region, O: Region]
+    function appendDeclLabel(a: &[Ast, R], x: &[Extractor, X], declaration: Index, out: &![Buffer[Nat8], O]): Unit is
+        if (declaration < 1) or (declaration > declarationTotal(x)) then
+            insertBack(&~out, '?');
+            return nil;
+        end if;
+        appendSpan(&~out, nameText(a, moduleName(x, declarationEntry(x, declaration, x_module))));
+        insertBack(&~out, '.');
+        appendSpan(&~out, nameText(a, declarationEntry(x, declaration, x_name)));
+        return nil;
+    end;
+
+    -- Appends the names a compilation's libraries or headers hold, with a
+    -- blank between them and the word none when there is none.
+    generic [R: Region, O: Region]
+    function appendWords(names: &[Interner, R], out: &![Buffer[Nat8], O]): Unit is
+        if internSize(names) = 0 then
+            appendSpan(&~out, "none");
+            return nil;
+        end if;
+        var i: Index := 0;
+        while i < internSize(names) do
+            if i > 0 then
+                insertBack(&~out, ' ');
+            end if;
+            appendSpan(&~out, nameOf(names, i));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Appends the line that counts the unsafe modules and their lines,
+    -- sorted, each module with the path of its body.
+    generic [R: Region, O: Region]
+    function appendUnsafe(modules: &[Modules, R], out: &![Buffer[Nat8], O]): Unit is
+        var raw: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < moduleCount(modules) do
+            if moduleUnsafe(modules, i) then
+                var line: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!line, "  ");
+                appendSpan(&!line, moduleNameOf(modules, i));
+                appendSpan(&!line, " (");
+                appendSpan(&!line, modulePathOf(modules, i));
+                insertBack(&!line, ')');
+                insertBack(&!raw, lineString(line));
+            end if;
+            i := i + 1;
+        end while;
+        let sorted: Buffer[String] := sort(raw);
+        appendSpan(&~out, "unsafe modules on the command line: ");
+        appendNumber(length(&sorted), &~out);
+        insertBack(&~out, '\n');
+        i := 0;
+        while i < length(&sorted) do
+            putLine(&~out, asSpan(nthRef(&sorted, i)));
+            i := i + 1;
+        end while;
+        destroyLines(sorted);
+        return nil;
+    end;
+
+    -- Appends the lines of the foreign functions, grouped and sorted, and
+    -- answers how many there are and how many of them are reached.
+    generic [G: Region, O: Region]
+    function appendForeigns(g: &[Graph, G], out: &![Buffer[Nat8], O]): Index is
+        var own: Buffer[String] := allocateEmpty();
+        var inside: Buffer[String] := allocateEmpty();
+        let total: Index := length(foreignNodeRead(g));
+        var i: Index := 0;
+        while i < total do
+            let node: Index := nth(foreignNodeRead(g), i);
+            let home: Span[Nat8, G] := nameOf(textsRead(g), nth(foreignHomeRead(g), i));
+            var line: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!line, "  ");
+            if isReached(g, node) then
+                appendSpan(&!line, "reachable");
+            else
+                appendSpan(&!line, "unreached");
+            end if;
+            appendSpan(&!line, "  ");
+            appendSpan(&!line, home);
+            insertBack(&!line, '.');
+            appendSpan(&!line, nameOf(textsRead(g), nth(foreignNameRead(g), i)));
+            appendSpan(&!line, " -> ");
+            appendSpan(&!line, nameOf(textsRead(g), nth(foreignCRead(g), i)));
+            if builtIn(home) then
+                insertBack(&!inside, lineString(line));
+            else
+                insertBack(&!own, lineString(line));
+            end if;
+            i := i + 1;
+        end while;
+        let grouped_lines: Buffer[String] := grouped(own);
+        let count: Index := length(&grouped_lines);
+        let live: Index := countReachable(&grouped_lines);
+        appendSpan(&~out, "foreign functions: ");
+        appendNumber(count, &~out);
+        appendSpan(&~out, ", reachable: ");
+        appendNumber(live, &~out);
+        putLine(&~out, "");
+        i := 0;
+        while i < length(&grouped_lines) do
+            putLine(&~out, asSpan(nthRef(&grouped_lines, i)));
+            i := i + 1;
+        end while;
+        destroyLines(grouped_lines);
+        destroyLines(inside);
+        return count;
+    end;
+
+    -- How many of the foreign functions built into the compiler the
+    -- programme has, and how many of them it reaches.
+    generic [G: Region]
+    function insideForeigns(g: &[Graph, G]): Index is
+        var count: Index := 0;
+        var live: Index := 0;
+        let total: Index := length(foreignNodeRead(g));
+        var i: Index := 0;
+        while i < total do
+            if builtIn(nameOf(textsRead(g), nth(foreignHomeRead(g), i))) then
+                count := count + 1;
+                if isReached(g, nth(foreignNodeRead(g), i)) then
+                    live := live + 1;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        return (count * 1000000) + live;
+    end;
+
+    -- The same for the embeds built into the compiler: an embed of a body
+    -- is reached with its function, one of a constant with the constant.
+    generic [G: Region]
+    function insideEmbeds(g: &[Graph, G]): Index is
+        var count: Index := 0;
+        var live: Index := 0;
+        let total: Index := length(embedKindRead(g));
+        var i: Index := 0;
+        while i < total do
+            if builtIn(nameOf(textsRead(g), nth(embedHomeRead(g), i))) then
+                count := count + 1;
+                var reached: Bool := true;
+                if nth(embedKindRead(g), i) = site_body then
+                    reached := isReached(g, nth(embedValueRead(g), i));
+                end if;
+                if reached then
+                    live := live + 1;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        return (count * 1000000) + live;
+    end;
+
+    -- Appends the lines of the embeds, grouped and sorted, and answers how
+    -- many there are and how many of them are reached.
+    generic [G: Region, O: Region]
+    function appendEmbeds(g: &[Graph, G], out: &![Buffer[Nat8], O]): Index is
+        var own: Buffer[String] := allocateEmpty();
+        var inside: Buffer[String] := allocateEmpty();
+        let total: Index := length(embedKindRead(g));
+        var i: Index := 0;
+        while i < total do
+            let home: Span[Nat8, G] := nameOf(textsRead(g), nth(embedHomeRead(g), i));
+            var line: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!line, "  ");
+            if nth(embedKindRead(g), i) = site_body then
+                if isReached(g, nth(embedValueRead(g), i)) then
+                    appendSpan(&!line, "reachable");
+                else
+                    appendSpan(&!line, "unreached");
+                end if;
+            else
+                appendSpan(&!line, "reachable");
+            end if;
+            appendSpan(&!line, "  ");
+            appendSpan(&!line, nameOf(textsRead(g), nth(embedWhereRead(g), i)));
+            appendSpan(&!line, ": ");
+            appendOneLine(nameOf(textsRead(g), nth(embedTextRead(g), i)), &!line);
+            if builtIn(home) then
+                insertBack(&!inside, lineString(line));
+            else
+                insertBack(&!own, lineString(line));
+            end if;
+            i := i + 1;
+        end while;
+        let grouped_lines: Buffer[String] := grouped(own);
+        let count: Index := length(&grouped_lines);
+        let live: Index := countReachable(&grouped_lines);
+        appendSpan(&~out, "embeds: ");
+        appendNumber(count, &~out);
+        appendSpan(&~out, ", reachable: ");
+        appendNumber(live, &~out);
+        putLine(&~out, "");
+        i := 0;
+        while i < length(&grouped_lines) do
+            putLine(&~out, asSpan(nthRef(&grouped_lines, i)));
+            i := i + 1;
+        end while;
+        destroyLines(grouped_lines);
+        destroyLines(inside);
+        return count;
+    end;
+
+    -- The exported functions, sorted, one line each.
+    generic [R: Region, X: Region]
+    function exportLines(a: &[Ast, R], x: &[Extractor, X]): Buffer[String] is
+        var raw: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < exportTotal(x) do
+            let declaration: Index := exportEntry(x, i, 1);
+            var line: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!line, "  ");
+            appendDeclLabel(a, x, declaration, &!line);
+            appendSpan(&!line, " -> ");
+            appendSpan(&!line, nameText(a, exportEntry(x, i, 0)));
+            insertBack(&!raw, lineString(line));
+            i := i + 1;
+        end while;
+        return sort(raw);
+    end;
+
+    -- Appends the lines of a buffer of lines, each with its line feed.
+    generic [L: Region, O: Region]
+    function appendLines(lines: &[Buffer[String], L], out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := 0;
+        while i < length(lines) do
+            putLine(&~out, asSpan(nthRef(lines, i)));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [C: Region, M: Region, E: Region]
+    function guardReport(compilation: &[Compilation, C], modules: &[Modules, M], entry: &[Entry, E]): GuardReport is
+        let a: &[Ast, C] := compilationAst(compilation);
+        let x: &[Extractor, C] := compilationExtractor(compilation);
+        var entry_id: Index := 0;
+        if entryGiven(entry) then
+            if not hasModule(compilation, entryModule(entry)) then
+                return faultReport(2017);
+            end if;
+            entry_id := findEntry(compilation, entry);
+            if entry_id = 0 then
+                return faultReport(1030);
+            end if;
+        end if;
+        var g: Graph := makeGraph();
+        buildGraph(compilation, &!g);
+        -- The exports and the monomorphs written out for them.
+        var exports: Buffer[Index] := allocateEmpty();
+        var i: Index := 0;
+        while i < exportTotal(x) do
+            insertBack(&!exports, exportEntry(x, i, 1));
+            i := i + 1;
+        end while;
+        var roots: Buffer[Index] := allocateEmpty();
+        var chosen: Span[Nat8, Static] := "";
+        if entryGiven(entry) then
+            insertBack(&!roots, encode(node_decl, entry_id));
+            chosen := "the entrypoint, the exported functions and the values of the constants";
+        else if length(&exports) = 0 then
+            chosen := "no entrypoint and no export, so every function";
+        else
+            chosen := "the exported functions and the values of the constants";
+        end if;
+        i := 0;
+        while i < length(&exports) do
+            insertBack(&!roots, encode(node_decl, nth(&exports, i)));
+            i := i + 1;
+        end while;
+        let every: Bool := (not entryGiven(entry)) and (length(&exports) = 0);
+        i := 0;
+        while i < length(bodiesRead(&g)) do
+            let node: Index := nth(bodiesRead(&g), i);
+            if every then
+                insertBack(&!roots, node);
+            else if nodeKind(node) = node_mono then
+                if containsValue(&exports, nth(bodyDeclRead(&g), i)) then
+                    insertBack(&!roots, node);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < length(constantCallsRead(&g)) do
+            insertBack(&!roots, nth(constantCallsRead(&g), i));
+            i := i + 1;
+        end while;
+        reach(&!g, &roots);
+        -- The report.
+        var text: Buffer[Nat8] := allocateEmpty();
+        putLine(&!text, "hilde guard: the attack surface of the programme");
+        appendSpan(&!text, "roots: ");
+        putLine(&!text, chosen);
+        appendUnsafe(modules, &!text);
+        appendSpan(&!text, "libraries: ");
+        appendWords(compilationLibraries(compilation), &!text);
+        insertBack(&!text, '\n');
+        appendSpan(&!text, "headers: ");
+        appendWords(compilationHeaders(compilation), &!text);
+        insertBack(&!text, '\n');
+        ignore(appendForeigns(&g, &!text));
+        ignore(appendEmbeds(&g, &!text));
+        let exports_text: Buffer[String] := exportLines(a, x);
+        appendSpan(&!text, "exported functions: ");
+        appendNumber(length(&exports_text), &!text);
+        insertBack(&!text, '\n');
+        appendLines(&exports_text, &!text);
+        destroyLines(exports_text);
+        let foreign_in: Index := insideForeigns(&g);
+        let embed_in: Index := insideEmbeds(&g);
+        appendSpan(&!text, "built into the compiler, not listed: foreign functions ");
+        appendNumber(foreign_in / 1000000, &!text);
+        appendSpan(&!text, ", reachable ");
+        appendNumber(foreign_in % 1000000, &!text);
+        appendSpan(&!text, "; embeds ");
+        appendNumber(embed_in / 1000000, &!text);
+        appendSpan(&!text, ", reachable ");
+        appendNumber(embed_in % 1000000, &!text);
+        insertBack(&!text, '\n');
+        destroyFree(roots);
+        destroyFree(exports);
+        let called: Buffer[String] := calledNames(&g);
+        let foreign_homes: Buffer[String] := foreignHomes(&g);
+        let embed_homes: Buffer[String] := embedHomes(&g);
+        destroyGraph(g);
+        return GuardReport(text => text, reached => 0, fault => 0, libraries => namesOf(compilationLibraries(compilation)),
+            called => called, foreign_homes => foreign_homes, embed_homes => embed_homes);
+    end;
+
+    ---
+    --- The report as text and as JSON
+    ---
+
+    generic [R: Region, O: Region]
+    function appendReport(report: &[GuardReport, R], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, wholeSpan(&(report->text)));
+        return nil;
+    end;
+
+    -- Appends a text as a JSON string, its quotation marks and backslashes
+    -- escaped and every control byte written as \u00XX.
+    generic [T: Region, O: Region]
+    function appendJsonString(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789abcdef";
+        insertBack(&~out, '"');
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if byte = '"' then
+                appendSpan(&~out, "\\\"");
+            else if byte = '\\' then
+                appendSpan(&~out, "\\\\");
+            else if byte < 32 then
+                appendSpan(&~out, "\\u00");
+                insertBack(&~out, figures[wideOf(byte) / 16]);
+                insertBack(&~out, figures[wideOf(byte) % 16]);
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        insertBack(&~out, '"');
+        return nil;
+    end;
+
+    -- Appends the lines of a text as a JSON array, an empty line left out.
+    generic [T: Region, O: Region]
+    function appendJsonLines(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var first: Bool := true;
+        var start: Index := 0;
+        var i: Index := 0;
+        while i <= spanLength(text) do
+            if (i = spanLength(text)) or (text[i] = '\n') then
+                if i > start then
+                    if not first then
+                        insertBack(&~out, ',');
+                    end if;
+                    appendJsonString(spanPart(text, start, i - start), &~out);
+                    first := false;
+                end if;
+                start := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    generic [R: Region, C: Region, U: Region, O: Region]
+    function appendJsonReport(report: &[GuardReport, R], capabilities: Span[Nat8, C], rust: Span[Nat8, U],
+        undeclared: Index, rust_findings: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"command\":\"guard\",\"report\":");
+        appendJsonLines(wholeSpan(&(report->text)), &~out);
+        appendSpan(&~out, ",\"capabilities\":");
+        appendJsonLines(capabilities, &~out);
+        appendSpan(&~out, ",\"rust\":");
+        appendJsonLines(rust, &~out);
+        appendSpan(&~out, ",\"vulnerabilities_reached\":");
+        appendNumber(reportReached(report), &~out);
+        appendSpan(&~out, ",\"capabilities_undeclared\":");
+        appendNumber(undeclared, &~out);
+        appendSpan(&~out, ",\"rust_findings\":");
+        appendNumber(rust_findings, &~out);
+        appendSpan(&~out, ",\"ok\":");
+        if (reportReached(report) = 0) and (undeclared = 0) and (rust_findings = 0) then
+            appendSpan(&~out, "true");
+        else
+            appendSpan(&~out, "false");
+        end if;
+        appendSpan(&~out, "}\n");
+        return nil;
+    end;
+end module body.

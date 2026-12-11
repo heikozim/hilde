@@ -1,0 +1,353 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The boxes and breaks are those of the pretty printer of Yojson: a value
+-- in a box hv indented by two; an array or object opens such a box of its
+-- own unless it is the value of a member or the whole text, then a blank
+-- or a line after the bracket, its elements after a comma and a blank or
+-- a line, and a blank or a line two less indented before the closing
+-- bracket.  The elements of an array of atoms stand in a box hov, others
+-- in a box hv.  The text is read as the one element of an array, so that
+-- the whole value has a cursor like every value inside it.
+import Standard.String (
+    String,
+    asSpan,
+    destroyString
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    insertBack,
+    wholeSpan
+);
+import Standard.Json (
+    Json,
+    JsonCursor,
+    JsonKind,
+    JsonError,
+    readJson,
+    destroyJson,
+    firstChildAt,
+    firstChildOf,
+    nextChild,
+    childKind,
+    childName,
+    childString,
+    childNumber,
+    childBool,
+    childCount
+);
+import Standard.Layout (
+    Layout,
+    makeLayout,
+    boxHv,
+    boxHov,
+    openBox,
+    closeBox,
+    addText,
+    addBreak,
+    finishLayout
+);
+
+module body Standard.JsonPretty is
+    function hexDigit(value: Nat8): Nat8 is
+        if value < 10 then
+            return value + 48;
+        end if;
+        return value + 87;
+    end;
+
+    generic [S: Region, O: Region]
+    function appendJsonString(text: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '"');
+        var at: Index := 0;
+        while at < spanLength(text) do
+            let byte: Nat8 := text[at];
+            if byte = 34 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, '"');
+            else if byte = 92 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, '\\');
+            else if byte = 8 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 'b');
+            else if byte = 12 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 'f');
+            else if byte = 10 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 'n');
+            else if byte = 13 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 'r');
+            else if byte = 9 then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 't');
+            else if (byte < 32) or (byte = 127) then
+                insertBack(&~out, '\\');
+                insertBack(&~out, 'u');
+                insertBack(&~out, '0');
+                insertBack(&~out, '0');
+                insertBack(&~out, hexDigit(byte / 16));
+                insertBack(&~out, hexDigit(byte % 16));
+            else
+                insertBack(&~out, byte);
+            end if;
+            at := at + 1;
+        end while;
+        insertBack(&~out, '"');
+        return nil;
+    end;
+
+    generic [L: Region, S: Region]
+    function addQuoted(layout: &![Layout, L], text: Span[Nat8, S]): Unit is
+        var quoted: Buffer[Nat8] := allocateEmpty();
+        appendJsonString(text, &!quoted);
+        addText(&~layout, wholeSpan(&quoted));
+        destroyFree(quoted);
+        return nil;
+    end;
+
+    generic [D: Region]
+    function countOf(document: &[Json, D], cursor: JsonCursor): Index is
+        case childCount(document, cursor) of
+            when Some(value as count: Index) do
+                return count;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- Whether the value is an atom: no container, or an empty one.
+    generic [D: Region]
+    function isAtom(document: &[Json, D], cursor: JsonCursor): Bool is
+        case childKind(document, cursor) of
+            when Some(value as kind: JsonKind) do
+                case kind of
+                    when JsonArray | JsonObject do
+                        return countOf(document, cursor) = 0;
+                    when JsonNull | JsonBoolean | JsonNumber | JsonString do
+                        return true;
+                end case;
+            when None do
+                return true;
+        end case;
+    end;
+
+    -- Whether every element of the array is an atom.
+    generic [D: Region]
+    function onlyAtoms(document: &[Json, D], cursor: JsonCursor): Bool is
+        var next: Option[JsonCursor] := firstChildOf(document, cursor);
+        var all: Bool := true;
+        var going: Bool := true;
+        while going do
+            case next of
+                when Some(value as child: JsonCursor) do
+                    if not isAtom(document, child) then
+                        all := false;
+                    end if;
+                    next := nextChild(document, child);
+                when None do
+                    going := false;
+            end case;
+        end while;
+        return all;
+    end;
+
+    generic [L: Region, D: Region]
+    function layAtom(layout: &![Layout, L], document: &[Json, D], cursor: JsonCursor, kind: JsonKind): Unit is
+        case kind of
+            when JsonNull do
+                addText(&~layout, "null");
+            when JsonBoolean do
+                case childBool(document, cursor) of
+                    when Some(value as truth: Bool) do
+                        if truth then
+                            addText(&~layout, "true");
+                        else
+                            addText(&~layout, "false");
+                        end if;
+                    when None do
+                        addText(&~layout, "null");
+                end case;
+            when JsonNumber do
+                case childNumber(document, cursor) of
+                    when Some(value as written: String) do
+                        addText(&~layout, asSpan(&written));
+                        destroyString(written);
+                    when None do
+                        addText(&~layout, "null");
+                end case;
+            when JsonString do
+                case childString(document, cursor) of
+                    when Some(value as read: String) do
+                        addQuoted(&~layout, asSpan(&read));
+                        destroyString(read);
+                    when None do
+                        addText(&~layout, "null");
+                end case;
+            when JsonArray do
+                addText(&~layout, "[]");
+            when JsonObject do
+                addText(&~layout, "{}");
+        end case;
+        return nil;
+    end;
+
+    generic [L: Region, D: Region]
+    function layArray(layout: &![Layout, L], document: &[Json, D], cursor: JsonCursor, inside: Bool): Unit is
+        if not inside then
+            openBox(&~layout, boxHv(), 2);
+        end if;
+        addText(&~layout, "[");
+        addBreak(&~layout, 1, 0);
+        if onlyAtoms(document, cursor) then
+            openBox(&~layout, boxHov(), 0);
+        else
+            openBox(&~layout, boxHv(), 0);
+        end if;
+        var next: Option[JsonCursor] := firstChildOf(document, cursor);
+        var first: Bool := true;
+        var going: Bool := true;
+        while going do
+            case next of
+                when Some(value as child: JsonCursor) do
+                    if not first then
+                        addText(&~layout, ",");
+                        addBreak(&~layout, 1, 0);
+                    end if;
+                    first := false;
+                    layValue(&~layout, document, child, false);
+                    next := nextChild(document, child);
+                when None do
+                    going := false;
+            end case;
+        end while;
+        closeBox(&~layout);
+        addBreak(&~layout, 1, -2);
+        addText(&~layout, "]");
+        if not inside then
+            closeBox(&~layout);
+        end if;
+        return nil;
+    end;
+
+    generic [L: Region, D: Region]
+    function layMember(layout: &![Layout, L], document: &[Json, D], cursor: JsonCursor): Unit is
+        openBox(&~layout, boxHv(), 2);
+        case childName(document, cursor) of
+            when Some(value as name: String) do
+                addQuoted(&~layout, asSpan(&name));
+                destroyString(name);
+            when None do
+                addQuoted(&~layout, "");
+        end case;
+        addText(&~layout, ": ");
+        layValue(&~layout, document, cursor, true);
+        closeBox(&~layout);
+        return nil;
+    end;
+
+    generic [L: Region, D: Region]
+    function layObject(layout: &![Layout, L], document: &[Json, D], cursor: JsonCursor, inside: Bool): Unit is
+        if not inside then
+            openBox(&~layout, boxHv(), 2);
+        end if;
+        addText(&~layout, "{");
+        addBreak(&~layout, 1, 0);
+        var next: Option[JsonCursor] := firstChildOf(document, cursor);
+        var first: Bool := true;
+        var going: Bool := true;
+        while going do
+            case next of
+                when Some(value as child: JsonCursor) do
+                    if not first then
+                        addText(&~layout, ",");
+                        addBreak(&~layout, 1, 0);
+                    end if;
+                    first := false;
+                    layMember(&~layout, document, child);
+                    next := nextChild(document, child);
+                when None do
+                    going := false;
+            end case;
+        end while;
+        addBreak(&~layout, 1, -2);
+        addText(&~layout, "}");
+        if not inside then
+            closeBox(&~layout);
+        end if;
+        return nil;
+    end;
+
+    -- Lays out one value; inside says that a box is open for it already,
+    -- that of a member or of the whole text.
+    generic [L: Region, D: Region]
+    function layValue(layout: &![Layout, L], document: &[Json, D], cursor: JsonCursor, inside: Bool): Unit is
+        case childKind(document, cursor) of
+            when Some(value as kind: JsonKind) do
+                case kind of
+                    when JsonArray do
+                        if countOf(document, cursor) = 0 then
+                            addText(&~layout, "[]");
+                        else
+                            layArray(&~layout, document, cursor, inside);
+                        end if;
+                    when JsonObject do
+                        if countOf(document, cursor) = 0 then
+                            addText(&~layout, "{}");
+                        else
+                            layObject(&~layout, document, cursor, inside);
+                        end if;
+                    when JsonNull | JsonBoolean | JsonNumber | JsonString do
+                        layAtom(&~layout, document, cursor, kind);
+                end case;
+            when None do
+                addText(&~layout, "null");
+        end case;
+        return nil;
+    end;
+
+    generic [D: Region]
+    function layDocument(document: &[Json, D]): Option[String] is
+        case firstChildAt(document, "") of
+            when Some(value as whole: JsonCursor) do
+                var layout: Layout := makeLayout(78);
+                openBox(&!layout, boxHv(), 2);
+                layValue(&!layout, document, whole, true);
+                closeBox(&!layout);
+                return Some(value => finishLayout(layout));
+            when None do
+                return None();
+        end case;
+    end;
+
+    generic [R: Region]
+    function prettyJson(text: Span[Nat8, R]): Option[String] is
+        var wrapped: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!wrapped, '[');
+        var at: Index := 0;
+        while at < spanLength(text) do
+            insertBack(&!wrapped, text[at]);
+            at := at + 1;
+        end while;
+        insertBack(&!wrapped, ']');
+        case readJson(wholeSpan(&wrapped)) of
+            when Right(right as document: Json) do
+                let laid: Option[String] := layDocument(&document);
+                destroyJson(document);
+                destroyFree(wrapped);
+                return laid;
+            when Left(left as refused: JsonError) do
+                destroyFree(wrapped);
+                return None();
+        end case;
+    end;
+end module body.

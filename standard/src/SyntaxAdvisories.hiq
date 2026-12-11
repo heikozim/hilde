@@ -1,0 +1,1161 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    fromSpan,
+    fromByteBuffer,
+    destroyString,
+    asSpan,
+    length as stringLength
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    nthRef,
+    insertBack,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.Text (
+    equal,
+    endsWith
+);
+import Standard.Sort (
+    sort
+);
+import Standard.Order (
+    TotalOrder
+);
+import Standard.Json (
+    Json,
+    JsonError,
+    JsonFault,
+    CutShort,
+    ByteOutOfPlace,
+    BadNumber,
+    BadEscape,
+    ControlInString,
+    NotUtf8,
+    LoneSurrogate,
+    NestedTooDeep,
+    DuplicateName,
+    TextAfterValue,
+    JsonKind,
+    JsonNull,
+    JsonBoolean,
+    JsonNumber,
+    JsonString,
+    JsonArray,
+    JsonObject,
+    JsonCursor,
+    readJson,
+    destroyJson,
+    kindAt,
+    stringAt,
+    countAt,
+    firstChildAt,
+    nextChild,
+    childText
+);
+import Standard.File (
+    FileDescriptor,
+    Directory,
+    FileKind,
+    openRead,
+    readAll,
+    closeFile,
+    openDirectory,
+    nextEntry,
+    closeDirectory,
+    kindOfTarget,
+    kind_unknown,
+    kind_directory,
+    sameKind as sameFileKind
+);
+
+module body Standard.SyntaxAdvisories is
+    -- Each advisory has its id, package and summary at one place of the
+    -- first three buffers; its symbols are symbol_count of symbols from
+    -- symbol_first, sorted and each once, and its ranges range_count of
+    -- lows and highs from range_first, a high that is empty leaving the
+    -- range open.  Every version kept is numbers separated by dots.
+    record Advisories: Linear is
+        ids: Buffer[String];
+        packages: Buffer[String];
+        summaries: Buffer[String];
+        symbol_first: Buffer[Index];
+        symbol_count: Buffer[Index];
+        range_first: Buffer[Index];
+        range_count: Buffer[Index];
+        symbols: Buffer[String];
+        lows: Buffer[String];
+        highs: Buffer[String];
+        fault: String;
+        invariant length(&ids) = length(&packages);
+        invariant length(&ids) = length(&range_count);
+        invariant length(&lows) = length(&highs);
+    end;
+
+    -- Advisories that hold nothing, with fault as the reason they could
+    -- not be read, empty for none.
+    function advisoriesWith(fault: String): Advisories is
+        return Advisories(ids => allocateEmpty(), packages => allocateEmpty(), summaries => allocateEmpty(),
+            symbol_first => allocateEmpty(), symbol_count => allocateEmpty(), range_first => allocateEmpty(),
+            range_count => allocateEmpty(), symbols => allocateEmpty(), lows => allocateEmpty(), highs => allocateEmpty(),
+            fault => fault);
+    end;
+
+    function destroyAdvisories(advisories: Advisories): Unit is
+        let { ids: Buffer[String], packages: Buffer[String], summaries: Buffer[String], symbol_first: Buffer[Index],
+            symbol_count: Buffer[Index], range_first: Buffer[Index], range_count: Buffer[Index], symbols: Buffer[String],
+            lows: Buffer[String], highs: Buffer[String], fault: String } := advisories;
+        dropTexts(ids);
+        dropTexts(packages);
+        dropTexts(summaries);
+        destroyFree(symbol_first);
+        destroyFree(symbol_count);
+        destroyFree(range_first);
+        destroyFree(range_count);
+        dropTexts(symbols);
+        dropTexts(lows);
+        dropTexts(highs);
+        destroyString(fault);
+        return nil;
+    end;
+
+    -- Gives back a buffer of texts and every text in it.
+    function dropTexts(taken: Buffer[String]): Unit is
+        var texts: Buffer[String] := taken;
+        while length(&texts) > 0 do
+            destroyString(removeLast(&!texts));
+        end while;
+        destroyEmpty(texts);
+        return nil;
+    end;
+
+    -- Advisories that hold nothing but the reason they could not be read.
+    generic [W: Region]
+    function refusedWith(why: Span[Nat8, W]): Advisories is
+        return advisoriesWith(fromSpan(why));
+    end;
+
+    generic [R: Region]
+    function advisoryFault(advisories: &[Advisories, R]): Span[Nat8, R] is
+        return asSpan(&(advisories->fault));
+    end;
+
+    generic [R: Region]
+    function advisoryTotal(advisories: &[Advisories, R]): Index is
+        return length(&(advisories->ids));
+    end;
+
+    ---
+    --- Versions
+    ---
+
+    -- Appends the numbers between the dots of a version: 3.39.2 gives 3, 39
+    -- and 2.  False when the text is anything else: an empty part, a part
+    -- of more than nine figures or a byte that is not a figure.
+    generic [T: Region, O: Region]
+    function versionNumbers(text: Span[Nat8, T], out: &![Buffer[Index], O]): Bool is
+        var value: Index := 0;
+        var figures: Index := 0;
+        var i: Index := 0;
+        while i <= spanLength(text) do
+            var ends: Bool := i = spanLength(text);
+            if not ends then
+                ends := text[i] = '.';
+            end if;
+            if ends then
+                if figures = 0 then
+                    return false;
+                end if;
+                insertBack(&~out, value);
+                value := 0;
+                figures := 0;
+            else
+                let byte: Nat8 := text[i];
+                if (byte < '0') or (byte > '9') or (figures = 9) then
+                    return false;
+                end if;
+                value := (value * 10) + figureOf(byte);
+                figures := figures + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- The value of a figure from 0 to 9.
+    function figureOf(byte: Nat8): Index is
+        let digits: Span[Nat8, Static] := "0123456789";
+        var value: Index := 0;
+        while (value < 9) and (digits[value] /= byte) do
+            value := value + 1;
+        end while;
+        return value;
+    end;
+
+    -- Whether a text is a version.
+    generic [T: Region]
+    function isVersion(text: Span[Nat8, T]): Bool is
+        var numbers: Buffer[Index] := allocateEmpty();
+        let good: Bool := versionNumbers(text, &!numbers);
+        destroyFree(numbers);
+        return good;
+    end;
+
+    -- The number at place of a version, 0 past its end.
+    generic [R: Region]
+    function numberAt(numbers: &[Buffer[Index], R], place: Index): Index is
+        if place < length(numbers) then
+            return nth(numbers, place);
+        end if;
+        return 0;
+    end;
+
+    -- Compares two versions number by number, a missing number counting
+    -- as 0: -1 when a comes first, 0 when they are the same, 1 otherwise.
+    -- A text that is no version counts as 0.
+    generic [A: Region, B: Region]
+    function compareVersions(a: Span[Nat8, A], b: Span[Nat8, B]): Int32 is
+        var left: Buffer[Index] := allocateEmpty();
+        var right: Buffer[Index] := allocateEmpty();
+        let left_good: Bool := versionNumbers(a, &!left);
+        let right_good: Bool := versionNumbers(b, &!right);
+        var most: Index := length(&left);
+        if length(&right) > most then
+            most := length(&right);
+        end if;
+        var answer: Int32 := 0;
+        var place: Index := 0;
+        while (place < most) and (answer = 0) do
+            let x: Index := numberAt(&left, place);
+            let y: Index := numberAt(&right, place);
+            if x < y then
+                answer := -1;
+            else if x > y then
+                answer := 1;
+            end if;
+            place := place + 1;
+        end while;
+        destroyFree(left);
+        destroyFree(right);
+        return answer;
+    end;
+
+    -- Appends a version as its numbers separated by dots, each without
+    -- leading zeros.
+    generic [T: Region, O: Region]
+    function appendDotted(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        var numbers: Buffer[Index] := allocateEmpty();
+        let good: Bool := versionNumbers(text, &!numbers);
+        var i: Index := 0;
+        while i < length(&numbers) do
+            if i > 0 then
+                insertBack(&~out, '.');
+            end if;
+            appendCount(nth(&numbers, i), &~out);
+            i := i + 1;
+        end while;
+        destroyFree(numbers);
+        return nil;
+    end;
+
+    -- Appends a count in decimal figures.
+    generic [O: Region]
+    function appendCount(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        let digits: Span[Nat8, Static] := "0123456789";
+        if value = 0 then
+            insertBack(&~out, '0');
+            return nil;
+        end if;
+        var reversed: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := value;
+        while rest > 0 do
+            insertBack(&!reversed, digits[rest % 10]);
+            rest := rest / 10;
+        end while;
+        var i: Index := length(&reversed);
+        while i > 0 do
+            i := i - 1;
+            insertBack(&~out, nth(&reversed, i));
+        end while;
+        destroyFree(reversed);
+        return nil;
+    end;
+
+    ---
+    --- Reading a database
+    ---
+
+    -- A pointer to a member below a pointer.
+    generic [B: Region, P: Region]
+    function below(base: Span[Nat8, B], part: Span[Nat8, P]): String is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, base);
+        appendSpan(&!text, part);
+        return fromByteBuffer(text);
+    end;
+
+    -- A pointer to the element at place of an array below a pointer.
+    generic [B: Region, P: Region]
+    function element(base: Span[Nat8, B], part: Span[Nat8, P], place: Index): String is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, base);
+        appendSpan(&!text, part);
+        insertBack(&!text, '/');
+        appendCount(place, &!text);
+        return fromByteBuffer(text);
+    end;
+
+    function isObject(kind: Option[JsonKind]): Bool is
+        case kind of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonObject do
+                        return true;
+                    when JsonNull | JsonBoolean | JsonNumber | JsonString | JsonArray do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    function isArray(kind: Option[JsonKind]): Bool is
+        case kind of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonArray do
+                        return true;
+                    when JsonNull | JsonBoolean | JsonNumber | JsonString | JsonObject do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether a value is missing or null, which reads as an empty list.
+    function isNothing(kind: Option[JsonKind]): Bool is
+        case kind of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonNull do
+                        return true;
+                    when JsonBoolean | JsonNumber | JsonString | JsonArray | JsonObject do
+                        return false;
+                end case;
+            when None do
+                return true;
+        end case;
+    end;
+
+    -- The number of elements of the list at a pointer: 0 for a value that
+    -- is missing or null, None for a value that is neither and no list.
+    generic [D: Region, P: Region]
+    function listLength(document: &[Json, D], pointer: Span[Nat8, P]): Option[Index] is
+        let kind: Option[JsonKind] := kindAt(document, pointer);
+        if isNothing(kind) then
+            return Some(value => 0);
+        end if;
+        if not isArray(kind) then
+            return None();
+        end if;
+        return countAt(document, pointer);
+    end;
+
+    -- The text of the string at a pointer, None when the value is missing
+    -- or no string.
+    generic [D: Region, P: Region]
+    function textAt(document: &[Json, D], pointer: Span[Nat8, P]): Option[String] is
+        return stringAt(document, pointer);
+    end;
+
+    -- A text with every line break and tab made a blank, so it stands on
+    -- one line.
+    generic [T: Region]
+    function oneLine(text: Span[Nat8, T]): String is
+        var line: Buffer[Nat8] := allocateEmpty();
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if (byte = '\n') or (byte = '\r') or (byte = '\t') then
+                insertBack(&!line, ' ');
+            else
+                insertBack(&!line, byte);
+            end if;
+            i := i + 1;
+        end while;
+        return fromByteBuffer(line);
+    end;
+
+    -- The reason for a version that is not numbers separated by dots.
+    generic [T: Region]
+    function badVersion(text: Span[Nat8, T]): String is
+        var why: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!why, "the version ");
+        appendSpan(&!why, text);
+        appendSpan(&!why, " is not numbers separated by dots");
+        return fromByteBuffer(why);
+    end;
+
+    -- The ranges of one affected package at pointer: the events of each
+    -- range of it read in order, an introduced opening a range, a fixed
+    -- closing the open one, and a range still open at the end left open.
+    -- The lows and highs are appended to lows and highs.  The answer is the
+    -- reason the ranges cannot be read, empty when they can: the first
+    -- range that cannot, and in it the first introduced that is no version,
+    -- else the last fixed that closes a range and is none.
+    generic [D: Region, P: Region, L: Region, H: Region]
+    function readRanges(document: &[Json, D], pointer: Span[Nat8, P], lows: &![Buffer[String], L],
+        highs: &![Buffer[String], H]): String is
+        let ranges_at: String := below(pointer, "/ranges");
+        var ranges: Index := 0;
+        case listLength(document, asSpan(&ranges_at)) of
+            when Some(value as found: Index) do
+                ranges := found;
+            when None do
+                destroyString(ranges_at);
+                return fromSpan("a field that should be a list is not");
+        end case;
+        var nth_range: Index := 0;
+        while nth_range < ranges do
+            let range_at: String := element(asSpan(&ranges_at), "", nth_range);
+            let events_at: String := below(asSpan(&range_at), "/events");
+            destroyString(range_at);
+            let why: String := readEvents(document, asSpan(&events_at), &~lows, &~highs);
+            destroyString(events_at);
+            if stringLength(&why) > 0 then
+                destroyString(ranges_at);
+                return why;
+            end if;
+            destroyString(why);
+            nth_range := nth_range + 1;
+        end while;
+        destroyString(ranges_at);
+        return fromSpan("");
+    end;
+
+    -- The events of one range, as readRanges reads them.
+    generic [D: Region, P: Region, L: Region, H: Region]
+    function readEvents(document: &[Json, D], pointer: Span[Nat8, P], lows: &![Buffer[String], L],
+        highs: &![Buffer[String], H]): String is
+        var events: Index := 0;
+        case listLength(document, pointer) of
+            when Some(value as found: Index) do
+                events := found;
+            when None do
+                return fromSpan("a field that should be a list is not");
+        end case;
+        var open: String := fromSpan("");
+        var is_open: Bool := false;
+        var first_low: String := fromSpan("");
+        var last_high: String := fromSpan("");
+        var nth_event: Index := 0;
+        while nth_event < events do
+            let event_at: String := element(pointer, "", nth_event);
+            let introduced_at: String := below(asSpan(&event_at), "/introduced");
+            let fixed_at: String := below(asSpan(&event_at), "/fixed");
+            destroyString(event_at);
+            case textAt(document, asSpan(&introduced_at)) of
+                when Some(value as low: String) do
+                    if (stringLength(&first_low) = 0) and not isVersion(asSpan(&low)) then
+                        destroyString(first_low);
+                        first_low := badVersion(asSpan(&low));
+                    end if;
+                    destroyString(open);
+                    open := low;
+                    is_open := true;
+                when None do
+                    case textAt(document, asSpan(&fixed_at)) of
+                        when Some(value as high: String) do
+                            if is_open then
+                                if not isVersion(asSpan(&high)) then
+                                    destroyString(last_high);
+                                    last_high := badVersion(asSpan(&high));
+                                end if;
+                                insertBack(&~lows, fromSpan(asSpan(&open)));
+                                insertBack(&~highs, high);
+                                is_open := false;
+                            else
+                                destroyString(high);
+                            end if;
+                        when None do
+                            skip;
+                    end case;
+            end case;
+            destroyString(introduced_at);
+            destroyString(fixed_at);
+            nth_event := nth_event + 1;
+        end while;
+        if is_open then
+            insertBack(&~lows, fromSpan(asSpan(&open)));
+            insertBack(&~highs, fromSpan(""));
+        end if;
+        destroyString(open);
+        if stringLength(&first_low) > 0 then
+            destroyString(last_high);
+            return first_low;
+        end if;
+        destroyString(first_low);
+        return last_high;
+    end;
+
+    -- The symbols of one affected package at pointer, every string in
+    -- ecosystem_specific.imports[].symbols, appended in order.  The answer
+    -- is the reason they cannot be read, empty when they can.
+    generic [D: Region, P: Region, S: Region]
+    function readSymbols(document: &[Json, D], pointer: Span[Nat8, P], symbols: &![Buffer[String], S]): String is
+        let imports_at: String := below(pointer, "/ecosystem_specific/imports");
+        var imports: Index := 0;
+        case listLength(document, asSpan(&imports_at)) of
+            when Some(value as found: Index) do
+                imports := found;
+            when None do
+                destroyString(imports_at);
+                return fromSpan("a field that should be a list is not");
+        end case;
+        var nth_import: Index := 0;
+        while nth_import < imports do
+            let import_at: String := element(asSpan(&imports_at), "", nth_import);
+            let names_at: String := below(asSpan(&import_at), "/symbols");
+            destroyString(import_at);
+            var names: Index := 0;
+            var listed: Bool := true;
+            case listLength(document, asSpan(&names_at)) of
+                when Some(value as found: Index) do
+                    names := found;
+                when None do
+                    listed := false;
+            end case;
+            if not listed then
+                destroyString(names_at);
+                destroyString(imports_at);
+                return fromSpan("a field that should be a list is not");
+            end if;
+            var nth_name: Index := 0;
+            while nth_name < names do
+                let name_at: String := element(asSpan(&names_at), "", nth_name);
+                let name: Option[String] := textAt(document, asSpan(&name_at));
+                destroyString(name_at);
+                case name of
+                    when Some(value as symbol: String) do
+                        insertBack(&~symbols, symbol);
+                    when None do
+                        destroyString(names_at);
+                        destroyString(imports_at);
+                        return fromSpan("a field that should be a string is not");
+                end case;
+                nth_name := nth_name + 1;
+            end while;
+            destroyString(names_at);
+            nth_import := nth_import + 1;
+        end while;
+        destroyString(imports_at);
+        return fromSpan("");
+    end;
+
+    -- The symbols sorted, each once.  The buffer given is used up.
+    function sortedOnce(raw: Buffer[String]): Buffer[String] is
+        var sorted: Buffer[String] := sort(raw);
+        var out: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(&sorted) do
+            var fresh: Bool := length(&out) = 0;
+            if not fresh then
+                fresh := not equal(asSpan(nthRef(&sorted, i)), asSpan(nthRef(&out, length(&out) - 1)));
+            end if;
+            if fresh then
+                insertBack(&!out, fromSpan(asSpan(nthRef(&sorted, i))));
+            end if;
+            i := i + 1;
+        end while;
+        dropTexts(sorted);
+        return out;
+    end;
+
+    -- The advisories with one more: its id, package and summary, its ranges
+    -- as lows and highs, and its symbols, which are sorted, each once.
+    generic [I: Region, P: Region, S: Region, L: Region, H: Region]
+    function addAdvisory(advisories: Advisories, id: Span[Nat8, I], package: Span[Nat8, P], summary: Span[Nat8, S],
+        lows: &[Buffer[String], L], highs: &[Buffer[String], H], symbols: Buffer[String]): Advisories is
+        let { ids as taken_ids: Buffer[String], packages as taken_packages: Buffer[String],
+            summaries as taken_summaries: Buffer[String], symbol_first as taken_symbol_first: Buffer[Index],
+            symbol_count as taken_symbol_count: Buffer[Index], range_first as taken_range_first: Buffer[Index],
+            range_count as taken_range_count: Buffer[Index], symbols as taken_symbols: Buffer[String],
+            lows as taken_lows: Buffer[String], highs as taken_highs: Buffer[String], fault: String } := advisories;
+        var all_ids: Buffer[String] := taken_ids;
+        var all_packages: Buffer[String] := taken_packages;
+        var all_summaries: Buffer[String] := taken_summaries;
+        var all_symbol_first: Buffer[Index] := taken_symbol_first;
+        var all_symbol_count: Buffer[Index] := taken_symbol_count;
+        var all_range_first: Buffer[Index] := taken_range_first;
+        var all_range_count: Buffer[Index] := taken_range_count;
+        var all_symbols: Buffer[String] := taken_symbols;
+        var all_lows: Buffer[String] := taken_lows;
+        var all_highs: Buffer[String] := taken_highs;
+        let once: Buffer[String] := sortedOnce(symbols);
+        insertBack(&!all_ids, fromSpan(id));
+        insertBack(&!all_packages, fromSpan(package));
+        insertBack(&!all_summaries, oneLine(summary));
+        insertBack(&!all_symbol_first, length(&all_symbols));
+        insertBack(&!all_symbol_count, length(&once));
+        var i: Index := 0;
+        while i < length(&once) do
+            insertBack(&!all_symbols, fromSpan(asSpan(nthRef(&once, i))));
+            i := i + 1;
+        end while;
+        dropTexts(once);
+        insertBack(&!all_range_first, length(&all_lows));
+        insertBack(&!all_range_count, length(lows));
+        i := 0;
+        while i < length(lows) do
+            insertBack(&!all_lows, fromSpan(asSpan(nthRef(lows, i))));
+            insertBack(&!all_highs, fromSpan(asSpan(nthRef(highs, i))));
+            i := i + 1;
+        end while;
+        return Advisories(ids => all_ids, packages => all_packages, summaries => all_summaries,
+            symbol_first => all_symbol_first, symbol_count => all_symbol_count, range_first => all_range_first,
+            range_count => all_range_count, symbols => all_symbols, lows => all_lows, highs => all_highs, fault => fault);
+    end;
+
+    -- The advisories with why as the reason they cannot be read, unless
+    -- they already have one; the first reason found is the one kept.
+    function failedWith(advisories: Advisories, why: String): Advisories is
+        let { ids: Buffer[String], packages: Buffer[String], summaries: Buffer[String], symbol_first: Buffer[Index],
+            symbol_count: Buffer[Index], range_first: Buffer[Index], range_count: Buffer[Index], symbols: Buffer[String],
+            lows: Buffer[String], highs: Buffer[String], fault as old: String } := advisories;
+        var fault: String := old;
+        if (stringLength(&fault) = 0) and (stringLength(&why) > 0) then
+            destroyString(fault);
+            fault := why;
+        else
+            destroyString(why);
+        end if;
+        return Advisories(ids => ids, packages => packages, summaries => summaries, symbol_first => symbol_first,
+            symbol_count => symbol_count, range_first => range_first, range_count => range_count, symbols => symbols,
+            lows => lows, highs => highs, fault => fault);
+    end;
+
+    -- Whether the advisories have a reason they cannot be read.
+    generic [R: Region]
+    function hasFault(advisories: &[Advisories, R]): Bool is
+        return stringLength(&(advisories->fault)) > 0;
+    end;
+
+    -- The advisories, or when they have a reason they cannot be read
+    -- nothing but that reason.
+    function settled(advisories: Advisories): Advisories is
+        if not hasFault(&advisories) then
+            return advisories;
+        end if;
+        let why: String := fromSpan(advisoryFault(&advisories));
+        destroyAdvisories(advisories);
+        return advisoriesWith(why);
+    end;
+
+    -- The advisories with those of one OSV record, the value of a document
+    -- at pointer, one for each package it names as affected; or with the
+    -- reason the record cannot be read.
+    generic [D: Region, P: Region]
+    function addRecord(advisories: Advisories, document: &[Json, D], pointer: Span[Nat8, P]): Advisories is
+        if not isObject(kindAt(document, pointer)) then
+            return failedWith(advisories, fromSpan("a record is not an object"));
+        end if;
+        let id_at: String := below(pointer, "/id");
+        let id_found: Option[String] := textAt(document, asSpan(&id_at));
+        destroyString(id_at);
+        var id: String := fromSpan("");
+        case id_found of
+            when Some(value as found: String) do
+                destroyString(id);
+                id := found;
+            when None do
+                destroyString(id);
+                return failedWith(advisories, fromSpan("a field that should be a string is not"));
+        end case;
+        let summary_at: String := below(pointer, "/summary");
+        var summary: String := fromSpan("");
+        case textAt(document, asSpan(&summary_at)) of
+            when Some(value as found: String) do
+                destroyString(summary);
+                summary := found;
+            when None do
+                skip;
+        end case;
+        destroyString(summary_at);
+        let affected_at: String := below(pointer, "/affected");
+        var affected: Index := 0;
+        var listed: Bool := true;
+        case listLength(document, asSpan(&affected_at)) of
+            when Some(value as found: Index) do
+                affected := found;
+            when None do
+                listed := false;
+        end case;
+        var grown: Advisories := advisories;
+        if not listed then
+            grown := failedWith(grown, fromSpan("a field that should be a list is not"));
+        end if;
+        var nth_affected: Index := 0;
+        while (not hasFault(&grown)) and (nth_affected < affected) do
+            let one_at: String := element(asSpan(&affected_at), "", nth_affected);
+            grown := addAffected(grown, document, asSpan(&one_at), asSpan(&id), asSpan(&summary));
+            destroyString(one_at);
+            nth_affected := nth_affected + 1;
+        end while;
+        destroyString(affected_at);
+        destroyString(summary);
+        destroyString(id);
+        return grown;
+    end;
+
+    -- The advisories with the one of an affected package at pointer of a
+    -- record with its id and summary: its package name, then its ranges,
+    -- then its symbols are read, the first that cannot be giving the reason.
+    generic [D: Region, P: Region, I: Region, S: Region]
+    function addAffected(advisories: Advisories, document: &[Json, D], pointer: Span[Nat8, P], id: Span[Nat8, I],
+        summary: Span[Nat8, S]): Advisories is
+        let name_at: String := below(pointer, "/package/name");
+        let name_found: Option[String] := textAt(document, asSpan(&name_at));
+        destroyString(name_at);
+        var package: String := fromSpan("");
+        case name_found of
+            when Some(value as found: String) do
+                destroyString(package);
+                package := found;
+            when None do
+                destroyString(package);
+                return failedWith(advisories, fromSpan("a field that should be a string is not"));
+        end case;
+        var lows: Buffer[String] := allocateEmpty();
+        var highs: Buffer[String] := allocateEmpty();
+        let ranges_why: String := readRanges(document, pointer, &!lows, &!highs);
+        if stringLength(&ranges_why) > 0 then
+            dropTexts(lows);
+            dropTexts(highs);
+            destroyString(package);
+            return failedWith(advisories, ranges_why);
+        end if;
+        destroyString(ranges_why);
+        var symbols: Buffer[String] := allocateEmpty();
+        let symbols_why: String := readSymbols(document, pointer, &!symbols);
+        if stringLength(&symbols_why) > 0 then
+            dropTexts(symbols);
+            dropTexts(lows);
+            dropTexts(highs);
+            destroyString(package);
+            return failedWith(advisories, symbols_why);
+        end if;
+        destroyString(symbols_why);
+        let grown: Advisories := addAdvisory(advisories, id, asSpan(&package), summary, &lows, &highs, symbols);
+        dropTexts(lows);
+        dropTexts(highs);
+        destroyString(package);
+        return grown;
+    end;
+
+    -- The words of a fault of the JSON reader.
+    function faultWords(fault: JsonFault): Span[Nat8, Static] is
+        case fault of
+            when CutShort do
+                return "the text ends inside a value";
+            when ByteOutOfPlace do
+                return "a byte stands out of place";
+            when BadNumber do
+                return "a number is not written as JSON writes one";
+            when BadEscape do
+                return "an escape in a string is wrong";
+            when ControlInString do
+                return "a control byte stands in a string";
+            when NotUtf8 do
+                return "a string is not UTF-8";
+            when LoneSurrogate do
+                return "a surrogate stands alone";
+            when NestedTooDeep do
+                return "the values are nested too deep";
+            when DuplicateName do
+                return "a name stands twice in one object";
+            when TextAfterValue do
+                return "text follows the value";
+        end case;
+    end;
+
+    -- The advisories with those of a JSON text, one record or a list of
+    -- them, or with the reason it cannot be read.
+    generic [T: Region]
+    function addText(advisories: Advisories, text: Span[Nat8, T]): Advisories is
+        case readJson(text) of
+            when Right(right as document: Json) do
+                var grown: Advisories := advisories;
+                if isArray(kindAt(&document, "")) then
+                    var cursor: Option[JsonCursor] := firstChildAt(&document, "");
+                    var walking: Bool := true;
+                    while walking do
+                        case cursor of
+                            when Some(value as at: JsonCursor) do
+                                case childText(&document, at) of
+                                    when Some(value as one: String) do
+                                        grown := addRecordText(grown, asSpan(&one));
+                                        destroyString(one);
+                                    when None do
+                                        grown := failedWith(grown, fromSpan("a record is not an object"));
+                                end case;
+                                if hasFault(&grown) then
+                                    walking := false;
+                                end if;
+                                cursor := nextChild(&document, at);
+                            when None do
+                                walking := false;
+                        end case;
+                    end while;
+                else
+                    grown := addRecord(grown, &document, "");
+                end if;
+                destroyJson(document);
+                return grown;
+            when Left(left as refused: JsonError) do
+                var why: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!why, "it is not JSON: ");
+                appendSpan(&!why, faultWords(refused.fault));
+                appendSpan(&!why, " at byte ");
+                appendCount(refused.offset, &!why);
+                return failedWith(advisories, fromByteBuffer(why));
+        end case;
+    end;
+
+    -- The advisories with those of the text of one record of a list.
+    generic [T: Region]
+    function addRecordText(advisories: Advisories, text: Span[Nat8, T]): Advisories is
+        case readJson(text) of
+            when Right(right as document: Json) do
+                let grown: Advisories := addRecord(advisories, &document, "");
+                destroyJson(document);
+                return grown;
+            when Left(left as refused: JsonError) do
+                return failedWith(advisories, fromSpan("a record is not an object"));
+        end case;
+    end;
+
+    generic [T: Region]
+    function advisoriesOfText(text: Span[Nat8, T]): Advisories is
+        return settled(addText(advisoriesWith(fromSpan("")), text));
+    end;
+
+    -- The whole text of a file, None when it cannot be read.
+    generic [P: Region]
+    function fileText(path: Span[Nat8, P]): Option[String] is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let text: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                return text;
+            when None do
+                return None();
+        end case;
+    end;
+
+    -- The advisories with those of the file at path, or with the reason it
+    -- cannot be read.
+    generic [P: Region]
+    function addFile(advisories: Advisories, path: Span[Nat8, P]): Advisories is
+        case fileText(path) of
+            when Some(value as text: String) do
+                let grown: Advisories := addText(advisories, asSpan(&text));
+                destroyString(text);
+                return grown;
+            when None do
+                var why: Buffer[Nat8] := allocateEmpty();
+                if sameFileKind(kindOfTarget(path), kind_directory) then
+                    -- The words the system has for reading a directory.
+                    appendSpan(&!why, "Is a directory");
+                    return failedWith(advisories, fromByteBuffer(why));
+                end if;
+                appendSpan(&!why, path);
+                appendSpan(&!why, ": it cannot be read");
+                return failedWith(advisories, fromByteBuffer(why));
+        end case;
+    end;
+
+    -- The names in a directory that end in .json, sorted.
+    generic [P: Region]
+    function jsonNames(path: Span[Nat8, P]): Buffer[String] is
+        var names: Buffer[String] := allocateEmpty();
+        case openDirectory(path) of
+            when Some(value as opened: Directory) do
+                var directory: Directory := opened;
+                var reading: Bool := true;
+                while reading do
+                    case nextEntry(&!directory) of
+                        when Some(value as name: String) do
+                            if endsWith(asSpan(&name), ".json") then
+                                insertBack(&!names, name);
+                            else
+                                destroyString(name);
+                            end if;
+                        when None do
+                            reading := false;
+                    end case;
+                end while;
+                let closed: Bool := closeDirectory(directory);
+            when None do
+                skip;
+        end case;
+        return sort(names);
+    end;
+
+    generic [P: Region]
+    function readAdvisories(path: Span[Nat8, P]): Advisories is
+        let kind: FileKind := kindOfTarget(path);
+        if sameFileKind(kind, kind_unknown) then
+            return refusedWith("there is no such file or directory");
+        end if;
+        var advisories: Advisories := advisoriesWith(fromSpan(""));
+        if sameFileKind(kind, kind_directory) then
+            let names: Buffer[String] := jsonNames(path);
+            var i: Index := 0;
+            while (i < length(&names)) and not hasFault(&advisories) do
+                var file: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!file, path);
+                if (spanLength(path) = 0) or (path[spanLength(path) - 1] /= '/') then
+                    insertBack(&!file, '/');
+                end if;
+                appendSpan(&!file, asSpan(nthRef(&names, i)));
+                advisories := addFile(advisories, wholeSpan(&file));
+                destroyFree(file);
+                i := i + 1;
+            end while;
+            dropTexts(names);
+        else
+            advisories := addFile(advisories, path);
+        end if;
+        return settled(advisories);
+    end;
+
+    ---
+    --- The lines of the report
+    ---
+
+    -- Whether a list of texts holds a text.
+    generic [L: Region, T: Region]
+    function holds(list: &[Buffer[String], L], text: Span[Nat8, T]): Bool is
+        var i: Index := 0;
+        while i < length(list) do
+            if equal(asSpan(nthRef(list, i)), text) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The place of the first name that is the package, the number of names
+    -- when none is.
+    generic [N: Region, T: Region]
+    function placeOf(names: &[Buffer[String], N], package: Span[Nat8, T]): Index is
+        var i: Index := 0;
+        while i < length(names) do
+            if equal(asSpan(nthRef(names, i)), package) then
+                return i;
+            end if;
+            i := i + 1;
+        end while;
+        return length(names);
+    end;
+
+    -- Whether a version lies in one of the ranges of an advisory: at or
+    -- after its low, and before its high when it has one.
+    generic [A: Region, V: Region]
+    function affects(advisories: &[Advisories, A], nth_advisory: Index, version: Span[Nat8, V]): Bool is
+        if not isVersion(version) then
+            return false;
+        end if;
+        let first: Index := nth(&(advisories->range_first), nth_advisory);
+        let count: Index := nth(&(advisories->range_count), nth_advisory);
+        var k: Index := first;
+        while k < first + count do
+            let high: Span[Nat8, A] := asSpan(nthRef(&(advisories->highs), k));
+            if compareVersions(asSpan(nthRef(&(advisories->lows), k)), version) <= 0 then
+                if spanLength(high) = 0 then
+                    return true;
+                end if;
+                if compareVersions(version, high) < 0 then
+                    return true;
+                end if;
+            end if;
+            k := k + 1;
+        end while;
+        return false;
+    end;
+
+    -- Appends the ranges of an advisory as words: 3.20.0 to before 3.99.0,
+    -- or 3.40.1 on for one that is open, separated by commas.
+    generic [A: Region, O: Region]
+    function appendRanges(advisories: &[Advisories, A], nth_advisory: Index, out: &![Buffer[Nat8], O]): Unit is
+        let first: Index := nth(&(advisories->range_first), nth_advisory);
+        let count: Index := nth(&(advisories->range_count), nth_advisory);
+        var k: Index := first;
+        while k < first + count do
+            if k > first then
+                appendSpan(&~out, ", ");
+            end if;
+            appendDotted(asSpan(nthRef(&(advisories->lows), k)), &~out);
+            let high: Span[Nat8, A] := asSpan(nthRef(&(advisories->highs), k));
+            if spanLength(high) = 0 then
+                appendSpan(&~out, " on");
+            else
+                appendSpan(&~out, " to before ");
+                appendDotted(high, &~out);
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Appends the symbols of an advisory the programme reaches, separated
+    -- by blanks, in their order; the answer is how many.
+    generic [A: Region, C: Region, O: Region]
+    function appendHits(advisories: &[Advisories, A], nth_advisory: Index, reached: &[Buffer[String], C],
+        out: &![Buffer[Nat8], O]): Index is
+        let first: Index := nth(&(advisories->symbol_first), nth_advisory);
+        let count: Index := nth(&(advisories->symbol_count), nth_advisory);
+        var hits: Index := 0;
+        var k: Index := first;
+        while k < first + count do
+            let symbol: Span[Nat8, A] := asSpan(nthRef(&(advisories->symbols), k));
+            if holds(reached, symbol) then
+                if hits > 0 then
+                    insertBack(&~out, ' ');
+                end if;
+                appendSpan(&~out, symbol);
+                hits := hits + 1;
+            end if;
+            k := k + 1;
+        end while;
+        return hits;
+    end;
+
+    generic [A: Region, S: Region, L: Region, C: Region, N: Region, V: Region, O: Region]
+    function appendVulnerabilities(advisories: &[Advisories, A], source: Span[Nat8, S], libraries: &[Buffer[String], L],
+        reached: &[Buffer[String], C], names: &[Buffer[String], N], versions: &[Buffer[String], V],
+        out: &![Buffer[Nat8], O]): Index is
+        -- The advisories for the libraries linked, and those packages.
+        var linked: Buffer[Index] := allocateEmpty();
+        var packages: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(&(advisories->ids)) do
+            let package: Span[Nat8, A] := asSpan(nthRef(&(advisories->packages), i));
+            if holds(libraries, package) then
+                insertBack(&!linked, i);
+                insertBack(&!packages, fromSpan(package));
+            end if;
+            i := i + 1;
+        end while;
+        let sorted: Buffer[String] := sortedOnce(packages);
+        appendSpan(&~out, "vulnerabilities: ");
+        appendCount(length(&(advisories->ids)), &~out);
+        appendSpan(&~out, " advisories in ");
+        appendSpan(&~out, source);
+        appendSpan(&~out, ", ");
+        appendCount(length(&linked), &~out);
+        appendSpan(&~out, " of them for the libraries linked\n");
+        i := 0;
+        while i < length(&sorted) do
+            var mine: Index := 0;
+            var k: Index := 0;
+            while k < length(&linked) do
+                if equal(asSpan(nthRef(&(advisories->packages), nth(&linked, k))), asSpan(nthRef(&sorted, i))) then
+                    mine := mine + 1;
+                end if;
+                k := k + 1;
+            end while;
+            let place: Index := placeOf(names, asSpan(nthRef(&sorted, i)));
+            appendSpan(&~out, "  ");
+            appendSpan(&~out, asSpan(nthRef(&sorted, i)));
+            if place < length(names) then
+                insertBack(&~out, ' ');
+                appendSpan(&~out, asSpan(nthRef(versions, place)));
+                appendSpan(&~out, ": ");
+                appendCount(mine, &~out);
+                appendSpan(&~out, " advisories checked\n");
+            else
+                appendSpan(&~out, ": no version given, ");
+                appendCount(mine, &~out);
+                appendSpan(&~out, " advisories not checked\n");
+            end if;
+            i := i + 1;
+        end while;
+        -- The advisories in the versions given: reached, not reached, or
+        -- naming no function.
+        var in_range: Index := 0;
+        var no_function: Index := 0;
+        var lines: Buffer[String] := allocateEmpty();
+        i := 0;
+        while i < length(&linked) do
+            let a: Index := nth(&linked, i);
+            let package: Span[Nat8, A] := asSpan(nthRef(&(advisories->packages), a));
+            let place: Index := placeOf(names, package);
+            if place < length(names) then
+                let version: Span[Nat8, V] := asSpan(nthRef(versions, place));
+                if affects(advisories, a, version) then
+                    in_range := in_range + 1;
+                    if nth(&(advisories->symbol_count), a) = 0 then
+                        no_function := no_function + 1;
+                    else
+                        var hit: Buffer[Nat8] := allocateEmpty();
+                        if appendHits(advisories, a, reached, &!hit) > 0 then
+                            var line: Buffer[Nat8] := allocateEmpty();
+                            appendSpan(&!line, "  reached  ");
+                            appendSpan(&!line, asSpan(nthRef(&(advisories->ids), a)));
+                            appendSpan(&!line, "  ");
+                            appendSpan(&!line, package);
+                            insertBack(&!line, ' ');
+                            appendSpan(&!line, version);
+                            appendSpan(&!line, " (affected: ");
+                            appendRanges(advisories, a, &!line);
+                            appendSpan(&!line, ") through ");
+                            appendSpan(&!line, wholeSpan(&hit));
+                            appendSpan(&!line, ": ");
+                            appendSpan(&!line, asSpan(nthRef(&(advisories->summaries), a)));
+                            insertBack(&!lines, fromByteBuffer(line));
+                        end if;
+                        destroyFree(hit);
+                    end if;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        let reached_lines: Buffer[String] := sort(lines);
+        i := 0;
+        while i < length(&reached_lines) do
+            appendSpan(&~out, asSpan(nthRef(&reached_lines, i)));
+            insertBack(&~out, '\n');
+            i := i + 1;
+        end while;
+        let reached_count: Index := length(&reached_lines);
+        appendSpan(&~out, "vulnerabilities reached: ");
+        appendCount(reached_count, &~out);
+        appendSpan(&~out, "; in the versions given but not reached: ");
+        appendCount((in_range - reached_count) - no_function, &~out);
+        appendSpan(&~out, "; naming no function: ");
+        appendCount(no_function, &~out);
+        insertBack(&~out, '\n');
+        dropTexts(reached_lines);
+        dropTexts(sorted);
+        destroyFree(linked);
+        return reached_count;
+    end;
+end module body.

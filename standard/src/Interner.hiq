@@ -1,0 +1,293 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The bytes of all names stand back to back in one buffer.  For each name
+-- a second buffer holds the place its bytes end and a third its hash; a
+-- name begins where the one before it ends.  The table is open addressing
+-- with linear probing over a power of two of slots: a slot holds 0 when
+-- empty, else the number of a name plus one.  Nothing is ever taken out,
+-- so there are no tombstones.  The table is rebuilt twice as large before
+-- the names fill half of it, so that a probe always meets an empty slot.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    initialize,
+    destroyFree as destroyFreeBuffer,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insertBack,
+    removeLast,
+    appendSpan,
+    getSpan
+);
+import Standard.Hash (
+    sipHash13,
+    hashOf
+);
+import Standard.Text (
+    equal
+);
+import Bindings.Entropy (
+    entropyWord
+);
+import Bindings.Serial (
+    nextSerial
+);
+
+module body Standard.Interner is
+    record Interner: Linear is
+        key0: Nat64;
+        key1: Nat64;
+        bytes: Buffer[Nat8];
+        ends: Buffer[Index];
+        hashes: Buffer[Nat64];
+        table: Buffer[Index];
+        invariant bufferLength(&ends) = bufferLength(&hashes);
+        invariant bufferLength(&ends) <= bufferLength(&bytes);
+        invariant (bufferLength(&ends) * 2) <= bufferLength(&table);
+    end;
+
+    constant empty_slot: Index := 0;
+    constant first_capacity: Index := 16;
+
+    -- The keys of the fallback when the system gives no random bytes.
+    constant fallback0: Nat64 := 7816392313619706465;
+    constant fallback1: Nat64 := 8387220255154660723;
+
+    -- Where a name is: found and its number; or not found, with the slot a
+    -- new name of this hash takes.
+    record Probe: Free is
+        found: Bool;
+        slot: Index;
+        symbol: Index;
+    end;
+
+    ---
+    --- The buffers, through the kind of reference the interner is held by
+    ---
+
+    generic [R: Region]
+    function bytesRead(interner: &[Interner, R]): &[Buffer[Nat8], R] is
+        return &(interner->bytes);
+    end;
+
+    generic [R: Region]
+    function endsRead(interner: &[Interner, R]): &[Buffer[Index], R] is
+        return &(interner->ends);
+    end;
+
+    generic [R: Region]
+    function hashesRead(interner: &[Interner, R]): &[Buffer[Nat64], R] is
+        return &(interner->hashes);
+    end;
+
+    generic [R: Region]
+    function tableRead(interner: &[Interner, R]): &[Buffer[Index], R] is
+        return &(interner->table);
+    end;
+
+    generic [R: Region]
+    function bytesMut(interner: &![Interner, R]): &![Buffer[Nat8], R] is
+        return &!(interner->bytes);
+    end;
+
+    generic [R: Region]
+    function endsMut(interner: &![Interner, R]): &![Buffer[Index], R] is
+        return &!(interner->ends);
+    end;
+
+    generic [R: Region]
+    function hashesMut(interner: &![Interner, R]): &![Buffer[Nat64], R] is
+        return &!(interner->hashes);
+    end;
+
+    generic [R: Region]
+    function tableMut(interner: &![Interner, R]): &![Buffer[Index], R] is
+        return &!(interner->table);
+    end;
+
+    ---
+    --- Lifecycle
+    ---
+
+    function makeInternerKeyed(key0: Nat64, key1: Nat64): Interner is
+        let bytes: Buffer[Nat8] := allocateEmpty();
+        let ends: Buffer[Index] := allocateEmpty();
+        let hashes: Buffer[Nat64] := allocateEmpty();
+        let table: Buffer[Index] := initialize(first_capacity, empty_slot);
+        return Interner(key0 => key0, key1 => key1, bytes => bytes, ends => ends, hashes => hashes, table => table);
+    end;
+
+    function makeInterner(): Interner is
+        var key0: Nat64 := entropyWord();
+        var key1: Nat64 := entropyWord();
+        let zero: Nat64 := 0;
+        if (key0 = zero) and (key1 = zero) then
+            let serial: Nat64 := nextSerial();
+            key0 := hashOf(&serial, fallback0, fallback1);
+            key1 := hashOf(&serial, fallback1, fallback0);
+        end if;
+        return makeInternerKeyed(key0, key1);
+    end;
+
+    function destroyInterner(interner: Interner): Unit is
+        let { key0: Nat64, key1: Nat64, bytes: Buffer[Nat8], ends: Buffer[Index], hashes: Buffer[Nat64],
+            table: Buffer[Index] } := interner;
+        destroyFreeBuffer(bytes);
+        destroyFreeBuffer(ends);
+        destroyFreeBuffer(hashes);
+        destroyFreeBuffer(table);
+        return nil;
+    end;
+
+    ---
+    --- Finding
+    ---
+
+    -- The first slot of hash in a table of capacity slots.
+    function slotOf(hash: Nat64, capacity: Index): Index is
+        case toNat64(capacity) of
+            when Some(value as c: Nat64) do
+                case toIndex(rem(hash, c)) of
+                    when Some(value as s: Index) do
+                        return s;
+                    when None do
+                        return 0;
+                end case;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function nextSlot(slot: Index, capacity: Index): Index is
+        if (slot + 1) = capacity then
+            return 0;
+        else
+            return slot + 1;
+        end if;
+    end;
+
+    -- The place the bytes of a name begin.
+    generic [R: Region]
+    function startOf(interner: &[Interner, R], symbol: Index): Index is
+        if symbol = 0 then
+            return 0;
+        else
+            return nth(endsRead(interner), symbol - 1);
+        end if;
+    end;
+
+    -- The bytes of a name the interner holds.
+    generic [R: Region]
+    function storedName(interner: &[Interner, R], symbol: Index): Span[Nat8, R] is
+        let start: Index := startOf(interner, symbol);
+        let after: Index := nth(endsRead(interner), symbol);
+        return getSpan(bytesRead(interner), start, after - 1);
+    end;
+
+    generic [R: Region, S: Region]
+    function probe(interner: &[Interner, R], name: Span[Nat8, S], hash: Nat64): Probe is
+        let table: &[Buffer[Index], R] := tableRead(interner);
+        let capacity: Index := bufferLength(table);
+        var slot: Index := slotOf(hash, capacity);
+        var steps: Index := 0;
+        while steps < capacity do
+            let t: Index := nth(table, slot);
+            if t = empty_slot then
+                return Probe(found => false, slot => slot, symbol => 0);
+            end if;
+            let symbol: Index := t - 1;
+            if nth(hashesRead(interner), symbol) = hash then
+                if equal(storedName(interner, symbol), name) then
+                    return Probe(found => true, slot => slot, symbol => symbol);
+                end if;
+            end if;
+            slot := nextSlot(slot, capacity);
+            steps := steps + 1;
+        end while;
+        abort("Standard.Interner: the table has no empty slot");
+    end;
+
+    ---
+    --- Asking
+    ---
+
+    generic [R: Region]
+    function size(interner: &[Interner, R]): Index is
+        return bufferLength(endsRead(interner));
+    end;
+
+    generic [R: Region, S: Region]
+    function find(interner: &[Interner, R], name: Span[Nat8, S]): Option[Index] is
+        let p: Probe := probe(interner, name, sipHash13(interner->key0, interner->key1, name));
+        if p.found then
+            return Some(value => p.symbol);
+        else
+            let none: Option[Index] := None();
+            return none;
+        end if;
+    end;
+
+    generic [R: Region]
+    function nameOf(interner: &[Interner, R], symbol: Index): Span[Nat8, R] is
+        return storedName(interner, symbol);
+    end;
+
+    ---
+    --- Changing
+    ---
+
+    -- The table built anew with capacity slots.
+    generic [R: Region]
+    function rebuild(interner: &![Interner, R], capacity: Index): Unit is
+        let count: Index := size(&interner);
+        while bufferLength(tableRead(&interner)) > 0 do
+            let dropped: Index := removeLast(tableMut(&~interner));
+        end while;
+        var made: Index := 0;
+        while made < capacity do
+            insertBack(tableMut(&~interner), empty_slot);
+            made := made + 1;
+        end while;
+        var symbol: Index := 0;
+        while symbol < count do
+            let hash: Nat64 := nth(hashesRead(&interner), symbol);
+            var slot: Index := slotOf(hash, capacity);
+            while nth(tableRead(&interner), slot) /= empty_slot do
+                slot := nextSlot(slot, capacity);
+            end while;
+            storeNth(tableMut(&~interner), slot, symbol + 1);
+            symbol := symbol + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function intern(interner: &![Interner, R], name: Span[Nat8, S]): Index is
+        let hash: Nat64 := sipHash13(interner->key0, interner->key1, name);
+        let found: Probe := probe(&interner, name, hash);
+        if found.found then
+            return found.symbol;
+        end if;
+        let symbol: Index := size(&interner);
+        let capacity: Index := bufferLength(tableRead(&interner));
+        var slot: Index := found.slot;
+        if ((symbol + 1) * 2) > capacity then
+            rebuild(&~interner, capacity * 2);
+            let again: Probe := probe(&interner, name, hash);
+            slot := again.slot;
+        end if;
+        appendSpan(bytesMut(&~interner), name);
+        let after: Index := bufferLength(bytesRead(&interner));
+        insertBack(endsMut(&~interner), after);
+        insertBack(hashesMut(&~interner), hash);
+        storeNth(tableMut(&~interner), slot, symbol + 1);
+        return symbol;
+    end;
+end module body.

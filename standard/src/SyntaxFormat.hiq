@@ -1,0 +1,1342 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The source is cut into logical lines of tokens: a string or a docstring
+-- that runs over several lines belongs to the line it starts on, and the
+-- comment that ends a line is kept with it.  A line is indented by the
+-- blocks it stands in and by the brackets left open before it, and its
+-- tokens are joined by the spacing their kinds ask for.  Line breaks are
+-- the author's; a run of blank lines becomes one.
+--
+-- The rules are those of the compiler's formatter, token for token: a word
+-- is a word, a docstring that moves keeps the text the compiler makes of
+-- it, and the result is lexed again, so a form that would change the
+-- tokens of the source is refused.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    nthRef,
+    insertBack,
+    storeNth,
+    appendSpan,
+    wholeSpan,
+    removeLast,
+    reverse
+);
+import Standard.String (
+    String,
+    fromByteBuffer,
+    destroyString,
+    asSpan
+);
+import Standard.Text (
+    equal,
+    split,
+    endsWith
+);
+import Standard.SyntaxLiteral (
+    tripleBody
+);
+import Standard.SyntaxToken (
+    Token,
+    TokenKind,
+    LeftParen,
+    RightParen,
+    LeftBracket,
+    RightBracket,
+    LeftCurly,
+    RightCurly,
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Percent,
+    Equal,
+    NotEqual,
+    LessThan,
+    LessOrEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    AndKeyword,
+    OrKeyword,
+    NotKeyword,
+    BorrowWrite,
+    BorrowRead,
+    SpanRead,
+    SpanWrite,
+    Reborrow,
+    RefTransform,
+    RefTransformWrite,
+    Question,
+    ModuleKeyword,
+    IsKeyword,
+    BodyKeyword,
+    ImportKeyword,
+    AsKeyword,
+    EndKeyword,
+    ConstantKeyword,
+    TypeKeyword,
+    FunctionKeyword,
+    GenericKeyword,
+    RecordKeyword,
+    UnionKeyword,
+    CaseKeyword,
+    OfKeyword,
+    WhenKeyword,
+    TypeclassKeyword,
+    InstanceKeyword,
+    MethodKeyword,
+    IfKeyword,
+    ThenKeyword,
+    ElseKeyword,
+    ElseIfKeyword,
+    LetKeyword,
+    VarKeyword,
+    WhileKeyword,
+    ForKeyword,
+    DoKeyword,
+    FromKeyword,
+    ToKeyword,
+    BorrowKeyword,
+    ReturnKeyword,
+    SkipKeyword,
+    UniverseFree,
+    UniverseLinear,
+    UniverseType,
+    UniverseRegion,
+    PragmaKeyword,
+    SizeofKeyword,
+    RequiresKeyword,
+    EnsuresKeyword,
+    InvariantKeyword,
+    RaisesKeyword,
+    RaiseKeyword,
+    Semicolon,
+    Comma,
+    Period,
+    Colon,
+    HyphenRight,
+    RightArrow,
+    Assign,
+    Deref,
+    DotDot,
+    Bar,
+    Underscore,
+    RangeStart,
+    StringConstant,
+    TripleStringConstant,
+    NilKeyword,
+    TrueKeyword,
+    FalseKeyword,
+    DecConstant,
+    HexConstant,
+    BinConstant,
+    OctConstant,
+    CharConstant,
+    FloatConstant,
+    Identifier,
+    Embed,
+    Bytes,
+    Template,
+    Query,
+    Execute,
+    Migrations,
+    EndOfFile,
+    Unknown,
+    Whitespace,
+    Newline,
+    Comment,
+    tokenKind,
+    tokenText,
+    tokenOffset,
+    tokenLength,
+    isTrivia,
+    sameKind
+);
+import Standard.SyntaxLexer (
+    TokenList,
+    lexSource,
+    tokenCount,
+    tokenAt,
+    unknownCount,
+    destroyTokens
+);
+
+module body Standard.SyntaxFormat is
+    ---
+    --- What a line is made of
+    ---
+
+    -- The kinds of a token the formatter tells apart.  The word, the
+    -- number, the string, the docstring and the character are written as
+    -- they stand; the brackets and the operators decide the spacing.
+    constant kind_word: Index := 0;
+    constant kind_number: Index := 1;
+    constant kind_str: Index := 2;
+    constant kind_triple: Index := 3;
+    constant kind_chr: Index := 4;
+    constant kind_op: Index := 5;
+    constant kind_opening: Index := 6;
+    constant kind_closing: Index := 7;
+
+    -- The blocks a line can open.
+    constant frame_block: Index := 0;
+    constant frame_case: Index := 1;
+    constant frame_when_body: Index := 2;
+    constant frame_union_case: Index := 3;
+
+    -- One token of a line: its text, its kind and whether the grammar
+    -- reads it as a keyword.
+    record Piece[R: Region]: Free is
+        text: Span[Nat8, R];
+        kind: Index;
+        keyword: Bool;
+    end;
+
+    -- A logical line: its tokens, the comment that ends it and the column
+    -- its first token stood at in the source.
+    record Line[R: Region]: Linear is
+        pieces: Buffer[Piece[R]];
+        comment: Option[Span[Nat8, R]];
+        column: Index;
+    end;
+
+    function isLetter(byte: Nat8): Bool is
+        return ((byte >= 'a') and (byte <= 'z')) or ((byte >= 'A') and (byte <= 'Z'));
+    end;
+
+    function isFigure(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    function isWordByte(byte: Nat8): Bool is
+        return isLetter(byte) or isFigure(byte) or (byte = '_');
+    end;
+
+    function isBlankByte(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t');
+    end;
+
+    -- The value of a byte as a count.
+    function wideByte(byte: Nat8): Index is
+        case toIndex(byte) of
+            when Some(value as index: Index) do
+                return index;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The value of a count as a number that may be negative.
+    function asInt64(value: Index): Int64 is
+        case toInt64(value) of
+            when Some(value as number: Int64) do
+                return number;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- Whether every byte of the text could stand in a word, as a name that
+    -- begins with an underscore continues with letters and digits.
+    generic [R: Region]
+    function allWordBytes(text: Span[Nat8, R]): Bool is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            if not isWordByte(text[i]) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- The kind of a token in the form of the formatter.  A range and the
+    -- else of an else if are cut into two before this is asked, and the
+    -- trivia never reaches it.
+    function pieceKind(kind: TokenKind): Index is
+        case kind of
+            when LeftParen | LeftBracket | LeftCurly | RefTransform | RefTransformWrite do
+                return kind_opening;
+            when RightParen | RightBracket | RightCurly do
+                return kind_closing;
+            when Plus | Minus | Multiply | Divide | Percent do
+                return kind_op;
+            when Equal | NotEqual | LessThan | LessOrEqual | GreaterThan | GreaterOrEqual do
+                return kind_op;
+            when AndKeyword | OrKeyword | NotKeyword do
+                return kind_word;
+            when BorrowWrite | BorrowRead | Reborrow | Question | Deref do
+                return kind_op;
+            when SpanRead | SpanWrite do
+                return kind_word;
+            when ModuleKeyword | IsKeyword | BodyKeyword | ImportKeyword | AsKeyword do
+                return kind_word;
+            when EndKeyword | ConstantKeyword | TypeKeyword | FunctionKeyword | GenericKeyword do
+                return kind_word;
+            when RecordKeyword | UnionKeyword | CaseKeyword | OfKeyword | WhenKeyword do
+                return kind_word;
+            when TypeclassKeyword | InstanceKeyword | MethodKeyword | IfKeyword | ThenKeyword do
+                return kind_word;
+            when ElseKeyword | ElseIfKeyword | LetKeyword | VarKeyword | WhileKeyword | ForKeyword do
+                return kind_word;
+            when DoKeyword | FromKeyword | ToKeyword | BorrowKeyword | ReturnKeyword | SkipKeyword do
+                return kind_word;
+            when UniverseFree | UniverseLinear | UniverseType | UniverseRegion | PragmaKeyword do
+                return kind_word;
+            when SizeofKeyword | RequiresKeyword | EnsuresKeyword | InvariantKeyword do
+                return kind_word;
+            when RaisesKeyword | RaiseKeyword do
+                return kind_word;
+            when Semicolon | Comma | Period | Colon | HyphenRight | RightArrow do
+                return kind_op;
+            when Assign | DotDot | Bar | Underscore | Unknown do
+                return kind_op;
+            when RangeStart do
+                return kind_number;
+            when StringConstant do
+                return kind_str;
+            when TripleStringConstant do
+                return kind_triple;
+            when CharConstant do
+                return kind_chr;
+            when NilKeyword | TrueKeyword | FalseKeyword | Identifier do
+                return kind_word;
+            when DecConstant | HexConstant | BinConstant | OctConstant | FloatConstant do
+                return kind_number;
+            when Embed | Bytes | Template | Query | Execute | Migrations do
+                return kind_word;
+            when EndOfFile | Whitespace | Newline | Comment do
+                return kind_op;
+        end case;
+    end;
+
+    -- Whether the grammar reads the token as a keyword of the form.  The
+    -- universes, sizeof, nil, true and false are names to the formatter,
+    -- and so is the type of a declaration.
+    function isKeywordKind(kind: TokenKind): Bool is
+        case kind of
+            when AndKeyword | OrKeyword | NotKeyword do
+                return true;
+            when ModuleKeyword | IsKeyword | BodyKeyword | ImportKeyword | AsKeyword do
+                return true;
+            when EndKeyword | ConstantKeyword | FunctionKeyword | GenericKeyword do
+                return true;
+            when RecordKeyword | UnionKeyword | CaseKeyword | OfKeyword | WhenKeyword do
+                return true;
+            when TypeclassKeyword | InstanceKeyword | MethodKeyword | IfKeyword | ThenKeyword do
+                return true;
+            when ElseKeyword | LetKeyword | VarKeyword | WhileKeyword | ForKeyword | DoKeyword do
+                return true;
+            when FromKeyword | ToKeyword | BorrowKeyword | ReturnKeyword | SkipKeyword do
+                return true;
+            when PragmaKeyword | RequiresKeyword | EnsuresKeyword | InvariantKeyword do
+                return true;
+            when RaisesKeyword | RaiseKeyword do
+                return true;
+            when LeftParen | RightParen | LeftBracket | RightBracket | LeftCurly | RightCurly do
+                return false;
+            when Plus | Minus | Multiply | Divide | Percent do
+                return false;
+            when Equal | NotEqual | LessThan | LessOrEqual | GreaterThan | GreaterOrEqual do
+                return false;
+            when BorrowWrite | BorrowRead | Reborrow | Question | Deref do
+                return false;
+            when SpanRead | SpanWrite | RefTransform | RefTransformWrite do
+                return false;
+            when TypeKeyword | UniverseFree | UniverseLinear | UniverseType | UniverseRegion do
+                return false;
+            when ElseIfKeyword | SizeofKeyword do
+                return false;
+            when Semicolon | Comma | Period | Colon | HyphenRight | RightArrow do
+                return false;
+            when Assign | DotDot | Bar | Underscore | Unknown do
+                return false;
+            when RangeStart | StringConstant | TripleStringConstant | CharConstant do
+                return false;
+            when NilKeyword | TrueKeyword | FalseKeyword | Identifier do
+                return false;
+            when DecConstant | HexConstant | BinConstant | OctConstant | FloatConstant do
+                return false;
+            when Embed | Bytes | Template | Query | Execute | Migrations do
+                return false;
+            when EndOfFile | Whitespace | Newline | Comment do
+                return false;
+        end case;
+    end;
+
+    ---
+    --- Reading
+    ---
+
+    -- The end of a text without the blanks, tabs and carriage returns
+    -- that trail it.
+    generic [R: Region]
+    function trimmedEnd(text: Span[Nat8, R]): Span[Nat8, R] is
+        var size: Index := spanLength(text);
+        while size > 0 do
+            let byte: Nat8 := text[size - 1];
+            if (byte = ' ') or (byte = '\t') or (byte = '\r') then
+                size := size - 1;
+            else
+                return spanPart(text, 0, size);
+            end if;
+        end while;
+        return spanPart(text, 0, size);
+    end;
+
+    -- The logical lines of a source, read from its tokens: a line break
+    -- ends a line, a comment ends the line it stands on, and a run of
+    -- white space between two tokens leaves no trace.  The column of a
+    -- line is where its first token stood.
+    generic [R: Region, Q: Region, S: Region]
+    function readLines(source: Span[Nat8, R], tokens: &[TokenList[R], Q], lines: &![Buffer[Line[R]], S]): Unit is
+        var pieces: Buffer[Piece[R]] := allocateEmpty();
+        var note: Option[Span[Nat8, R]] := None();
+        var column: Index := 0;
+        var has_column: Bool := false;
+        var line_start: Index := 0;
+        var after_comment: Bool := false;
+        let total: Index := tokenCount(tokens);
+        var i: Index := 0;
+        while i < total do
+            let token: Token[R] := tokenAt(tokens, i);
+            let kind: TokenKind := tokenKind(token);
+            let text: Span[Nat8, R] := tokenText(token);
+            let offset: Index := tokenOffset(token);
+            if sameKind(kind, Newline()) then
+                if after_comment then
+                    line_start := offset + tokenLength(token);
+                    after_comment := false;
+                else
+                    insertBack(&~lines, Line(pieces => pieces, comment => note, column => column));
+                    pieces := allocateEmpty();
+                    note := None();
+                    column := 0;
+                    has_column := false;
+                    line_start := offset + tokenLength(token);
+                end if;
+                i := i + 1;
+            else if sameKind(kind, Whitespace()) then
+                i := i + 1;
+            else if sameKind(kind, Comment()) then
+                if not has_column then
+                    column := offset - line_start;
+                    has_column := true;
+                end if;
+                note := Some(value => trimmedEnd(text));
+                insertBack(&~lines, Line(pieces => pieces, comment => note, column => column));
+                pieces := allocateEmpty();
+                note := None();
+                column := 0;
+                has_column := false;
+                after_comment := true;
+                i := i + 1;
+            else if sameKind(kind, EndOfFile()) then
+                i := total;
+            else
+                if not has_column then
+                    column := offset - line_start;
+                    has_column := true;
+                end if;
+                if sameKind(kind, RangeStart()) then
+                    -- The start of a range is its number and two periods,
+                    -- and the form writes a blank between them.
+                    let stop: Index := spanLength(text) - 2;
+                    insertBack(&!pieces, Piece(text => spanPart(text, 0, stop), kind => kind_number, keyword => false));
+                    insertBack(&!pieces, Piece(text => spanPart(text, stop, 2), kind => kind_op, keyword => false));
+                    i := i + 1;
+                else if sameKind(kind, ElseIfKeyword()) then
+                    -- else, blanks and if are one token; the form writes
+                    -- them as two words with one blank between.
+                    var cut: Index := 0;
+                    while (cut < spanLength(text)) and (not isBlankByte(text[cut])) do
+                        cut := cut + 1;
+                    end while;
+                    var start: Index := cut;
+                    while (start < spanLength(text)) and isBlankByte(text[start]) do
+                        start := start + 1;
+                    end while;
+                    insertBack(&!pieces, Piece(text => spanPart(text, 0, cut), kind => kind_word, keyword => true));
+                    insertBack(&!pieces, Piece(text => spanPart(text, start, spanLength(text) - start), kind => kind_word,
+                        keyword => true));
+                    i := i + 1;
+                else if sameKind(kind, Underscore()) then
+                    -- A name may begin with an underscore, and the lexer
+                    -- reads that byte alone; the words after it that stand
+                    -- against it belong to the same name.
+                    var stop: Index := offset + tokenLength(token);
+                    var last: Index := i;
+                    var more: Bool := true;
+                    while more and ((last + 1) < total) do
+                        let next: Token[R] := tokenAt(tokens, last + 1);
+                        let next_text: Span[Nat8, R] := tokenText(next);
+                        if (tokenOffset(next) = stop) and (spanLength(next_text) > 0) and allWordBytes(next_text) then
+                            stop := stop + spanLength(next_text);
+                            last := last + 1;
+                        else
+                            more := false;
+                        end if;
+                    end while;
+                    insertBack(&!pieces, Piece(text => spanPart(source, offset, stop - offset), kind => kind_op,
+                        keyword => false));
+                    i := last + 1;
+                else
+                    insertBack(&!pieces, Piece(text => text, kind => pieceKind(kind), keyword => isKeywordKind(kind)));
+                    i := i + 1;
+                end if;
+            end if;
+        end while;
+        if length(&pieces) > 0 then
+            insertBack(&~lines, Line(pieces => pieces, comment => note, column => column));
+        else
+            destroyFree(pieces);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function destroyLines(lines: Buffer[Line[R]]): Unit is
+        var rest: Buffer[Line[R]] := lines;
+        while length(&rest) > 0 do
+            let line: Line[R] := removeLast(&!rest);
+            let { pieces: Buffer[Piece[R]], comment as kept: Option[Span[Nat8, R]], column as at: Index } := line;
+            destroyFree(pieces);
+        end while;
+        destroyEmpty(rest);
+        return nil;
+    end;
+
+    ---
+    --- What a line asks
+    ---
+
+    generic [R: Region, Q: Region]
+    function pieceCount(line: &[Line[R], Q]): Index is
+        return length(&(line->pieces));
+    end;
+
+    generic [R: Region, Q: Region]
+    function pieceAt(line: &[Line[R], Q], i: Index): Piece[R] is
+        return nth(&(line->pieces), i);
+    end;
+
+    -- Appends the comment that ends the line, if it has one.
+    generic [R: Region, Q: Region, S: Region]
+    function appendComment(line: &[Line[R], Q], out: &![Buffer[Nat8], S]): Unit is
+        case line->comment of
+            when Some(value as text: Span[Nat8, R]) do
+                appendSpan(&~out, text);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Whether the line has a comment.
+    generic [R: Region, Q: Region]
+    function hasComment(line: &[Line[R], Q]): Bool is
+        case line->comment of
+            when Some(value as text: Span[Nat8, R]) do
+                return true;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether the line is one docstring and nothing else.
+    generic [R: Region, Q: Region]
+    function isSingleTriple(line: &[Line[R], Q]): Bool is
+        if pieceCount(line) /= 1 then
+            return false;
+        end if;
+        let piece: Piece[R] := pieceAt(line, 0);
+        return piece.kind = kind_triple;
+    end;
+
+    generic [R: Region, Q: Region, W: Region]
+    function firstIs(line: &[Line[R], Q], word: Span[Nat8, W]): Bool is
+        if pieceCount(line) = 0 then
+            return false;
+        end if;
+        let piece: Piece[R] := pieceAt(line, 0);
+        return equal(piece.text, word);
+    end;
+
+    generic [R: Region, Q: Region, W: Region]
+    function lastIs(line: &[Line[R], Q], word: Span[Nat8, W]): Bool is
+        let count: Index := pieceCount(line);
+        if count = 0 then
+            return false;
+        end if;
+        let piece: Piece[R] := pieceAt(line, count - 1);
+        return equal(piece.text, word);
+    end;
+
+    -- Whether the line ends with a word that opens a block.
+    generic [R: Region, Q: Region]
+    function lastOpens(line: &[Line[R], Q]): Bool is
+        return lastIs(line, "is") or lastIs(line, "then") or lastIs(line, "else") or lastIs(line, "do")
+            or lastIs(line, "of");
+    end;
+
+    -- Whether the line ends a statement: a line after it is no
+    -- continuation.
+    generic [R: Region, Q: Region]
+    function lastIsTerminal(line: &[Line[R], Q]): Bool is
+        return lastOpens(line) or lastIs(line, ";") or lastIs(line, ".");
+    end;
+
+    -- How many closing brackets the line begins with.
+    generic [R: Region, Q: Region]
+    function leadingClosers(line: &[Line[R], Q]): Index is
+        let count: Index := pieceCount(line);
+        var i: Index := 0;
+        while i < count do
+            let piece: Piece[R] := pieceAt(line, i);
+            if piece.kind /= kind_closing then
+                return i;
+            end if;
+            i := i + 1;
+        end while;
+        return count;
+    end;
+
+    -- How many levels of open brackets remain after k of them are closed.
+    generic [Q: Region]
+    function depthAfter(stack: &[Buffer[Index], Q], k: Index): Index is
+        var remaining: Index := length(stack);
+        var rest: Index := k;
+        while (rest > 0) and (remaining > 0) do
+            let top: Index := nth(stack, remaining - 1);
+            if rest >= top then
+                rest := rest - top;
+                remaining := remaining - 1;
+            else
+                rest := 0;
+            end if;
+        end while;
+        return remaining;
+    end;
+
+    -- Closes one bracket of the outermost line that left one open.
+    generic [Q: Region]
+    function closeOne(stack: &![Buffer[Index], Q]): Unit is
+        if length(&stack) > 0 then
+            let at: Index := length(&stack) - 1;
+            let top: Index := nth(&stack, at);
+            if top > 1 then
+                storeNth(&~stack, at, top - 1);
+            else
+                ignore(removeLast(&~stack));
+            end if;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Spacing
+    ---
+
+    -- Whether a minus or a plus is the sign of the operand after it: it
+    -- stands at the start of an expression.
+    generic [R: Region]
+    function isPrefixSign(before: Option[Piece[R]]): Bool is
+        case before of
+            when Some(value as piece: Piece[R]) do
+                if (piece.kind = kind_opening) or (piece.kind = kind_op) then
+                    return true;
+                end if;
+                return piece.keyword and (not equal(piece.text, "end"));
+            when None do
+                return true;
+        end case;
+    end;
+
+    -- Whether a blank stands between the token p and the token c that
+    -- follows it, before being the token before p.
+    generic [R: Region]
+    function needsSpace(before: Option[Piece[R]], p: Piece[R], c: Piece[R]): Bool is
+        if equal(p.text, "{") and equal(c.text, "}") then
+            return false;
+        end if;
+        if equal(c.text, "}") or equal(p.text, "{") then
+            return true;
+        end if;
+        if c.kind = kind_closing then
+            return false;
+        end if;
+        if equal(c.text, ":") then
+            -- After a literal the colon is a cast, 5: Int64; after a name
+            -- or a bracket it declares, count: Index.
+            return (p.kind = kind_number) or (p.kind = kind_str) or (p.kind = kind_chr);
+        end if;
+        if equal(c.text, ",") or equal(c.text, ";") or equal(c.text, "?") or equal(c.text, ".") then
+            return false;
+        end if;
+        if equal(c.text, "->") then
+            return false;
+        end if;
+        if equal(p.text, ".") or equal(p.text, "->") then
+            return false;
+        end if;
+        if p.kind = kind_opening then
+            return false;
+        end if;
+        if (equal(c.text, "(") or equal(c.text, "[")) and (not p.keyword)
+            and ((p.kind = kind_word) or (p.kind = kind_closing)) then
+            return false;
+        end if;
+        if equal(p.text, "&") then
+            -- A borrow is glued to its operand, unless the two would make
+            -- another token, &( &! or &~.
+            return equal(c.text, "(") or equal(c.text, "!") or equal(c.text, "~") or equal(c.text, "!(");
+        end if;
+        if equal(p.text, "&!") then
+            return equal(c.text, "(");
+        end if;
+        if equal(p.text, "&~") or equal(p.text, "!") then
+            return false;
+        end if;
+        if (equal(p.text, "-") or equal(p.text, "+")) and isPrefixSign(before) then
+            -- A sign glued to a number would make a literal of the two.
+            return c.kind = kind_number;
+        end if;
+        return true;
+    end;
+
+    -- Writes the tokens of a line with the blanks between them.
+    generic [R: Region, Q: Region, S: Region]
+    function joinLine(line: &[Line[R], Q], out: &![Buffer[Nat8], S]): Unit is
+        let count: Index := pieceCount(line);
+        let import_line: Bool := firstIs(line, "import");
+        var i: Index := 0;
+        var before: Option[Piece[R]] := None();
+        var prev: Option[Piece[R]] := None();
+        while i < count do
+            let piece: Piece[R] := pieceAt(line, i);
+            case prev of
+                when Some(value as previous: Piece[R]) do
+                    -- The list of an import stands apart from the module's name.
+                    var spaced: Bool := needsSpace(before, previous, piece);
+                    if import_line and equal(piece.text, "(") and (previous.kind = kind_word) then
+                        spaced := true;
+                    end if;
+                    if spaced then
+                        insertBack(&~out, ' ');
+                    end if;
+                when None do
+                    skip;
+            end case;
+            appendSpan(&~out, piece.text);
+            before := prev;
+            prev := Some(value => piece);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- A docstring that moves
+    ---
+
+    -- The text the compiler makes of a docstring token.
+    generic [R: Region]
+    function tripleText(token: Span[Nat8, R]): String is
+        var text: Buffer[Nat8] := allocateEmpty();
+        tripleBody(token, &!text);
+        return fromByteBuffer(text);
+    end;
+
+    generic [R: Region, S: Region]
+    function sameTripleText(left: Span[Nat8, R], right: Span[Nat8, S]): Bool is
+        let a: String := tripleText(left);
+        let b: String := tripleText(right);
+        let same: Bool := equal(asSpan(&a), asSpan(&b));
+        destroyString(a);
+        destroyString(b);
+        return same;
+    end;
+
+    -- Writes a docstring token with its lines moved by delta blanks, but
+    -- only when moving them leaves the text the compiler makes of it
+    -- unchanged.
+    generic [R: Region, S: Region]
+    function appendShiftedTriple(text: Span[Nat8, R], delta: Int64, out: &![Buffer[Nat8], S]): Unit is
+        if delta = 0 then
+            appendSpan(&~out, text);
+            return nil;
+        end if;
+        let parts: Buffer[Span[Nat8, R]] := split(text, "\n");
+        if length(&parts) <= 1 then
+            appendSpan(&~out, text);
+            destroyFree(parts);
+            return nil;
+        end if;
+        var candidate: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!candidate, nth(&parts, 0));
+        var i: Index := 1;
+        while i < length(&parts) do
+            insertBack(&!candidate, '\n');
+            let line: Span[Nat8, R] := nth(&parts, i);
+            if spanLength(line) = 0 then
+                skip;
+            else if delta > 0 then
+                var blank: Int64 := 0;
+                while blank < delta do
+                    insertBack(&!candidate, ' ');
+                    blank := blank + 1;
+                end while;
+                appendSpan(&!candidate, line);
+            else
+                var taken: Index := 0;
+                while (taken < spanLength(line)) and (line[taken] = ' ') do
+                    taken := taken + 1;
+                end while;
+                if asInt64(taken) >= (0 - delta) then
+                    appendSpan(&!candidate, spanPart(line, taken, spanLength(line) - taken));
+                else
+                    appendSpan(&!candidate, line);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        if sameTripleText(wholeSpan(&candidate), text) then
+            appendSpan(&~out, wholeSpan(&candidate));
+        else
+            appendSpan(&~out, text);
+        end if;
+        destroyFree(candidate);
+        destroyFree(parts);
+        return nil;
+    end;
+
+    ---
+    --- The lines
+    ---
+
+    generic [S: Region]
+    function appendBlanks(level: Index, out: &![Buffer[Nat8], S]): Unit is
+        var i: Index := 0;
+        while i < (level * 4) do
+            insertBack(&~out, ' ');
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Writes the lines in their form: each indented by the blocks it
+    -- stands in, its tokens spaced by their kinds, a run of blank lines
+    -- kept as one.
+    generic [R: Region, Q: Region, S: Region]
+    function formatLines(lines: &[Buffer[Line[R]], Q], out: &![Buffer[Nat8], S]): Unit is
+        let count: Index := length(lines);
+        -- For every line, the first token of the next line with code: 1
+        -- for case, 2 for end and 0 for anything else.
+        var next_code: Buffer[Nat8] := allocateEmpty();
+        var following: Nat8 := 0;
+        var at: Index := count;
+        while at > 0 do
+            at := at - 1;
+            insertBack(&!next_code, following);
+            let line: &[Line[R], Q] := nthRef(lines, at);
+            if (pieceCount(line) > 0) and (not isSingleTriple(line)) then
+                if firstIs(line, "case") then
+                    following := 1;
+                else if firstIs(line, "end") then
+                    following := 2;
+                else
+                    following := 0;
+                end if;
+            end if;
+        end while;
+        reverse(&!next_code);
+        var frames: Buffer[Index] := allocateEmpty();
+        var open_lines: Buffer[Index] := allocateEmpty();
+        var continued: Bool := false;
+        var pending_blank: Bool := false;
+        var started: Bool := false;
+        var just_opened: Bool := false;
+        var index: Index := 0;
+        while index < count do
+            let line: &[Line[R], Q] := nthRef(lines, index);
+            let empty: Bool := pieceCount(line) = 0;
+            let triple: Bool := isSingleTriple(line);
+            -- A docstring or a comment before the next case of a union, or
+            -- before its end, stands with the cases and not with the slots.
+            var before_case: Bool := false;
+            if (triple or (empty and hasComment(line))) and (length(&frames) > 0) and (nth(&next_code, index) /= 0) then
+                let top: Index := nth(&frames, length(&frames) - 1);
+                before_case := top = frame_union_case;
+            end if;
+            -- The blocks this line closes before it is written.
+            let frame_count: Index := length(&frames);
+            if firstIs(line, "end") then
+                if frame_count >= 2 then
+                    let top: Index := nth(&frames, frame_count - 1);
+                    let under: Index := nth(&frames, frame_count - 2);
+                    if (top = frame_when_body) and (under = frame_case) then
+                        ignore(removeLast(&!frames));
+                        ignore(removeLast(&!frames));
+                    else if top = frame_union_case then
+                        -- The end closes the case and the block of the
+                        -- union it stands in.
+                        ignore(removeLast(&!frames));
+                        ignore(removeLast(&!frames));
+                    else if (top = frame_block) or (top = frame_case) or (top = frame_when_body) then
+                        ignore(removeLast(&!frames));
+                    end if;
+                else if frame_count = 1 then
+                    ignore(removeLast(&!frames));
+                end if;
+            else if firstIs(line, "case") then
+                if frame_count > 0 then
+                    let top: Index := nth(&frames, frame_count - 1);
+                    if top = frame_union_case then
+                        ignore(removeLast(&!frames));
+                    end if;
+                end if;
+            else if firstIs(line, "else") then
+                if frame_count > 0 then
+                    ignore(removeLast(&!frames));
+                end if;
+            else if firstIs(line, "when") then
+                if frame_count > 0 then
+                    let top: Index := nth(&frames, frame_count - 1);
+                    if top = frame_when_body then
+                        ignore(removeLast(&!frames));
+                    end if;
+                end if;
+            end if;
+            let closers: Index := leadingClosers(line);
+            let depth: Index := depthAfter(&open_lines, closers);
+            let open_empty: Bool := length(&open_lines) = 0;
+            var level: Index := length(&frames) + depth;
+            if before_case then
+                level := level - 1;
+            end if;
+            if continued and open_empty and (not firstIs(line, "is")) then
+                level := level + 1;
+            end if;
+            if empty and (not hasComment(line)) then
+                if started and (not just_opened) then
+                    pending_blank := true;
+                end if;
+            else
+                if pending_blank and (not firstIs(line, "end")) and (not firstIs(line, "else")) then
+                    insertBack(&~out, '\n');
+                end if;
+                pending_blank := false;
+                started := true;
+                appendBlanks(level, &~out);
+                if triple then
+                    let piece: Piece[R] := pieceAt(line, 0);
+                    let column: Index := line->column;
+                    appendShiftedTriple(piece.text, asInt64(level * 4) - asInt64(column), &~out);
+                else
+                    joinLine(line, &~out);
+                end if;
+                if hasComment(line) then
+                    if pieceCount(line) > 0 then
+                        insertBack(&~out, ' ');
+                    end if;
+                    appendComment(line, &~out);
+                end if;
+                insertBack(&~out, '\n');
+                -- What the line opens.
+                just_opened := false;
+                if not empty then
+                    var own: Index := 0;
+                    var k: Index := 0;
+                    while k < pieceCount(line) do
+                        let piece: Piece[R] := pieceAt(line, k);
+                        if piece.kind = kind_opening then
+                            own := own + 1;
+                        else if piece.kind = kind_closing then
+                            if own > 0 then
+                                own := own - 1;
+                            else
+                                closeOne(&!open_lines);
+                            end if;
+                        end if;
+                        k := k + 1;
+                    end while;
+                    if own > 0 then
+                        insertBack(&!open_lines, own);
+                    end if;
+                    if lastOpens(line) and (length(&open_lines) = 0) then
+                        var frame: Index := frame_block;
+                        if lastIs(line, "of") then
+                            frame := frame_case;
+                        else if firstIs(line, "when") then
+                            frame := frame_when_body;
+                        else if firstIs(line, "case") then
+                            frame := frame_union_case;
+                        end if;
+                        insertBack(&!frames, frame);
+                        just_opened := true;
+                    end if;
+                    let generic_line: Bool := firstIs(line, "generic") or firstIs(line, "pragma");
+                    continued := (length(&open_lines) = 0) and (not lastIsTerminal(line)) and (not generic_line)
+                        and (not triple);
+                end if;
+            end if;
+            index := index + 1;
+        end while;
+        destroyFree(next_code);
+        destroyFree(open_lines);
+        destroyFree(frames);
+        return nil;
+    end;
+
+    ---
+    --- The check
+    ---
+
+    -- The tokens of a source with the trivia left out and a range written
+    -- as its number and two periods, as the parser takes both.
+    generic [R: Region, Q: Region, S: Region]
+    function comparable(tokens: &[TokenList[R], Q], pieces: &![Buffer[Piece[R]], S]): Unit is
+        let total: Index := tokenCount(tokens);
+        var i: Index := 0;
+        var more: Bool := true;
+        while more and (i < total) do
+            let token: Token[R] := tokenAt(tokens, i);
+            let kind: TokenKind := tokenKind(token);
+            let text: Span[Nat8, R] := tokenText(token);
+            if sameKind(kind, EndOfFile()) then
+                more := false;
+            else if isTrivia(kind) then
+                i := i + 1;
+            else if sameKind(kind, RangeStart()) then
+                let stop: Index := spanLength(text) - 2;
+                insertBack(&~pieces, Piece(text => spanPart(text, 0, stop), kind => kind_number, keyword => false));
+                insertBack(&~pieces, Piece(text => spanPart(text, stop, 2), kind => kind_op, keyword => false));
+                i := i + 1;
+            else if sameKind(kind, ElseIfKeyword()) then
+                var cut: Index := 0;
+                while (cut < spanLength(text)) and (not isBlankByte(text[cut])) do
+                    cut := cut + 1;
+                end while;
+                var start: Index := cut;
+                while (start < spanLength(text)) and isBlankByte(text[start]) do
+                    start := start + 1;
+                end while;
+                insertBack(&~pieces, Piece(text => spanPart(text, 0, cut), kind => kind_word, keyword => true));
+                insertBack(&~pieces, Piece(text => spanPart(text, start, spanLength(text) - start), kind => kind_word,
+                    keyword => true));
+                i := i + 1;
+            else
+                insertBack(&~pieces, Piece(text => text, kind => pieceKind(kind), keyword => isKeywordKind(kind)));
+                i := i + 1;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, Q: Region, W: Region]
+    function samePieces(left: &[Buffer[Piece[R]], Q], right: &[Buffer[Piece[S]], W]): Bool is
+        if length(left) /= length(right) then
+            return false;
+        end if;
+        var i: Index := 0;
+        var same: Bool := true;
+        while (i < length(left)) and same do
+            let one: Piece[R] := nth(left, i);
+            let other: Piece[S] := nth(right, i);
+            if one.kind /= other.kind then
+                same := false;
+            else if one.kind = kind_triple then
+                same := sameTripleText(one.text, other.text);
+            else
+                same := equal(one.text, other.text);
+            end if;
+            i := i + 1;
+        end while;
+        return same;
+    end;
+
+    -- Whether two sources lex to the same tokens, the trivia left out.
+    generic [R: Region, S: Region]
+    function sameLexing(source: Span[Nat8, R], result: Span[Nat8, S]): Bool is
+        let left_tokens: TokenList[R] := lexSource(source);
+        let right_tokens: TokenList[S] := lexSource(result);
+        var left: Buffer[Piece[R]] := allocateEmpty();
+        var right: Buffer[Piece[S]] := allocateEmpty();
+        comparable(&left_tokens, &!left);
+        comparable(&right_tokens, &!right);
+        let same: Bool := samePieces(&left, &right);
+        destroyFree(left);
+        destroyFree(right);
+        destroyTokens(left_tokens);
+        destroyTokens(right_tokens);
+        return same;
+    end;
+
+    ---
+    --- What is given out
+    ---
+
+    -- The first byte of the text.
+    generic [R: Region]
+    function firstByte(text: Span[Nat8, R]): Nat8 is
+        if spanLength(text) = 0 then
+            return 0;
+        end if;
+        return text[0];
+    end;
+
+    -- Whether the text begins with the two bytes of mark.
+    generic [R: Region]
+    function beginsWith(text: Span[Nat8, R], first: Nat8, second: Nat8): Bool is
+        if spanLength(text) < 2 then
+            return false;
+        end if;
+        return (text[0] = first) and (text[1] = second);
+    end;
+
+    -- The reason a source the lexer does not read has no form: a string, a
+    -- docstring or a character literal without its end, or the byte that
+    -- begins no token.
+    generic [R: Region, Q: Region]
+    function faultOfUnknown(tokens: &[TokenList[R], Q]): Fault is
+        let total: Index := tokenCount(tokens);
+        var i: Index := 0;
+        var answer: Fault := TokensChange();
+        var found: Bool := false;
+        while (i < total) and (not found) do
+            let token: Token[R] := tokenAt(tokens, i);
+            if sameKind(tokenKind(token), Unknown()) then
+                let text: Span[Nat8, R] := tokenText(token);
+                found := true;
+                if beginsWith(text, '"', '"') then
+                    answer := UnclosedDocstring();
+                else if firstByte(text) = '"' then
+                    answer := UnclosedString();
+                else if firstByte(text) = '\'' then
+                    answer := UnclosedCharacter();
+                else
+                    answer := UnknownCharacter(byte => firstByte(text));
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        return answer;
+    end;
+
+    -- Whether a source has its form.
+    function isAccepted(fault: Fault): Bool is
+        case fault of
+            when Accepted do
+                return true;
+            when UnclosedString do
+                return false;
+            when UnclosedDocstring do
+                return false;
+            when UnclosedCharacter do
+                return false;
+            when UnknownCharacter(byte as bad: Nat8) do
+                return false;
+            when TokensChange do
+                return false;
+        end case;
+    end;
+
+    generic [R: Region, S: Region]
+    function formatSource(source: Span[Nat8, R], out: &![Buffer[Nat8], S]): Fault is
+        let tokens: TokenList[R] := lexSource(source);
+        var lines: Buffer[Line[R]] := allocateEmpty();
+        readLines(source, &tokens, &!lines);
+        var fault: Fault := Accepted();
+        if unknownCount(&tokens) > 0 then
+            fault := faultOfUnknown(&tokens);
+        end if;
+        if isAccepted(fault) then
+            formatLines(&lines, &~out);
+            if not sameLexing(source, wholeSpan(&out)) then
+                fault := TokensChange();
+            end if;
+        end if;
+        destroyLines(lines);
+        destroyTokens(tokens);
+        return fault;
+    end;
+
+    generic [R: Region]
+    function formatted(source: Span[Nat8, R]): Option[String] is
+        var out: Buffer[Nat8] := allocateEmpty();
+        let fault: Fault := formatSource(source, &!out);
+        case fault of
+            when Accepted do
+                return Some(value => fromByteBuffer(out));
+            when UnclosedString do
+                destroyFree(out);
+                let none: Option[String] := None();
+                return none;
+            when UnclosedDocstring do
+                destroyFree(out);
+                let none: Option[String] := None();
+                return none;
+            when UnclosedCharacter do
+                destroyFree(out);
+                let none: Option[String] := None();
+                return none;
+            when UnknownCharacter(byte as bad: Nat8) do
+                destroyFree(out);
+                let none: Option[String] := None();
+                return none;
+            when TokensChange do
+                destroyFree(out);
+                let none: Option[String] := None();
+                return none;
+        end case;
+    end;
+
+    -- Writes the byte as the compiler writes a character in a message: an
+    -- apostrophe, the byte escaped, an apostrophe.
+    generic [S: Region]
+    function appendCharLiteral(byte: Nat8, out: &![Buffer[Nat8], S]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        insertBack(&~out, '\'');
+        if byte = '\'' then
+            insertBack(&~out, '\\');
+            insertBack(&~out, '\'');
+        else if byte = '\\' then
+            insertBack(&~out, '\\');
+            insertBack(&~out, '\\');
+        else if byte = '\n' then
+            insertBack(&~out, '\\');
+            insertBack(&~out, 'n');
+        else if byte = '\t' then
+            insertBack(&~out, '\\');
+            insertBack(&~out, 't');
+        else if byte = '\r' then
+            insertBack(&~out, '\\');
+            insertBack(&~out, 'r');
+        else if byte = 8 then
+            insertBack(&~out, '\\');
+            insertBack(&~out, 'b');
+        else if (byte >= 32) and (byte <= 126) then
+            insertBack(&~out, byte);
+        else
+            insertBack(&~out, '\\');
+            insertBack(&~out, figures[wideByte(byte) / 100]);
+            insertBack(&~out, figures[(wideByte(byte) / 10) % 10]);
+            insertBack(&~out, figures[wideByte(byte) % 10]);
+        end if;
+        insertBack(&~out, '\'');
+        return nil;
+    end;
+
+    generic [P: Region, W: Region, S: Region]
+    function appendCannotRead(path: Span[Nat8, P], what: Span[Nat8, W], out: &![Buffer[Nat8], S]): Unit is
+        appendSpan(&~out, path);
+        appendSpan(&~out, ": Internal compiler error: hilde fmt cannot read ");
+        appendSpan(&~out, path);
+        appendSpan(&~out, ": ");
+        appendSpan(&~out, what);
+        appendSpan(&~out, "\n\nThis is a bug in the compiler.\n");
+        return nil;
+    end;
+
+    generic [P: Region, O: Region]
+    function appendFormatRefusal(path: Span[Nat8, P], fault: Fault, out: &![Buffer[Nat8], O]): Unit is
+        case fault of
+            when Accepted do
+                skip;
+            when TokensChange do
+                appendSpan(&~out, path);
+                appendSpan(&~out, ": Internal compiler error: hilde fmt would change the tokens of ");
+                appendSpan(&~out, path);
+                appendSpan(&~out, "; the file is left as it is\n\nThis is a bug in the compiler.\n");
+            when UnclosedString do
+                appendCannotRead(path, "a string runs to the end of the file", &~out);
+            when UnclosedDocstring do
+                appendCannotRead(path, "a docstring runs to the end of the file", &~out);
+            when UnclosedCharacter do
+                appendCannotRead(path, "a character literal is not closed", &~out);
+            when UnknownCharacter(byte as bad: Nat8) do
+                var reason: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!reason, "the character ");
+                appendCharLiteral(bad, &!reason);
+                appendCannotRead(path, wholeSpan(&reason), &~out);
+                destroyFree(reason);
+        end case;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function isSourceName(path: Span[Nat8, R]): Bool is
+        return endsWith(path, ".hih") or endsWith(path, ".hiq");
+    end;
+
+    -- Appends a count in decimal figures.
+    generic [O: Region]
+    function appendCount(count: Index, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var divisor: Index := 1;
+        while (count / divisor) >= 10 do
+            divisor := divisor * 10;
+        end while;
+        while divisor > 0 do
+            insertBack(&~out, figures[(count / divisor) % 10]);
+            divisor := divisor / 10;
+        end while;
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendRunLine(check: Bool, files: Index, differing: Index, unreadable: Index, out: &![Buffer[Nat8], O]): Unit is
+        if check then
+            appendSpan(&~out, "hilde fmt --check: ");
+            appendCount(differing, &~out);
+            appendSpan(&~out, " of ");
+            appendCount(files, &~out);
+            appendSpan(&~out, " files are not in the form, ");
+            appendCount(unreadable, &~out);
+            appendSpan(&~out, " could not be read\n");
+        else
+            appendSpan(&~out, "hilde fmt: ");
+            appendCount(differing, &~out);
+            appendSpan(&~out, " of ");
+            appendCount(files, &~out);
+            appendSpan(&~out, " files written, ");
+            appendCount(unreadable, &~out);
+            appendSpan(&~out, " could not be read\n");
+        end if;
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendJsonResult(check: Bool, files: Index, differing: Index, unreadable: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"command\":\"fmt\",\"check\":");
+        if check then
+            appendSpan(&~out, "true");
+        else
+            appendSpan(&~out, "false");
+        end if;
+        appendSpan(&~out, ",\"files\":");
+        appendCount(files, &~out);
+        appendSpan(&~out, ",\"differing\":");
+        appendCount(differing, &~out);
+        appendSpan(&~out, ",\"unreadable\":");
+        appendCount(unreadable, &~out);
+        appendSpan(&~out, ",\"ok\":");
+        if (unreadable = 0) and ((not check) or (differing = 0)) then
+            appendSpan(&~out, "true");
+        else
+            appendSpan(&~out, "false");
+        end if;
+        appendSpan(&~out, "}\n");
+        return nil;
+    end;
+end module body.

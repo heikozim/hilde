@@ -1,0 +1,4523 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- Four parts, in the order they run: a reader of the tokens of a text, a
+-- reader of statements and values over the tokens, the schema with the
+-- replaying of a migration, and the check of a statement against the
+-- schema.  A fault is kept once, the first one found; after it the
+-- tokens read as the end of the text, so that every loop comes to its
+-- end, and the checks give up where they are entered.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insertBack,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.Text (
+    substring
+);
+
+module body Standard.SyntaxSql is
+    ---
+    --- The numbers
+    ---
+
+    -- The kinds of a token.
+    constant t_eof: Index := 0;
+    constant t_word: Index := 1;
+    constant t_quoted: Index := 2;
+    constant t_string: Index := 3;
+    constant t_int: Index := 4;
+    constant t_real: Index := 5;
+    constant t_blob: Index := 6;
+    constant t_param: Index := 7;
+    constant t_op: Index := 8;
+
+    -- A token has five entries: its kind, its line, its column, its text
+    -- and, for a parameter, its number.
+    constant token_width: Index := 5;
+
+    -- The kinds of a value.
+    constant e_null: Index := 0;
+    constant e_bool: Index := 1;
+    constant e_int: Index := 2;
+    constant e_real: Index := 3;
+    constant e_str: Index := 4;
+    constant e_blob: Index := 5;
+    constant e_param: Index := 6;
+    constant e_col: Index := 7;
+    constant e_neg: Index := 8;
+    constant e_not: Index := 9;
+    constant e_arith: Index := 10;
+    constant e_concat: Index := 11;
+    constant e_compare: Index := 12;
+    constant e_is: Index := 13;
+    constant e_null_test: Index := 14;
+    constant e_like: Index := 15;
+    constant e_in: Index := 16;
+    constant e_between: Index := 17;
+    constant e_logic: Index := 18;
+    constant e_call: Index := 19;
+    constant e_count_star: Index := 20;
+
+    -- The kinds of the other nodes.
+    constant n_star: Index := 30;
+    constant n_table_star: Index := 31;
+    constant n_result: Index := 32;
+    constant n_name: Index := 40;
+    constant n_row: Index := 41;
+    constant n_set: Index := 42;
+    constant n_coldef: Index := 43;
+    constant n_primary: Index := 44;
+    constant n_unique: Index := 45;
+    constant n_check: Index := 46;
+    constant n_foreign: Index := 47;
+    constant n_ref: Index := 48;
+    constant n_source: Index := 50;
+
+    -- A node has ten entries: its kind, its line, its column, three
+    -- numbers, two texts, the node after it in its list and how deep the
+    -- values below it are nested.
+    constant node_width: Index := 10;
+    constant f_line: Index := 1;
+    constant f_column: Index := 2;
+    constant f_x: Index := 3;
+    constant f_y: Index := 4;
+    constant f_z: Index := 5;
+    constant f_one: Index := 6;
+    constant f_two: Index := 7;
+    constant f_next: Index := 8;
+    constant f_deep: Index := 9;
+
+    -- The kinds of a statement.
+    constant s_none: Index := 0;
+    constant s_select: Index := 1;
+    constant s_insert: Index := 2;
+    constant s_update: Index := 3;
+    constant s_delete: Index := 4;
+    constant s_create_table: Index := 5;
+    constant s_add_column: Index := 6;
+    constant s_rename_table: Index := 7;
+    constant s_rename_column: Index := 8;
+    constant s_drop_column: Index := 9;
+    constant s_drop_table: Index := 10;
+    constant s_create_index: Index := 11;
+    constant s_drop_index: Index := 12;
+
+    -- How deep values may be nested.
+    constant deepest: Index := 200;
+
+    -- The number of a fault that is the reader's own.
+    constant internal_code: Index := 9999;
+
+    function sqlInteger(): Index is
+        return 1;
+    end;
+
+    function sqlReal(): Index is
+        return 2;
+    end;
+
+    function sqlText(): Index is
+        return 3;
+    end;
+
+    function sqlBlob(): Index is
+        return 4;
+    end;
+
+    ---
+    --- The schema
+    ---
+
+    -- tables has two entries for a table: its name and its state, 0 for
+    -- one that was dropped, 1 for one that is there and 2 for one that is
+    -- being made.  columns has six entries for a column: its table, its
+    -- name, its type, whether it is not NULL, whether it has a value of
+    -- its own when none is given, and whether it is there.  indexes has
+    -- three entries for an index: its name, its table and whether it is
+    -- there.
+    record Schema: Linear is
+        bytes: Buffer[Nat8];
+        texts: Buffer[Index];
+        tables: Buffer[Index];
+        columns: Buffer[Index];
+        indexes: Buffer[Index];
+        live: Index;
+    end;
+
+    function makeSchema(): Schema is
+        return Schema(bytes => allocateEmpty(), texts => allocateEmpty(), tables => allocateEmpty(), columns => allocateEmpty(),
+            indexes => allocateEmpty(), live => 0);
+    end;
+
+    function destroySchema(schema: Schema): Unit is
+        let { bytes: Buffer[Nat8], texts: Buffer[Index], tables: Buffer[Index], columns: Buffer[Index], indexes: Buffer[Index],
+            live: Index } := schema;
+        destroyFree(bytes);
+        destroyFree(texts);
+        destroyFree(tables);
+        destroyFree(columns);
+        destroyFree(indexes);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function tableCount(schema: &[Schema, R]): Index is
+        return schema->live;
+    end;
+
+    generic [S: Region]
+    function schemaBytes(s: &[Schema, S]): &[Buffer[Nat8], S] is
+        return &(s->bytes);
+    end;
+
+    generic [S: Region]
+    function schemaBytesMut(s: &![Schema, S]): &![Buffer[Nat8], S] is
+        return &!(s->bytes);
+    end;
+
+    generic [S: Region]
+    function schemaTexts(s: &[Schema, S]): &[Buffer[Index], S] is
+        return &(s->texts);
+    end;
+
+    generic [S: Region]
+    function schemaTextsMut(s: &![Schema, S]): &![Buffer[Index], S] is
+        return &!(s->texts);
+    end;
+
+    generic [S: Region]
+    function schemaTables(s: &[Schema, S]): &[Buffer[Index], S] is
+        return &(s->tables);
+    end;
+
+    generic [S: Region]
+    function schemaTablesMut(s: &![Schema, S]): &![Buffer[Index], S] is
+        return &!(s->tables);
+    end;
+
+    generic [S: Region]
+    function schemaColumns(s: &[Schema, S]): &[Buffer[Index], S] is
+        return &(s->columns);
+    end;
+
+    generic [S: Region]
+    function schemaColumnsMut(s: &![Schema, S]): &![Buffer[Index], S] is
+        return &!(s->columns);
+    end;
+
+    generic [S: Region]
+    function schemaIndexes(s: &[Schema, S]): &[Buffer[Index], S] is
+        return &(s->indexes);
+    end;
+
+    generic [S: Region]
+    function schemaIndexesMut(s: &![Schema, S]): &![Buffer[Index], S] is
+        return &!(s->indexes);
+    end;
+
+    generic [R: Region]
+    function emptySchema(schema: &![Schema, R]): Unit is
+        while bufferLength(schemaBytes(&schema)) > 0 do
+            ignore(removeLast(schemaBytesMut(&~schema)));
+        end while;
+        while bufferLength(schemaTexts(&schema)) > 0 do
+            ignore(removeLast(schemaTextsMut(&~schema)));
+        end while;
+        while bufferLength(schemaTables(&schema)) > 0 do
+            ignore(removeLast(schemaTablesMut(&~schema)));
+        end while;
+        while bufferLength(schemaColumns(&schema)) > 0 do
+            ignore(removeLast(schemaColumnsMut(&~schema)));
+        end while;
+        while bufferLength(schemaIndexes(&schema)) > 0 do
+            ignore(removeLast(schemaIndexesMut(&~schema)));
+        end while;
+        schema->live := 0;
+        return nil;
+    end;
+
+    -- Keeps a name in the schema and answers its number.
+    generic [S: Region, T: Region]
+    function keepName(s: &![Schema, S], text: Span[Nat8, T]): Index is
+        let start: Index := bufferLength(schemaBytes(&s));
+        let id: Index := bufferLength(schemaTexts(&s)) / 2;
+        appendSpan(schemaBytesMut(&~s), text);
+        insertBack(schemaTextsMut(&~s), start);
+        insertBack(schemaTextsMut(&~s), spanLength(text));
+        return id;
+    end;
+
+    generic [S: Region]
+    function keptName(s: &[Schema, S], id: Index): Span[Nat8, S] is
+        let start: Index := nth(schemaTexts(s), id * 2);
+        let size: Index := nth(schemaTexts(s), (id * 2) + 1);
+        return substring(wholeSpan(schemaBytes(s)), start, start + size);
+    end;
+
+    generic [S: Region]
+    function tableTotal(s: &[Schema, S]): Index is
+        return bufferLength(schemaTables(s)) / 2;
+    end;
+
+    generic [S: Region]
+    function tableName(s: &[Schema, S], table: Index): Index is
+        return nth(schemaTables(s), table * 2);
+    end;
+
+    generic [S: Region]
+    function tableState(s: &[Schema, S], table: Index): Index is
+        return nth(schemaTables(s), (table * 2) + 1);
+    end;
+
+    generic [S: Region]
+    function columnTotal(s: &[Schema, S]): Index is
+        return bufferLength(schemaColumns(s)) / 6;
+    end;
+
+    -- One entry of a column: 0 its table, 1 its name, 2 its type, 3
+    -- whether it is not NULL, 4 whether it has a value of its own, 5
+    -- whether it is there.
+    generic [S: Region]
+    function columnEntry(s: &[Schema, S], column: Index, entry: Index): Index is
+        return nth(schemaColumns(s), (column * 6) + entry);
+    end;
+
+    -- Whether a column is one of a table and is there.
+    generic [S: Region]
+    function isColumnOf(s: &[Schema, S], column: Index, table: Index): Bool is
+        return (columnEntry(s, column, 0) = table) and (columnEntry(s, column, 5) = 1);
+    end;
+
+    generic [S: Region]
+    function addColumn(s: &![Schema, S], table: Index, name: Index, type_no: Index, not_null: Bool, defaulted: Bool): Unit is
+        insertBack(schemaColumnsMut(&~s), table);
+        insertBack(schemaColumnsMut(&~s), name);
+        insertBack(schemaColumnsMut(&~s), type_no);
+        insertBack(schemaColumnsMut(&~s), flagOf(not_null));
+        insertBack(schemaColumnsMut(&~s), flagOf(defaulted));
+        insertBack(schemaColumnsMut(&~s), 1);
+        return nil;
+    end;
+
+    function flagOf(value: Bool): Index is
+        if value then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    ---
+    --- Letters and words
+    ---
+
+    function lowerByte(byte: Nat8): Nat8 is
+        if (byte >= 'A') and (byte <= 'Z') then
+            return byte + 32;
+        end if;
+        return byte;
+    end;
+
+    function isStart(byte: Nat8): Bool is
+        return ((byte >= 'a') and (byte <= 'z')) or ((byte >= 'A') and (byte <= 'Z')) or (byte = '_');
+    end;
+
+    function isDigit(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    function isPart(byte: Nat8): Bool is
+        return isStart(byte) or isDigit(byte) or (byte = '$');
+    end;
+
+    function isHex(byte: Nat8): Bool is
+        return isDigit(byte) or ((byte >= 'a') and (byte <= 'f')) or ((byte >= 'A') and (byte <= 'F'));
+    end;
+
+    -- Whether two names are the same when the case of their letters does
+    -- not count.
+    generic [A: Region, B: Region]
+    function sameWord(left: Span[Nat8, A], right: Span[Nat8, B]): Bool is
+        let size: Index := spanLength(left);
+        if size /= spanLength(right) then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < size do
+            if lowerByte(left[i]) /= lowerByte(right[i]) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- Whether a word is one of the words of a list, which one blank each
+    -- sets apart.  The case of the letters counts only when exact is
+    -- asked for.
+    generic [A: Region]
+    function inWords(word: Span[Nat8, A], list: Span[Nat8, Static], exact: Bool): Bool is
+        let size: Index := spanLength(word);
+        let total: Index := spanLength(list);
+        var start: Index := 0;
+        while start < total do
+            var stop: Index := start;
+            while (stop < total) and (list[stop] /= ' ') do
+                stop := stop + 1;
+            end while;
+            if (stop - start) = size then
+                var same: Bool := true;
+                var i: Index := 0;
+                while same and (i < size) do
+                    if exact then
+                        same := word[i] = list[start + i];
+                    else
+                        same := lowerByte(word[i]) = lowerByte(list[start + i]);
+                    end if;
+                    i := i + 1;
+                end while;
+                if same then
+                    return true;
+                end if;
+            end if;
+            start := stop + 1;
+        end while;
+        return false;
+    end;
+
+    -- Words that are never a name: those whose place in a query would be
+    -- read two ways.
+    generic [A: Region]
+    function isReserved(word: Span[Nat8, A]): Bool is
+        return inWords(word,
+            "FROM SELECT WHERE AND OR NOT NULL ON AS SET VALUES INTO JOIN ORDER GROUP BY HAVING LIMIT OFFSET UNION EXCEPT INTERSECT CASE WHEN THEN ELSE END IS IN LIKE GLOB BETWEEN DISTINCT RETURNING DEFAULT CREATE TABLE INDEX DROP ALTER INSERT UPDATE DELETE PRIMARY FOREIGN CONSTRAINT REFERENCES CHECK UNIQUE EXISTS CAST COLLATE LEFT INNER CROSS NATURAL USING ESCAPE ISNULL NOTNULL TRUE FALSE WITH OUTER ALL WINDOW OVER FILTER RIGHT FULL",
+            false);
+    end;
+
+    -- Words that end the place of a table in from, so that the word
+    -- after a table is not taken for its alias.
+    generic [A: Region]
+    function isClauseWord(word: Span[Nat8, A]): Bool is
+        return inWords(word,
+            "WHERE GROUP HAVING ORDER LIMIT OFFSET JOIN INNER LEFT CROSS ON SET VALUES RETURNING UNION EXCEPT INTERSECT NATURAL USING RIGHT FULL WINDOW",
+            false);
+    end;
+
+    -- Whether the name of a column can name a field of a record: a
+    -- letter, then letters, digits and underscores, and no word of the
+    -- language.
+    generic [A: Region]
+    function isFieldName(name: Span[Nat8, A]): Bool is
+        let size: Index := spanLength(name);
+        if size = 0 then
+            return false;
+        end if;
+        if not (isStart(name[0]) and (name[0] /= '_')) then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < size do
+            if not (isStart(name[i]) or isDigit(name[i])) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return not inWords(name,
+            "and or not module is body import as end constant type function generic record union case of when typeclass instance method if then else let var while for do from to borrow return skip pragma sizeof nil true false",
+            true);
+    end;
+
+    ---
+    --- What is read from one text
+    ---
+
+    -- scope has three entries for a table in reach: its alias, its table
+    -- and whether its columns can be NULL because of an outer join.
+    -- values has two entries for a parameter: its type, 0 until it is
+    -- known, and whether it takes NULL.  found has five entries for a
+    -- column of the row: its name, its type, whether it can be NULL, and
+    -- the line and the column of what gave it.
+    record Query: Linear is
+        bytes: Buffer[Nat8];
+        texts: Buffer[Index];
+        tokens: Buffer[Index];
+        nodes: Buffer[Index];
+        scope: Buffer[Index];
+        values: Buffer[Index];
+        found: Buffer[Index];
+        cursor: Index;
+        depth: Index;
+        code: Index;
+        fault_line: Index;
+        fault_column: Index;
+        columns: Index;
+        parameters: Index;
+        rows: Bool;
+        writes: Bool;
+        -- The text of the fault as the compiler words it, and whether the
+        -- fault just kept is being worded.
+        said: Buffer[Nat8];
+        saying: Bool;
+    end;
+
+    generic [R: Region]
+    function bytesOf(q: &[Query, R]): &[Buffer[Nat8], R] is
+        return &(q->bytes);
+    end;
+
+    generic [R: Region]
+    function bytesMut(q: &![Query, R]): &![Buffer[Nat8], R] is
+        return &!(q->bytes);
+    end;
+
+    generic [R: Region]
+    function textsOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->texts);
+    end;
+
+    generic [R: Region]
+    function textsMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->texts);
+    end;
+
+    generic [R: Region]
+    function tokensOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->tokens);
+    end;
+
+    generic [R: Region]
+    function tokensMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->tokens);
+    end;
+
+    generic [R: Region]
+    function nodesOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->nodes);
+    end;
+
+    generic [R: Region]
+    function nodesMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->nodes);
+    end;
+
+    generic [R: Region]
+    function scopeOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->scope);
+    end;
+
+    generic [R: Region]
+    function scopeMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->scope);
+    end;
+
+    generic [R: Region]
+    function valuesOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->values);
+    end;
+
+    generic [R: Region]
+    function valuesMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->values);
+    end;
+
+    generic [R: Region]
+    function foundOf(q: &[Query, R]): &[Buffer[Index], R] is
+        return &(q->found);
+    end;
+
+    generic [R: Region]
+    function foundMut(q: &![Query, R]): &![Buffer[Index], R] is
+        return &!(q->found);
+    end;
+
+    generic [R: Region]
+    function hasFailed(q: &[Query, R]): Bool is
+        return q->code /= 0;
+    end;
+
+    -- The text of a fault that is the same wherever it is found; empty
+    -- for any other number.
+    function sqlFixed(code: Index): Span[Nat8, Static] is
+        if code = 8002 then
+            return "a comment is not closed";
+        end if;
+        if code = 8003 then
+            return "a blob literal is an even number of hexadecimal digits";
+        end if;
+        if code = 8004 then
+            return "a number runs into a name";
+        end if;
+        if code = 8005 then
+            return "a name is quoted with double quotes here, not with ` or [ ]";
+        end if;
+        if code = 8006 then
+            return "a numbered parameter (?NNN) is not accepted: write ? and give the values in order";
+        end if;
+        if code = 8007 then
+            return "a named parameter is not accepted: write ? and give the values in order";
+        end if;
+        if code = 8015 then
+            return "expected ABORT, FAIL, IGNORE, REPLACE or ROLLBACK after OR";
+        end if;
+        if code = 8019 then
+            return "expected ROWID after WITHOUT";
+        end if;
+        if code = 8040 then
+            return "a comparison with NULL is never true: write IS NULL or IS NOT NULL";
+        end if;
+        if code = 8047 then
+            return "NULL in an IN list is never matched";
+        end if;
+        if code = 8068 then
+            return "two parameters meet, and neither says what type the other is";
+        end if;
+        if code = 8071 then
+            return "* without a table";
+        end if;
+        if code = 8073 then
+            return "this column is always NULL and has no type";
+        end if;
+        if code = 8074 then
+            return "a column that is not a plain column needs a name: write AS";
+        end if;
+        if code = 8081 then
+            return "LIMIT and OFFSET take an INTEGER that is not NULL";
+        end if;
+        if code = 8084 then
+            return "DEFAULT VALUES with a column list";
+        end if;
+        if code = 8095 then
+            return "ALTER TABLE ADD COLUMN cannot add a PRIMARY KEY";
+        end if;
+        if code = 8099 then
+            return "a table cannot lose its last column";
+        end if;
+        if code = 8109 then
+            return "a migration has no parameters";
+        end if;
+        if code = 8014 then
+            return "a column alias is written with AS";
+        end if;
+        if code = 8017 then
+            return "a size after the type name is not a STRICT type (INT, INTEGER, REAL, TEXT, BLOB)";
+        end if;
+        if code = 8021 then
+            return "expected ( after the table";
+        end if;
+        if code = 8022 then
+            return "expected RENAME, ADD or DROP after ALTER TABLE";
+        end if;
+        if code = 8037 then
+            return "% takes two INTEGERs";
+        end if;
+        if code = 8043 then
+            return "a parameter tested for NULL: the value is known where it is given";
+        end if;
+        if code = 8045 then
+            return "a parameter on the left of IN: put a column there";
+        end if;
+        if code = 8046 then
+            return "NULL IN (...) is never true";
+        end if;
+        if code = 8049 then
+            return "a parameter on the left of BETWEEN: put a column there";
+        end if;
+        if code = 8050 then
+            return "NULL BETWEEN ... is never true";
+        end if;
+        if code = 8053 then
+            return "count(*) here: an aggregate stands in the columns, HAVING or ORDER BY";
+        end if;
+        if code = 8055 then
+            return "DISTINCT inside a function that is not an aggregate";
+        end if;
+        if code = 8058 then
+            return "count() of a parameter";
+        end if;
+        return "";
+    end;
+
+    -- Keeps a fault, when none is kept yet.
+    generic [R: Region]
+    function refuse(q: &![Query, R], code: Index, line: Index, column: Index): Unit is
+        if q->code = 0 then
+            q->code := code;
+            q->fault_line := line;
+            q->fault_column := column;
+            appendSpan(saidMut(&~q), sqlFixed(code));
+            q->saying := true;
+        else
+            q->saying := false;
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function saidMut(q: &![Query, R]): &![Buffer[Nat8], R] is
+        return &!(q->said);
+    end;
+
+    -- Adds a piece to the text of the fault just kept; a fault that was
+    -- not kept says nothing.
+    generic [R: Region, T: Region]
+    function sayOn(q: &![Query, R], piece: Span[Nat8, T]): Unit is
+        if q->saying then
+            appendSpan(saidMut(&~q), piece);
+        end if;
+        return nil;
+    end;
+
+    -- Adds a text of the query to the text of the fault just kept.
+    generic [R: Region]
+    function sayTextOf(q: &![Query, R], id: Index): Unit is
+        var copied: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copied, textOf(&q, id));
+        sayOn(&~q, wholeSpan(&copied));
+        destroyFree(copied);
+        return nil;
+    end;
+
+    -- Adds a number in decimal to the text of the fault just kept.
+    generic [R: Region]
+    function sayCount(q: &![Query, R], value: Index): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var reversed: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := value;
+        var going: Bool := true;
+        while going do
+            insertBack(&!reversed, figures[rest % 10]);
+            rest := rest / 10;
+            going := rest > 0;
+        end while;
+        var digits: Buffer[Nat8] := allocateEmpty();
+        while bufferLength(&reversed) > 0 do
+            insertBack(&!digits, removeLast(&!reversed));
+        end while;
+        destroyFree(reversed);
+        sayOn(&~q, wholeSpan(&digits));
+        destroyFree(digits);
+        return nil;
+    end;
+
+    -- Adds a text of the query in capitals to the text of the fault just
+    -- kept.
+    generic [R: Region]
+    function sayUpper(q: &![Query, R], id: Index): Unit is
+        var copied: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copied, textOf(&q, id));
+        var k: Index := 0;
+        while k < bufferLength(&copied) do
+            let byte: Nat8 := nth(&copied, k);
+            if (byte >= 'a') and (byte <= 'z') then
+                storeNth(&!copied, k, byte - 32);
+            end if;
+            k := k + 1;
+        end while;
+        sayOn(&~q, wholeSpan(&copied));
+        destroyFree(copied);
+        return nil;
+    end;
+
+    -- Adds a text of the query in small letters to the text of the fault
+    -- just kept.
+    generic [R: Region]
+    function sayLower(q: &![Query, R], id: Index): Unit is
+        var copied: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!copied, textOf(&q, id));
+        var k: Index := 0;
+        while k < bufferLength(&copied) do
+            let byte: Nat8 := nth(&copied, k);
+            if (byte >= 'A') and (byte <= 'Z') then
+                storeNth(&!copied, k, byte + 32);
+            end if;
+            k := k + 1;
+        end while;
+        sayOn(&~q, wholeSpan(&copied));
+        destroyFree(copied);
+        return nil;
+    end;
+
+    -- Adds a token to the text of the fault just kept: a word, a number
+    -- or a sign as written, a quoted name in double quotes, and what the
+    -- other tokens are.
+    generic [R: Region]
+    function sayToken(q: &![Query, R], token: Index): Unit is
+        let kind: Index := tokenKind(&q, token);
+        let text: Index := tokenText(&q, token);
+        if kind = t_quoted then
+            sayOn(&~q, "\"");
+            sayTextOf(&~q, text);
+            sayOn(&~q, "\"");
+        else if kind = t_string then
+            sayOn(&~q, "a string");
+        else if kind = t_blob then
+            sayOn(&~q, "a blob literal");
+        else if kind = t_param then
+            sayOn(&~q, "?");
+        else if kind = t_eof then
+            sayOn(&~q, "the end of the SQL");
+        else
+            sayTextOf(&~q, text);
+        end if;
+        return nil;
+    end;
+
+    -- Adds a byte to the text of the fault just kept as a character in
+    -- single quotes; a quote, a backslash and a byte that does not print
+    -- are written with a backslash.
+    generic [R: Region]
+    function sayCharacter(q: &![Query, R], byte: Nat8): Unit is
+        var piece: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!piece, 39);
+        if (byte = 39) or (byte = 92) then
+            insertBack(&!piece, 92);
+            insertBack(&!piece, byte);
+        else if byte = 10 then
+            insertBack(&!piece, 92);
+            insertBack(&!piece, 'n');
+        else if byte = 9 then
+            insertBack(&!piece, 92);
+            insertBack(&!piece, 't');
+        else if byte = 13 then
+            insertBack(&!piece, 92);
+            insertBack(&!piece, 'r');
+        else if byte = 8 then
+            insertBack(&!piece, 92);
+            insertBack(&!piece, 'b');
+        else if (byte >= 32) and (byte <= 126) then
+            insertBack(&!piece, byte);
+        else
+            insertBack(&!piece, 92);
+            insertBack(&!piece, '0' + (byte / 100));
+            insertBack(&!piece, '0' + ((byte / 10) % 10));
+            insertBack(&!piece, '0' + (byte % 10));
+        end if;
+        insertBack(&!piece, 39);
+        sayOn(&~q, wholeSpan(&piece));
+        destroyFree(piece);
+        return nil;
+    end;
+
+    -- Adds the name of the function a node calls, in small letters, to
+    -- the text of the fault just kept.
+    generic [R: Region]
+    function sayCalled(q: &![Query, R], node: Index): Unit is
+        let name: Index := nodeEntry(&q, node, f_two);
+        sayLower(&~q, name);
+        return nil;
+    end;
+
+    -- Keeps a text and answers its number.
+    generic [R: Region, T: Region]
+    function addText(q: &![Query, R], text: Span[Nat8, T]): Index is
+        let start: Index := bufferLength(bytesOf(&q));
+        let id: Index := bufferLength(textsOf(&q)) / 2;
+        appendSpan(bytesMut(&~q), text);
+        insertBack(textsMut(&~q), start);
+        insertBack(textsMut(&~q), spanLength(text));
+        return id;
+    end;
+
+    generic [R: Region]
+    function textOf(q: &[Query, R], id: Index): Span[Nat8, R] is
+        let start: Index := nth(textsOf(q), id * 2);
+        let size: Index := nth(textsOf(q), (id * 2) + 1);
+        return substring(wholeSpan(bytesOf(q)), start, start + size);
+    end;
+
+    -- Takes a name of the schema over as a text of the query.
+    generic [R: Region, S: Region]
+    function adoptName(q: &![Query, R], s: &[Schema, S], name: Index): Index is
+        return addText(&~q, keptName(s, name));
+    end;
+
+    generic [R: Region]
+    function makeNode(q: &![Query, R], kind: Index, line: Index, column: Index): Index is
+        let node: Index := bufferLength(nodesOf(&q)) / node_width;
+        insertBack(nodesMut(&~q), kind);
+        insertBack(nodesMut(&~q), line);
+        insertBack(nodesMut(&~q), column);
+        var i: Index := 3;
+        while i < node_width do
+            insertBack(nodesMut(&~q), 0);
+            i := i + 1;
+        end while;
+        return node;
+    end;
+
+    generic [R: Region]
+    function nodeEntry(q: &[Query, R], node: Index, entry: Index): Index is
+        return nth(nodesOf(q), (node * node_width) + entry);
+    end;
+
+    generic [R: Region]
+    function setEntry(q: &![Query, R], node: Index, entry: Index, value: Index): Unit is
+        storeNth(nodesMut(&~q), (node * node_width) + entry, value);
+        return nil;
+    end;
+
+    -- Keeps a fault at the place of a node.
+    generic [R: Region]
+    function refuseNode(q: &![Query, R], code: Index, node: Index): Unit is
+        let line: Index := nodeEntry(&q, node, f_line);
+        let column: Index := nodeEntry(&q, node, f_column);
+        refuse(&~q, code, line, column);
+        return nil;
+    end;
+
+    function makeQuery(): Query is
+        var q: Query := Query(bytes => allocateEmpty(), texts => allocateEmpty(), tokens => allocateEmpty(), nodes => allocateEmpty(),
+            scope => allocateEmpty(), values => allocateEmpty(), found => allocateEmpty(), cursor => 0, depth => 0, code => 0,
+            fault_line => 0, fault_column => 0, columns => 0, parameters => 0, rows => false, writes => false,
+            said => allocateEmpty(), saying => false);
+        ignore(makeNode(&!q, e_null, 0, 0));
+        return q;
+    end;
+
+    function destroyQuery(query: Query): Unit is
+        let { bytes: Buffer[Nat8], texts: Buffer[Index], tokens: Buffer[Index], nodes: Buffer[Index], scope: Buffer[Index],
+            values: Buffer[Index], found: Buffer[Index], cursor: Index, depth: Index, code: Index, fault_line: Index,
+            fault_column: Index, columns: Index, parameters: Index, rows: Bool, writes: Bool, said: Buffer[Nat8],
+            saying: Bool } := query;
+        destroyFree(said);
+        destroyFree(bytes);
+        destroyFree(texts);
+        destroyFree(tokens);
+        destroyFree(nodes);
+        destroyFree(scope);
+        destroyFree(values);
+        destroyFree(found);
+        return nil;
+    end;
+
+    ---
+    --- The tokens
+    ---
+
+    -- Where the reading of the bytes stands.
+    record Place: Free is
+        offset: Index;
+        line: Index;
+        column: Index;
+    end;
+
+    -- The place a number of bytes on, at most at the end of the text.
+    generic [T: Region]
+    function stepped(text: Span[Nat8, T], place: Place, count: Index): Place is
+        var offset: Index := place.offset;
+        var line: Index := place.line;
+        var column: Index := place.column;
+        var left: Index := count;
+        while (left > 0) and (offset < spanLength(text)) do
+            if text[offset] = 10 then
+                line := line + 1;
+                column := 1;
+            else
+                column := column + 1;
+            end if;
+            offset := offset + 1;
+            left := left - 1;
+        end while;
+        return Place(offset => offset, line => line, column => column);
+    end;
+
+    -- The byte at an offset, and 0 after the end of the text.
+    generic [T: Region]
+    function byteAt(text: Span[Nat8, T], offset: Index): Nat8 is
+        if offset < spanLength(text) then
+            return text[offset];
+        end if;
+        return 0;
+    end;
+
+    -- What reading a string or a quoted name gives: the place after it
+    -- and whether it was closed.
+    record Closing: Free is
+        place: Place;
+        closed: Bool;
+    end;
+
+    -- Reads a string or a quoted name whose opening mark stands at the
+    -- place.  The mark doubled stands for itself.  The bytes between the
+    -- marks go to out.
+    generic [T: Region, B: Region]
+    function readQuoted(text: Span[Nat8, T], opening: Place, mark: Nat8, out: &![Buffer[Nat8], B]): Closing is
+        let total: Index := spanLength(text);
+        var place: Place := stepped(text, opening, 1);
+        while place.offset < total do
+            let byte: Nat8 := text[place.offset];
+            if byte = mark then
+                if byteAt(text, place.offset + 1) = mark then
+                    insertBack(&~out, mark);
+                    place := stepped(text, place, 2);
+                else
+                    place := stepped(text, place, 1);
+                    return Closing(place => place, closed => true);
+                end if;
+            else
+                insertBack(&~out, byte);
+                place := stepped(text, place, 1);
+            end if;
+        end while;
+        return Closing(place => place, closed => false);
+    end;
+
+    generic [R: Region]
+    function pushToken(q: &![Query, R], kind: Index, line: Index, column: Index, text: Index, number: Index): Unit is
+        insertBack(tokensMut(&~q), kind);
+        insertBack(tokensMut(&~q), line);
+        insertBack(tokensMut(&~q), column);
+        insertBack(tokensMut(&~q), text);
+        insertBack(tokensMut(&~q), number);
+        return nil;
+    end;
+
+    -- Whether two bytes are one of the signs of two bytes.
+    function isDoubleSign(first: Nat8, second: Nat8): Bool is
+        if (first = '|') and (second = '|') then
+            return true;
+        else if (first = '=') and (second = '=') then
+            return true;
+        else if (first = '!') and (second = '=') then
+            return true;
+        else if (first = '<') and ((second = '>') or (second = '=') or (second = '<')) then
+            return true;
+        else if (first = '>') and ((second = '=') or (second = '>')) then
+            return true;
+        end if;
+        return false;
+    end;
+
+    function isSingleSign(byte: Nat8): Bool is
+        let signs: Span[Nat8, Static] := "(),.;*+-/%=<>&|~";
+        var i: Index := 0;
+        while i < spanLength(signs) do
+            if signs[i] = byte then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- Reads the tokens of a text.  The last token is the end of the text.
+    generic [R: Region, T: Region]
+    function readTokens(q: &![Query, R], text: Span[Nat8, T]): Unit is
+        let total: Index := spanLength(text);
+        var place: Place := Place(offset => 0, line => 1, column => 1);
+        var parameters: Index := 0;
+        while (place.offset < total) and (not hasFailed(&q)) do
+            let byte: Nat8 := text[place.offset];
+            let ahead: Nat8 := byteAt(text, place.offset + 1);
+            let line: Index := place.line;
+            let column: Index := place.column;
+            let start: Index := place.offset;
+            if (byte = ' ') or (byte = 9) or (byte = 10) or (byte = 13) then
+                place := stepped(text, place, 1);
+            else if (byte = '-') and (ahead = '-') then
+                while (place.offset < total) and (text[place.offset] /= 10) do
+                    place := stepped(text, place, 1);
+                end while;
+            else if (byte = '/') and (ahead = '*') then
+                place := stepped(text, place, 2);
+                while (place.offset < total) and (not ((text[place.offset] = '*') and (byteAt(text, place.offset + 1) = '/'))) do
+                    place := stepped(text, place, 1);
+                end while;
+                if place.offset >= total then
+                    refuse(&~q, 8002, line, column);
+                end if;
+                place := stepped(text, place, 2);
+            else if ((byte = 'x') or (byte = 'X')) and (ahead = 39) then
+                var digits: Buffer[Nat8] := allocateEmpty();
+                let after: Place := stepped(text, place, 1);
+                let closing: Closing := readQuoted(text, after, 39, &!digits);
+                place := closing.place;
+                if not closing.closed then
+                    refuse(&~q, 8001, line, column);
+                    sayOn(&~q, "a blob literal is not closed");
+                else
+                    let size: Index := bufferLength(&digits);
+                    var good: Bool := (size % 2) = 0;
+                    var i: Index := 0;
+                    while good and (i < size) do
+                        good := isHex(nth(&digits, i));
+                        i := i + 1;
+                    end while;
+                    if good then
+                        let id: Index := addText(&~q, wholeSpan(&digits));
+                        pushToken(&~q, t_blob, line, column, id, 0);
+                    else
+                        refuse(&~q, 8003, line, column);
+                    end if;
+                end if;
+                destroyFree(digits);
+            else if isStart(byte) then
+                while (place.offset < total) and isPart(text[place.offset]) do
+                    place := stepped(text, place, 1);
+                end while;
+                let id: Index := addText(&~q, substring(text, start, place.offset));
+                pushToken(&~q, t_word, line, column, id, 0);
+            else if isDigit(byte) or ((byte = '.') and isDigit(ahead)) then
+                var real: Bool := false;
+                if (byte = '0') and ((ahead = 'x') or (ahead = 'X')) then
+                    place := stepped(text, place, 2);
+                    while (place.offset < total) and isHex(text[place.offset]) do
+                        place := stepped(text, place, 1);
+                    end while;
+                else
+                    while (place.offset < total) and isDigit(text[place.offset]) do
+                        place := stepped(text, place, 1);
+                    end while;
+                    if byteAt(text, place.offset) = '.' then
+                        real := true;
+                        place := stepped(text, place, 1);
+                        while (place.offset < total) and isDigit(text[place.offset]) do
+                            place := stepped(text, place, 1);
+                        end while;
+                    end if;
+                    if (byteAt(text, place.offset) = 'e') or (byteAt(text, place.offset) = 'E') then
+                        real := true;
+                        place := stepped(text, place, 1);
+                        if (byteAt(text, place.offset) = '+') or (byteAt(text, place.offset) = '-') then
+                            place := stepped(text, place, 1);
+                        end if;
+                        while (place.offset < total) and isDigit(text[place.offset]) do
+                            place := stepped(text, place, 1);
+                        end while;
+                    end if;
+                end if;
+                if isStart(byteAt(text, place.offset)) then
+                    refuse(&~q, 8004, line, column);
+                else
+                    let id: Index := addText(&~q, substring(text, start, place.offset));
+                    if real then
+                        pushToken(&~q, t_real, line, column, id, 0);
+                    else
+                        pushToken(&~q, t_int, line, column, id, 0);
+                    end if;
+                end if;
+            else if (byte = 39) or (byte = 34) then
+                var content: Buffer[Nat8] := allocateEmpty();
+                let closing: Closing := readQuoted(text, place, byte, &!content);
+                place := closing.place;
+                if not closing.closed then
+                    refuse(&~q, 8001, line, column);
+                    if byte = 39 then
+                        sayOn(&~q, "a string is not closed");
+                    else
+                        sayOn(&~q, "a quoted name is not closed");
+                    end if;
+                else
+                    let id: Index := addText(&~q, wholeSpan(&content));
+                    if byte = 39 then
+                        pushToken(&~q, t_string, line, column, id, 0);
+                    else
+                        pushToken(&~q, t_quoted, line, column, id, 0);
+                    end if;
+                end if;
+                destroyFree(content);
+            else if (byte = 96) or (byte = '[') then
+                refuse(&~q, 8005, line, column);
+            else if byte = '?' then
+                place := stepped(text, place, 1);
+                if isDigit(byteAt(text, place.offset)) then
+                    refuse(&~q, 8006, line, column);
+                else
+                    parameters := parameters + 1;
+                    let id: Index := addText(&~q, "?");
+                    pushToken(&~q, t_param, line, column, id, parameters);
+                end if;
+            else if (byte = ':') or (byte = '@') or (byte = '$') then
+                refuse(&~q, 8007, line, column);
+            else if isDoubleSign(byte, ahead) then
+                place := stepped(text, place, 2);
+                let id: Index := addText(&~q, substring(text, start, place.offset));
+                pushToken(&~q, t_op, line, column, id, 0);
+            else if isSingleSign(byte) then
+                place := stepped(text, place, 1);
+                let id: Index := addText(&~q, substring(text, start, place.offset));
+                pushToken(&~q, t_op, line, column, id, 0);
+            else
+                refuse(&~q, 8008, line, column);
+                sayOn(&~q, "the character ");
+                sayCharacter(&~q, byte);
+                sayOn(&~q, " is not SQL this compiler reads");
+            end if;
+        end while;
+        let last: Index := addText(&~q, "");
+        pushToken(&~q, t_eof, place.line, place.column, last, 0);
+        q->parameters := parameters;
+        return nil;
+    end;
+
+    ---
+    --- Reading the tokens
+    ---
+
+    generic [R: Region]
+    function lastToken(q: &[Query, R]): Index is
+        return (bufferLength(tokensOf(q)) / token_width) - 1;
+    end;
+
+    -- The token that is read next; the end of the text after a fault.
+    generic [R: Region]
+    function current(q: &[Query, R]): Index is
+        let last: Index := lastToken(q);
+        if hasFailed(q) or (q->cursor > last) then
+            return last;
+        end if;
+        return q->cursor;
+    end;
+
+    -- The token a number of tokens after the next one.
+    generic [R: Region]
+    function tokenAhead(q: &[Query, R], count: Index): Index is
+        let last: Index := lastToken(q);
+        let here: Index := current(q);
+        if (here + count) > last then
+            return last;
+        end if;
+        return here + count;
+    end;
+
+    generic [R: Region]
+    function tokenEntry(q: &[Query, R], token: Index, entry: Index): Index is
+        return nth(tokensOf(q), (token * token_width) + entry);
+    end;
+
+    generic [R: Region]
+    function tokenKind(q: &[Query, R], token: Index): Index is
+        return tokenEntry(q, token, 0);
+    end;
+
+    generic [R: Region]
+    function tokenText(q: &[Query, R], token: Index): Index is
+        return tokenEntry(q, token, 3);
+    end;
+
+    -- Keeps a fault at the place of a token.
+    generic [R: Region]
+    function refuseToken(q: &![Query, R], code: Index, token: Index): Unit is
+        let line: Index := tokenEntry(&q, token, 1);
+        let column: Index := tokenEntry(&q, token, 2);
+        refuse(&~q, code, line, column);
+        return nil;
+    end;
+
+    -- What is not accepted in the SQL that is checked.
+    generic [R: Region]
+    function notAccepted(q: &![Query, R], token: Index, what: Span[Nat8, Static]): Unit is
+        refuseToken(&~q, 8012, token);
+        sayOn(&~q, what);
+        sayOn(&~q, " is not accepted in the SQL the compiler checks");
+        return nil;
+    end;
+
+    generic [R: Region]
+    function notAcceptedHere(q: &![Query, R], what: Span[Nat8, Static]): Unit is
+        let token: Index := current(&q);
+        notAccepted(&~q, token, what);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function isKeyword(q: &[Query, R], token: Index, word: Span[Nat8, Static]): Bool is
+        if tokenKind(q, token) /= t_word then
+            return false;
+        end if;
+        return sameWord(textOf(q, tokenText(q, token)), word);
+    end;
+
+    generic [R: Region]
+    function atKeyword(q: &[Query, R], word: Span[Nat8, Static]): Bool is
+        return isKeyword(q, current(q), word);
+    end;
+
+    generic [R: Region]
+    function keywordAhead(q: &[Query, R], count: Index, word: Span[Nat8, Static]): Bool is
+        return isKeyword(q, tokenAhead(q, count), word);
+    end;
+
+    generic [R: Region]
+    function isSign(q: &[Query, R], token: Index, sign: Span[Nat8, Static]): Bool is
+        if tokenKind(q, token) /= t_op then
+            return false;
+        end if;
+        let text: Span[Nat8, R] := textOf(q, tokenText(q, token));
+        let size: Index := spanLength(sign);
+        if spanLength(text) /= size then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < size do
+            if text[i] /= sign[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [R: Region]
+    function atSign(q: &[Query, R], sign: Span[Nat8, Static]): Bool is
+        return isSign(q, current(q), sign);
+    end;
+
+    -- Takes the next token and answers it.  The end of the text is not
+    -- gone past.
+    generic [R: Region]
+    function advance(q: &![Query, R]): Index is
+        let token: Index := current(&q);
+        if (not hasFailed(&q)) and (token < lastToken(&q)) then
+            q->cursor := token + 1;
+        end if;
+        return token;
+    end;
+
+    generic [R: Region]
+    function acceptKeyword(q: &![Query, R], word: Span[Nat8, Static]): Bool is
+        if atKeyword(&q, word) then
+            ignore(advance(&~q));
+            return true;
+        end if;
+        return false;
+    end;
+
+    generic [R: Region]
+    function expectKeyword(q: &![Query, R], word: Span[Nat8, Static]): Unit is
+        if not acceptKeyword(&~q, word) then
+            let token: Index := current(&q);
+            refuseToken(&~q, 8009, token);
+            sayOn(&~q, "expected ");
+            sayOn(&~q, word);
+            sayOn(&~q, ", found ");
+            sayToken(&~q, token);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function acceptSign(q: &![Query, R], sign: Span[Nat8, Static]): Bool is
+        if atSign(&q, sign) then
+            ignore(advance(&~q));
+            return true;
+        end if;
+        return false;
+    end;
+
+    generic [R: Region]
+    function expectSign(q: &![Query, R], sign: Span[Nat8, Static]): Unit is
+        if not acceptSign(&~q, sign) then
+            let token: Index := current(&q);
+            refuseToken(&~q, 8010, token);
+            sayOn(&~q, "expected ");
+            sayOn(&~q, sign);
+            sayOn(&~q, ", found ");
+            sayToken(&~q, token);
+        end if;
+        return nil;
+    end;
+
+    -- Whether a token can be a name: a word that is not reserved, or a
+    -- quoted name.
+    generic [R: Region]
+    function isName(q: &[Query, R], token: Index): Bool is
+        let kind: Index := tokenKind(q, token);
+        if kind = t_quoted then
+            return true;
+        end if;
+        if kind = t_word then
+            return not isReserved(textOf(q, tokenText(q, token)));
+        end if;
+        return false;
+    end;
+
+    -- Takes a name and answers its token; the fault 8011 when the next
+    -- token is none.
+    generic [R: Region]
+    function expectName(q: &![Query, R], what: Span[Nat8, Static]): Index is
+        let token: Index := current(&q);
+        if isName(&q, token) then
+            ignore(advance(&~q));
+            return token;
+        end if;
+        refuseToken(&~q, 8011, token);
+        sayOn(&~q, "expected ");
+        sayOn(&~q, what);
+        sayOn(&~q, ", found ");
+        sayToken(&~q, token);
+        return token;
+    end;
+
+    -- One level deeper into nested values, and back.
+    generic [R: Region]
+    function descend(q: &![Query, R], token: Index): Unit is
+        q->depth := q->depth + 1;
+        if q->depth > deepest then
+            notAccepted(&~q, token, "a value nested deeper than 200");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function ascend(q: &![Query, R]): Unit is
+        if q->depth > 0 then
+            q->depth := q->depth - 1;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Values
+    ---
+
+    -- A node at the place of a token.
+    generic [R: Region]
+    function nodeAtToken(q: &![Query, R], kind: Index, token: Index): Index is
+        let line: Index := tokenEntry(&q, token, 1);
+        let column: Index := tokenEntry(&q, token, 2);
+        return makeNode(&~q, kind, line, column);
+    end;
+
+    -- Notes how deep the values below a node are nested, from up to
+    -- three of them, and refuses a node that is nested too deep.
+    generic [R: Region]
+    function deepen(q: &![Query, R], node: Index, first: Index, second: Index, third: Index): Unit is
+        var deep: Index := nodeEntry(&q, first, f_deep);
+        if nodeEntry(&q, second, f_deep) > deep then
+            deep := nodeEntry(&q, second, f_deep);
+        end if;
+        if nodeEntry(&q, third, f_deep) > deep then
+            deep := nodeEntry(&q, third, f_deep);
+        end if;
+        if nodeEntry(&q, node, f_deep) > deep then
+            deep := nodeEntry(&q, node, f_deep) - 1;
+        end if;
+        setEntry(&~q, node, f_deep, deep + 1);
+        if deep >= deepest then
+            refuseNode(&~q, 8012, node);
+            sayOn(&~q, "a value nested deeper than 200 is not accepted in the SQL the compiler checks");
+        end if;
+        return nil;
+    end;
+
+    -- A node over one, two or three values, at the place of a token.
+    generic [R: Region]
+    function valueNode(q: &![Query, R], kind: Index, token: Index, first: Index, second: Index, third: Index): Index is
+        let node: Index := nodeAtToken(&~q, kind, token);
+        setEntry(&~q, node, f_x, first);
+        setEntry(&~q, node, f_y, second);
+        setEntry(&~q, node, f_z, third);
+        deepen(&~q, node, first, second, third);
+        return node;
+    end;
+
+    -- Links a node behind the last one of a list and answers the first
+    -- node of the list.
+    generic [R: Region]
+    function linked(q: &![Query, R], first: Index, last: Index, node: Index): Index is
+        if first = 0 then
+            return node;
+        end if;
+        setEntry(&~q, last, f_next, node);
+        return first;
+    end;
+
+    generic [R: Region]
+    function parseExpr(q: &![Query, R]): Index is
+        var left: Index := parseAnd(&~q);
+        while atKeyword(&q, "OR") do
+            let sign: Index := advance(&~q);
+            let right: Index := parseAnd(&~q);
+            left := valueNode(&~q, e_logic, sign, left, right, 0);
+            let written: Index := tokenText(&q, sign);
+            setEntry(&~q, left, f_two, written);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseAnd(q: &![Query, R]): Index is
+        var left: Index := parseNot(&~q);
+        while atKeyword(&q, "AND") do
+            let sign: Index := advance(&~q);
+            let right: Index := parseNot(&~q);
+            left := valueNode(&~q, e_logic, sign, left, right, 0);
+            let written: Index := tokenText(&q, sign);
+            setEntry(&~q, left, f_two, written);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseNot(q: &![Query, R]): Index is
+        if atKeyword(&q, "NOT") then
+            let sign: Index := advance(&~q);
+            descend(&~q, sign);
+            let inner: Index := parseNot(&~q);
+            ascend(&~q);
+            return valueNode(&~q, e_not, sign, inner, 0, 0);
+        end if;
+        return parseEquality(&~q);
+    end;
+
+    -- Whether the next token is not and the one after it is a word.
+    generic [R: Region]
+    function notBefore(q: &[Query, R], word: Span[Nat8, Static]): Bool is
+        return atKeyword(q, "NOT") and keywordAhead(q, 1, word);
+    end;
+
+    generic [R: Region]
+    function parseEquality(q: &![Query, R]): Index is
+        var left: Index := parseComparison(&~q);
+        var going: Bool := true;
+        while going do
+            let t: Index := current(&q);
+            if atSign(&q, "=") or atSign(&q, "==") then
+                ignore(advance(&~q));
+                let right: Index := parseComparison(&~q);
+                left := valueNode(&~q, e_compare, t, left, right, 0);
+                setEntry(&~q, left, f_two, 1);
+            else if atSign(&q, "!=") or atSign(&q, "<>") then
+                ignore(advance(&~q));
+                let right: Index := parseComparison(&~q);
+                left := valueNode(&~q, e_compare, t, left, right, 0);
+                setEntry(&~q, left, f_two, 2);
+            else if atKeyword(&q, "IS") then
+                ignore(advance(&~q));
+                ignore(acceptKeyword(&~q, "NOT"));
+                if acceptKeyword(&~q, "NULL") then
+                    left := valueNode(&~q, e_null_test, t, left, 0, 0);
+                else
+                    let right: Index := parseComparison(&~q);
+                    left := valueNode(&~q, e_is, t, left, right, 0);
+                end if;
+            else if atKeyword(&q, "ISNULL") then
+                ignore(advance(&~q));
+                left := valueNode(&~q, e_null_test, t, left, 0, 0);
+            else if atKeyword(&q, "NOTNULL") or notBefore(&q, "NULL") then
+                if atKeyword(&q, "NOT") then
+                    ignore(advance(&~q));
+                end if;
+                ignore(advance(&~q));
+                left := valueNode(&~q, e_null_test, t, left, 0, 0);
+            else if atKeyword(&q, "IN") or notBefore(&q, "IN") then
+                ignore(acceptKeyword(&~q, "NOT"));
+                ignore(advance(&~q));
+                expectSign(&~q, "(");
+                if atKeyword(&q, "SELECT") then
+                    notAcceptedHere(&~q, "a subquery");
+                end if;
+                let first: Index := parseExpr(&~q);
+                var last: Index := first;
+                var deep: Index := first;
+                while acceptSign(&~q, ",") do
+                    let item: Index := parseExpr(&~q);
+                    setEntry(&~q, last, f_next, item);
+                    last := item;
+                    if nodeEntry(&q, item, f_deep) > nodeEntry(&q, deep, f_deep) then
+                        deep := item;
+                    end if;
+                end while;
+                expectSign(&~q, ")");
+                let node: Index := nodeAtToken(&~q, e_in, t);
+                setEntry(&~q, node, f_x, left);
+                setEntry(&~q, node, f_y, first);
+                deepen(&~q, node, left, deep, 0);
+                left := node;
+            else if atKeyword(&q, "LIKE") or atKeyword(&q, "GLOB") or notBefore(&q, "LIKE") or notBefore(&q, "GLOB") then
+                ignore(acceptKeyword(&~q, "NOT"));
+                let word: Index := advance(&~q);
+                let right: Index := parseComparison(&~q);
+                if atKeyword(&q, "ESCAPE") then
+                    notAcceptedHere(&~q, "ESCAPE");
+                end if;
+                left := valueNode(&~q, e_like, t, left, right, 0);
+                let written: Index := tokenText(&q, word);
+                setEntry(&~q, left, f_two, written);
+            else if atKeyword(&q, "BETWEEN") or notBefore(&q, "BETWEEN") then
+                ignore(acceptKeyword(&~q, "NOT"));
+                ignore(advance(&~q));
+                let low: Index := parseComparison(&~q);
+                expectKeyword(&~q, "AND");
+                let high: Index := parseComparison(&~q);
+                left := valueNode(&~q, e_between, t, left, low, high);
+            else
+                going := false;
+            end if;
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseComparison(q: &![Query, R]): Index is
+        var left: Index := parseAdditive(&~q);
+        var going: Bool := true;
+        while going do
+            let t: Index := current(&q);
+            if atSign(&q, "<") or atSign(&q, "<=") or atSign(&q, ">") or atSign(&q, ">=") then
+                var sign: Index := 6;
+                if atSign(&q, "<") then
+                    sign := 3;
+                else if atSign(&q, "<=") then
+                    sign := 4;
+                else if atSign(&q, ">") then
+                    sign := 5;
+                end if;
+                ignore(advance(&~q));
+                let right: Index := parseAdditive(&~q);
+                left := valueNode(&~q, e_compare, t, left, right, 0);
+                setEntry(&~q, left, f_two, sign);
+            else if atSign(&q, "<<") or atSign(&q, ">>") or atSign(&q, "&") or atSign(&q, "|") then
+                notAccepted(&~q, t, "a bit operator");
+                going := false;
+            else
+                going := false;
+            end if;
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseAdditive(q: &![Query, R]): Index is
+        var left: Index := parseMultiplicative(&~q);
+        while atSign(&q, "+") or atSign(&q, "-") do
+            let t: Index := advance(&~q);
+            let right: Index := parseMultiplicative(&~q);
+            left := valueNode(&~q, e_arith, t, left, right, 0);
+            let written: Index := tokenText(&q, t);
+            setEntry(&~q, left, f_two, written);
+        end while;
+        return left;
+    end;
+
+    -- The third number of a node of arithmetic is 1 for the remainder.
+    generic [R: Region]
+    function parseMultiplicative(q: &![Query, R]): Index is
+        var left: Index := parseConcat(&~q);
+        while atSign(&q, "*") or atSign(&q, "/") or atSign(&q, "%") do
+            let remainder: Bool := atSign(&q, "%");
+            let t: Index := advance(&~q);
+            let right: Index := parseConcat(&~q);
+            left := valueNode(&~q, e_arith, t, left, right, 0);
+            let written: Index := tokenText(&q, t);
+            setEntry(&~q, left, f_two, written);
+            if remainder then
+                setEntry(&~q, left, f_z, 1);
+            end if;
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseConcat(q: &![Query, R]): Index is
+        var left: Index := parseUnary(&~q);
+        while atSign(&q, "||") do
+            let t: Index := advance(&~q);
+            let right: Index := parseUnary(&~q);
+            left := valueNode(&~q, e_concat, t, left, right, 0);
+        end while;
+        return left;
+    end;
+
+    generic [R: Region]
+    function parseUnary(q: &![Query, R]): Index is
+        let t: Index := current(&q);
+        if atSign(&q, "-") then
+            ignore(advance(&~q));
+            descend(&~q, t);
+            let inner: Index := parseUnary(&~q);
+            ascend(&~q);
+            return valueNode(&~q, e_neg, t, inner, 0, 0);
+        else if atSign(&q, "+") then
+            ignore(advance(&~q));
+            descend(&~q, t);
+            let inner: Index := parseUnary(&~q);
+            ascend(&~q);
+            let once: Index := valueNode(&~q, e_neg, t, inner, 0, 0);
+            return valueNode(&~q, e_neg, t, once, 0, 0);
+        else if atSign(&q, "~") then
+            notAccepted(&~q, t, "a bit operator");
+            return 0;
+        end if;
+        return parsePrimary(&~q);
+    end;
+
+    generic [R: Region]
+    function parsePrimary(q: &![Query, R]): Index is
+        let t: Index := current(&q);
+        let kind: Index := tokenKind(&q, t);
+        if kind = t_int then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_int, t);
+        else if kind = t_real then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_real, t);
+        else if kind = t_string then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_str, t);
+        else if kind = t_blob then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_blob, t);
+        else if kind = t_param then
+            ignore(advance(&~q));
+            let node: Index := nodeAtToken(&~q, e_param, t);
+            let number: Index := tokenEntry(&q, t, 4);
+            setEntry(&~q, node, f_x, number);
+            return node;
+        else if isSign(&q, t, "(") then
+            ignore(advance(&~q));
+            if atKeyword(&q, "SELECT") then
+                notAcceptedHere(&~q, "a subquery");
+            end if;
+            descend(&~q, t);
+            let inner: Index := parseExpr(&~q);
+            ascend(&~q);
+            expectSign(&~q, ")");
+            return inner;
+        else if isKeyword(&q, t, "NULL") then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_null, t);
+        else if isKeyword(&q, t, "TRUE") or isKeyword(&q, t, "FALSE") then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_bool, t);
+        else if isKeyword(&q, t, "CASE") or isKeyword(&q, t, "CAST") or isKeyword(&q, t, "EXISTS") or isKeyword(&q, t, "SELECT")
+            or isKeyword(&q, t, "RAISE") then
+            refuseToken(&~q, 8012, t);
+            let word: Index := tokenText(&q, t);
+            sayUpper(&~q, word);
+            sayOn(&~q, " is not accepted in the SQL the compiler checks");
+            return 0;
+        end if;
+        let name: Index := expectName(&~q, "a column, a value or a function");
+        if hasFailed(&q) then
+            return 0;
+        end if;
+        if acceptSign(&~q, "(") then
+            if atSign(&q, "*") then
+                ignore(advance(&~q));
+                expectSign(&~q, ")");
+                if not sameWord(textOf(&q, tokenText(&q, name)), "count") then
+                    refuseToken(&~q, 8013, name);
+                    let named: Index := tokenText(&q, name);
+                    sayTextOf(&~q, named);
+                    sayOn(&~q, "(*): only count takes *");
+                end if;
+                return nodeAtToken(&~q, e_count_star, name);
+            end if;
+            let distinct: Bool := acceptKeyword(&~q, "DISTINCT");
+            var first: Index := 0;
+            var last: Index := 0;
+            var deep: Index := 0;
+            var count: Index := 0;
+            if not atSign(&q, ")") then
+                first := parseExpr(&~q);
+                last := first;
+                deep := first;
+                count := 1;
+                while acceptSign(&~q, ",") do
+                    let item: Index := parseExpr(&~q);
+                    setEntry(&~q, last, f_next, item);
+                    last := item;
+                    count := count + 1;
+                    if nodeEntry(&q, item, f_deep) > nodeEntry(&q, deep, f_deep) then
+                        deep := item;
+                    end if;
+                end while;
+            end if;
+            expectSign(&~q, ")");
+            if atKeyword(&q, "FILTER") or atKeyword(&q, "OVER") then
+                notAcceptedHere(&~q, "a window or filter clause");
+            end if;
+            let call: Index := nodeAtToken(&~q, e_call, name);
+            let called: Index := tokenText(&q, name);
+            setEntry(&~q, call, f_two, called);
+            setEntry(&~q, call, f_x, first);
+            setEntry(&~q, call, f_y, flagOf(distinct));
+            setEntry(&~q, call, f_z, count);
+            deepen(&~q, call, deep, 0, 0);
+            return call;
+        else if atSign(&q, ".") then
+            ignore(advance(&~q));
+            let column: Index := expectName(&~q, "a column name after the dot");
+            let node: Index := nodeAtToken(&~q, e_col, name);
+            let qualifier: Index := tokenText(&q, name);
+            let named: Index := tokenText(&q, column);
+            setEntry(&~q, node, f_x, 1);
+            setEntry(&~q, node, f_one, qualifier);
+            setEntry(&~q, node, f_two, named);
+            return node;
+        end if;
+        let node: Index := nodeAtToken(&~q, e_col, name);
+        let named: Index := tokenText(&q, name);
+        setEntry(&~q, node, f_two, named);
+        return node;
+    end;
+
+    ---
+    --- Statements
+    ---
+
+    -- A statement as it was read.  What its entries hold depends on its
+    -- kind; the readers below say it.
+    record Statement: Free is
+        kind: Index;
+        name: Index;
+        line: Index;
+        column: Index;
+        list: Index;
+        source: Index;
+        joins: Index;
+        condition: Index;
+        group: Index;
+        having: Index;
+        order: Index;
+        limit: Index;
+        returning: Index;
+        flag: Bool;
+        strict: Bool;
+        rowless: Bool;
+        other: Index;
+        second: Index;
+        other_line: Index;
+        other_column: Index;
+    end;
+
+    function noStatement(): Statement is
+        return Statement(kind => s_none, name => 0, line => 0, column => 0, list => 0, source => 0, joins => 0, condition => 0,
+            group => 0, having => 0, order => 0, limit => 0, returning => 0, flag => false, strict => false, rowless => false,
+            other => 0, second => 0, other_line => 0, other_column => 0);
+    end;
+
+    -- The columns of a result: a star, the star of a table, or a value
+    -- with or without a name.  A value has its node as its first number,
+    -- whether it has a name as its second and the name as its first
+    -- text.
+    generic [R: Region]
+    function parseResultColumn(q: &![Query, R]): Index is
+        let t: Index := current(&q);
+        if atSign(&q, "*") then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, n_star, t);
+        end if;
+        if isName(&q, t) and isSign(&q, tokenAhead(&q, 1), ".") and isSign(&q, tokenAhead(&q, 2), "*") then
+            let table: Index := expectName(&~q, "a table");
+            ignore(advance(&~q));
+            ignore(advance(&~q));
+            let node: Index := nodeAtToken(&~q, n_table_star, table);
+            let named: Index := tokenText(&q, table);
+            setEntry(&~q, node, f_two, named);
+            return node;
+        end if;
+        let value: Index := parseExpr(&~q);
+        let node: Index := nodeAtToken(&~q, n_result, t);
+        setEntry(&~q, node, f_x, value);
+        if acceptKeyword(&~q, "AS") then
+            let alias: Index := expectName(&~q, "a name after AS");
+            let named: Index := tokenText(&q, alias);
+            setEntry(&~q, node, f_y, 1);
+            setEntry(&~q, node, f_one, named);
+        else
+            let next: Index := current(&q);
+            if isName(&q, next) then
+                refuseToken(&~q, 8014, next);
+            end if;
+        end if;
+        return node;
+    end;
+
+    generic [R: Region]
+    function parseResultColumns(q: &![Query, R]): Index is
+        let first: Index := parseResultColumn(&~q);
+        var last: Index := first;
+        while acceptSign(&~q, ",") do
+            let item: Index := parseResultColumn(&~q);
+            setEntry(&~q, last, f_next, item);
+            last := item;
+        end while;
+        return first;
+    end;
+
+    -- A table in from: its name as its second text, whether it has an
+    -- alias as its second number and the alias as its first text.  As a
+    -- join its first number says whether it is an outer one and its
+    -- third is the condition.
+    generic [R: Region]
+    function parseSource(q: &![Query, R]): Index is
+        if atSign(&q, "(") then
+            notAcceptedHere(&~q, "a subquery in FROM");
+        end if;
+        let table: Index := expectName(&~q, "a table");
+        if atSign(&q, "(") then
+            notAcceptedHere(&~q, "a table-valued function");
+        else if atSign(&q, ".") then
+            notAcceptedHere(&~q, "a schema name");
+        end if;
+        let node: Index := nodeAtToken(&~q, n_source, table);
+        let named: Index := tokenText(&q, table);
+        setEntry(&~q, node, f_two, named);
+        if acceptKeyword(&~q, "AS") then
+            let alias: Index := expectName(&~q, "an alias after AS");
+            let called: Index := tokenText(&q, alias);
+            setEntry(&~q, node, f_y, 1);
+            setEntry(&~q, node, f_one, called);
+        else
+            let next: Index := current(&q);
+            let kind: Index := tokenKind(&q, next);
+            var taken: Bool := kind = t_quoted;
+            if kind = t_word then
+                taken := (not isClauseWord(textOf(&q, tokenText(&q, next)))) and (not isReserved(textOf(&q, tokenText(&q, next))));
+            end if;
+            if taken then
+                let alias: Index := advance(&~q);
+                let called: Index := tokenText(&q, alias);
+                setEntry(&~q, node, f_y, 1);
+                setEntry(&~q, node, f_one, called);
+            end if;
+        end if;
+        if atKeyword(&q, "INDEXED") or notBefore(&q, "INDEXED") then
+            notAcceptedHere(&~q, "INDEXED BY");
+        end if;
+        return node;
+    end;
+
+    -- A list of values with commas between them; the first one.
+    generic [R: Region]
+    function parseValues(q: &![Query, R]): Index is
+        let first: Index := parseExpr(&~q);
+        var last: Index := first;
+        while acceptSign(&~q, ",") do
+            let item: Index := parseExpr(&~q);
+            setEntry(&~q, last, f_next, item);
+            last := item;
+        end while;
+        return first;
+    end;
+
+    -- A select: list its columns, source its first table, joins the
+    -- tables after it.  limit holds the offset before the limit.
+    generic [R: Region]
+    function parseSelect(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_select;
+        expectKeyword(&~q, "SELECT");
+        if atKeyword(&q, "DISTINCT") or atKeyword(&q, "ALL") then
+            ignore(advance(&~q));
+        end if;
+        made.list := parseResultColumns(&~q);
+        if acceptKeyword(&~q, "FROM") then
+            made.source := parseSource(&~q);
+            var last: Index := 0;
+            var going: Bool := true;
+            while going do
+                var join: Index := 0;
+                if acceptSign(&~q, ",") then
+                    join := parseSource(&~q);
+                else if atKeyword(&q, "NATURAL") or atKeyword(&q, "RIGHT") or atKeyword(&q, "FULL") then
+                    let join_token: Index := current(&q);
+                    refuseToken(&~q, 8012, join_token);
+                    let join_word: Index := tokenText(&q, join_token);
+                    sayUpper(&~q, join_word);
+                    sayOn(&~q, " JOIN is not accepted in the SQL the compiler checks");
+                    going := false;
+                else if atKeyword(&q, "CROSS") then
+                    ignore(advance(&~q));
+                    expectKeyword(&~q, "JOIN");
+                    join := parseSource(&~q);
+                else if atKeyword(&q, "JOIN") or atKeyword(&q, "INNER") or atKeyword(&q, "LEFT") then
+                    let outer: Bool := atKeyword(&q, "LEFT");
+                    if atKeyword(&q, "INNER") or atKeyword(&q, "LEFT") then
+                        ignore(advance(&~q));
+                    end if;
+                    if outer then
+                        ignore(acceptKeyword(&~q, "OUTER"));
+                    end if;
+                    expectKeyword(&~q, "JOIN");
+                    join := parseSource(&~q);
+                    if atKeyword(&q, "USING") then
+                        notAcceptedHere(&~q, "USING");
+                    end if;
+                    expectKeyword(&~q, "ON");
+                    let condition: Index := parseExpr(&~q);
+                    setEntry(&~q, join, f_x, flagOf(outer));
+                    setEntry(&~q, join, f_z, condition);
+                else
+                    going := false;
+                end if;
+                if join /= 0 then
+                    made.joins := linked(&~q, made.joins, last, join);
+                    last := join;
+                end if;
+            end while;
+        end if;
+        if acceptKeyword(&~q, "WHERE") then
+            made.condition := parseExpr(&~q);
+        end if;
+        if acceptKeyword(&~q, "GROUP") then
+            expectKeyword(&~q, "BY");
+            made.group := parseValues(&~q);
+            if acceptKeyword(&~q, "HAVING") then
+                made.having := parseExpr(&~q);
+            end if;
+        end if;
+        if atKeyword(&q, "WINDOW") then
+            notAcceptedHere(&~q, "WINDOW");
+        else if atKeyword(&q, "UNION") or atKeyword(&q, "EXCEPT") or atKeyword(&q, "INTERSECT") then
+            notAcceptedHere(&~q, "a compound SELECT");
+        end if;
+        if acceptKeyword(&~q, "ORDER") then
+            expectKeyword(&~q, "BY");
+            var last: Index := 0;
+            var going: Bool := true;
+            while going do
+                let item: Index := parseExpr(&~q);
+                if atKeyword(&q, "COLLATE") then
+                    notAcceptedHere(&~q, "COLLATE in ORDER BY");
+                end if;
+                if not acceptKeyword(&~q, "ASC") then
+                    ignore(acceptKeyword(&~q, "DESC"));
+                end if;
+                if atKeyword(&q, "NULLS") then
+                    notAcceptedHere(&~q, "NULLS FIRST or LAST");
+                end if;
+                made.order := linked(&~q, made.order, last, item);
+                last := item;
+                going := acceptSign(&~q, ",");
+            end while;
+        end if;
+        if acceptKeyword(&~q, "LIMIT") then
+            made.limit := parseExpr(&~q);
+            var second: Bool := acceptKeyword(&~q, "OFFSET");
+            if not second then
+                second := acceptSign(&~q, ",");
+            end if;
+            if second then
+                let offset: Index := parseExpr(&~q);
+                setEntry(&~q, offset, f_next, made.limit);
+                made.limit := offset;
+            end if;
+        end if;
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseReturning(q: &![Query, R]): Index is
+        if acceptKeyword(&~q, "RETURNING") then
+            return parseResultColumns(&~q);
+        end if;
+        return 0;
+    end;
+
+    -- Names in brackets, each a node with the name as its second text;
+    -- the first one.
+    generic [R: Region]
+    function parseNameList(q: &![Query, R], what: Span[Nat8, Static]): Index is
+        expectSign(&~q, "(");
+        var first: Index := 0;
+        var last: Index := 0;
+        var going: Bool := true;
+        while going do
+            let name: Index := expectName(&~q, what);
+            if atKeyword(&q, "COLLATE") then
+                ignore(advance(&~q));
+                ignore(expectName(&~q, "a collation"));
+            end if;
+            if not acceptKeyword(&~q, "ASC") then
+                ignore(acceptKeyword(&~q, "DESC"));
+            end if;
+            let node: Index := nodeAtToken(&~q, n_name, name);
+            let named: Index := tokenText(&q, name);
+            setEntry(&~q, node, f_two, named);
+            first := linked(&~q, first, last, node);
+            last := node;
+            going := acceptSign(&~q, ",");
+        end while;
+        expectSign(&~q, ")");
+        return first;
+    end;
+
+    generic [R: Region]
+    function parseConflictClause(q: &![Query, R]): Unit is
+        if atKeyword(&q, "ON") and keywordAhead(&q, 1, "CONFLICT") then
+            notAcceptedHere(&~q, "ON CONFLICT");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function parseOrConflict(q: &![Query, R]): Unit is
+        if acceptKeyword(&~q, "OR") then
+            let t: Index := current(&q);
+            if isKeyword(&q, t, "ABORT") or isKeyword(&q, t, "FAIL") or isKeyword(&q, t, "IGNORE") or isKeyword(&q, t, "REPLACE")
+                or isKeyword(&q, t, "ROLLBACK") then
+                ignore(advance(&~q));
+            else
+                refuseToken(&~q, 8015, t);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    -- An insert: flag says whether its columns are named, list is the
+    -- first of them, source the first row, a node whose first number is
+    -- its first value and whose third is how many it has.
+    generic [R: Region]
+    function parseInsert(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_insert;
+        if not acceptKeyword(&~q, "REPLACE") then
+            expectKeyword(&~q, "INSERT");
+            parseOrConflict(&~q);
+        end if;
+        expectKeyword(&~q, "INTO");
+        let table: Index := expectName(&~q, "a table");
+        made.name := tokenText(&q, table);
+        made.line := tokenEntry(&q, table, 1);
+        made.column := tokenEntry(&q, table, 2);
+        if atKeyword(&q, "AS") then
+            notAcceptedHere(&~q, "an alias in INSERT");
+        end if;
+        if atSign(&q, "(") then
+            made.flag := true;
+            made.list := parseNameList(&~q, "a column");
+        end if;
+        if acceptKeyword(&~q, "DEFAULT") then
+            expectKeyword(&~q, "VALUES");
+        else
+            if atKeyword(&q, "SELECT") or atKeyword(&q, "WITH") then
+                notAcceptedHere(&~q, "INSERT ... SELECT");
+            end if;
+            expectKeyword(&~q, "VALUES");
+            var last: Index := 0;
+            var going: Bool := true;
+            while going do
+                let t: Index := current(&q);
+                expectSign(&~q, "(");
+                let first: Index := parseValues(&~q);
+                expectSign(&~q, ")");
+                var count: Index := 0;
+                var item: Index := first;
+                while item /= 0 do
+                    count := count + 1;
+                    item := nodeEntry(&q, item, f_next);
+                end while;
+                let row: Index := nodeAtToken(&~q, n_row, t);
+                setEntry(&~q, row, f_x, first);
+                setEntry(&~q, row, f_z, count);
+                made.source := linked(&~q, made.source, last, row);
+                last := row;
+                going := acceptSign(&~q, ",");
+            end while;
+        end if;
+        parseConflictClause(&~q);
+        made.returning := parseReturning(&~q);
+        return made;
+    end;
+
+    -- An update: list is the first of its settings, each a node with the
+    -- column as its second text and the value as its first number.
+    generic [R: Region]
+    function parseUpdate(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_update;
+        expectKeyword(&~q, "UPDATE");
+        parseOrConflict(&~q);
+        let table: Index := expectName(&~q, "a table");
+        made.name := tokenText(&q, table);
+        made.line := tokenEntry(&q, table, 1);
+        made.column := tokenEntry(&q, table, 2);
+        expectKeyword(&~q, "SET");
+        var last: Index := 0;
+        var going: Bool := true;
+        while going do
+            if atSign(&q, "(") then
+                notAcceptedHere(&~q, "a column list in SET");
+            end if;
+            let name: Index := expectName(&~q, "a column");
+            expectSign(&~q, "=");
+            let value: Index := parseExpr(&~q);
+            let node: Index := nodeAtToken(&~q, n_set, name);
+            let named: Index := tokenText(&q, name);
+            setEntry(&~q, node, f_two, named);
+            setEntry(&~q, node, f_x, value);
+            made.list := linked(&~q, made.list, last, node);
+            last := node;
+            going := acceptSign(&~q, ",");
+        end while;
+        if atKeyword(&q, "FROM") then
+            notAcceptedHere(&~q, "UPDATE ... FROM");
+        end if;
+        if acceptKeyword(&~q, "WHERE") then
+            made.condition := parseExpr(&~q);
+        end if;
+        if atKeyword(&q, "ORDER") or atKeyword(&q, "LIMIT") then
+            notAcceptedHere(&~q, "ORDER BY or LIMIT in UPDATE");
+        end if;
+        made.returning := parseReturning(&~q);
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseDelete(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_delete;
+        expectKeyword(&~q, "DELETE");
+        expectKeyword(&~q, "FROM");
+        let table: Index := expectName(&~q, "a table");
+        made.name := tokenText(&q, table);
+        made.line := tokenEntry(&q, table, 1);
+        made.column := tokenEntry(&q, table, 2);
+        if acceptKeyword(&~q, "WHERE") then
+            made.condition := parseExpr(&~q);
+        end if;
+        if atKeyword(&q, "ORDER") or atKeyword(&q, "LIMIT") then
+            notAcceptedHere(&~q, "ORDER BY or LIMIT in DELETE");
+        end if;
+        made.returning := parseReturning(&~q);
+        return made;
+    end;
+
+    -- A default is a literal, a signed number, or a value in brackets.
+    generic [R: Region]
+    function parseDefault(q: &![Query, R]): Index is
+        let t: Index := current(&q);
+        let kind: Index := tokenKind(&q, t);
+        if isSign(&q, t, "(") then
+            ignore(advance(&~q));
+            let inner: Index := parseExpr(&~q);
+            expectSign(&~q, ")");
+            return inner;
+        else if isSign(&q, t, "-") or isSign(&q, t, "+") then
+            return parseUnary(&~q);
+        else if (kind = t_int) or (kind = t_real) or (kind = t_string) or (kind = t_blob) then
+            return parsePrimary(&~q);
+        else if isKeyword(&q, t, "NULL") or isKeyword(&q, t, "TRUE") or isKeyword(&q, t, "FALSE") then
+            return parsePrimary(&~q);
+        else if isKeyword(&q, t, "CURRENT_TIME") or isKeyword(&q, t, "CURRENT_DATE") or isKeyword(&q, t, "CURRENT_TIMESTAMP") then
+            ignore(advance(&~q));
+            return nodeAtToken(&~q, e_str, t);
+        end if;
+        refuseToken(&~q, 8016, t);
+        sayOn(&~q, "expected a default value, found ");
+        sayToken(&~q, t);
+        return 0;
+    end;
+
+    generic [R: Region]
+    function parseActions(q: &![Query, R]): Unit is
+        var going: Bool := true;
+        while going do
+            if atKeyword(&q, "ON") and (keywordAhead(&q, 1, "DELETE") or keywordAhead(&q, 1, "UPDATE")) then
+                ignore(advance(&~q));
+                ignore(advance(&~q));
+                if acceptKeyword(&~q, "SET") then
+                    if not acceptKeyword(&~q, "NULL") then
+                        expectKeyword(&~q, "DEFAULT");
+                    end if;
+                else if acceptKeyword(&~q, "CASCADE") then
+                    skip;
+                else if acceptKeyword(&~q, "RESTRICT") then
+                    skip;
+                else
+                    expectKeyword(&~q, "NO");
+                    expectKeyword(&~q, "ACTION");
+                end if;
+            else if atKeyword(&q, "MATCH") then
+                notAcceptedHere(&~q, "MATCH");
+            else if atKeyword(&q, "DEFERRABLE") or notBefore(&q, "DEFERRABLE") then
+                notAcceptedHere(&~q, "DEFERRABLE");
+                going := false;
+            else
+                going := false;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- What references names: a node with the table as its second text
+    -- and the first of the columns as its first number.
+    generic [R: Region]
+    function parseReferences(q: &![Query, R]): Index is
+        let table: Index := expectName(&~q, "a table after REFERENCES");
+        let node: Index := nodeAtToken(&~q, n_ref, table);
+        let named: Index := tokenText(&q, table);
+        setEntry(&~q, node, f_two, named);
+        if atSign(&q, "(") then
+            let names: Index := parseNameList(&~q, "a column");
+            setEntry(&~q, node, f_x, names);
+        end if;
+        parseActions(&~q);
+        return node;
+    end;
+
+    -- The definition of a column: its name as its second text, its type
+    -- as its first.  Its first number adds 1 for not NULL, 2 for a
+    -- primary key and 4 for a default; its second is the default, its
+    -- third the last of its checks and its depth entry the last of its
+    -- references, each list from the last written to the first.
+    generic [R: Region]
+    function parseColdef(q: &![Query, R]): Index is
+        let name: Index := expectName(&~q, "a column name");
+        let node: Index := nodeAtToken(&~q, n_coldef, name);
+        let named: Index := tokenText(&q, name);
+        setEntry(&~q, node, f_two, named);
+        let t: Index := current(&q);
+        var type_text: Index := tokenText(&q, lastToken(&q));
+        if (tokenKind(&q, t) = t_word) and (not isReserved(textOf(&q, tokenText(&q, t)))) then
+            ignore(advance(&~q));
+            type_text := tokenText(&q, t);
+        end if;
+        setEntry(&~q, node, f_one, type_text);
+        if atSign(&q, "(") then
+            let here: Index := current(&q);
+            refuseToken(&~q, 8017, here);
+        end if;
+        var not_null: Bool := false;
+        var primary: Bool := false;
+        var defaulted: Bool := false;
+        var going: Bool := true;
+        while going do
+            if acceptKeyword(&~q, "CONSTRAINT") then
+                ignore(expectName(&~q, "a constraint name"));
+            end if;
+            if atKeyword(&q, "PRIMARY") then
+                ignore(advance(&~q));
+                expectKeyword(&~q, "KEY");
+                if not acceptKeyword(&~q, "ASC") then
+                    ignore(acceptKeyword(&~q, "DESC"));
+                end if;
+                parseConflictClause(&~q);
+                ignore(acceptKeyword(&~q, "AUTOINCREMENT"));
+                primary := true;
+            else if atKeyword(&q, "NOT") and keywordAhead(&q, 1, "NULL") then
+                ignore(advance(&~q));
+                ignore(advance(&~q));
+                parseConflictClause(&~q);
+                not_null := true;
+            else if acceptKeyword(&~q, "NULL") then
+                skip;
+            else if acceptKeyword(&~q, "UNIQUE") then
+                parseConflictClause(&~q);
+            else if acceptKeyword(&~q, "CHECK") then
+                expectSign(&~q, "(");
+                let value: Index := parseExpr(&~q);
+                expectSign(&~q, ")");
+                let check: Index := makeNode(&~q, n_check, 0, 0);
+                let before: Index := nodeEntry(&q, node, f_z);
+                setEntry(&~q, check, f_x, value);
+                setEntry(&~q, check, f_next, before);
+                setEntry(&~q, node, f_z, check);
+            else if acceptKeyword(&~q, "DEFAULT") then
+                let value: Index := parseDefault(&~q);
+                defaulted := true;
+                setEntry(&~q, node, f_y, value);
+            else if acceptKeyword(&~q, "COLLATE") then
+                ignore(expectName(&~q, "a collation"));
+            else if acceptKeyword(&~q, "REFERENCES") then
+                let reference: Index := parseReferences(&~q);
+                let before: Index := nodeEntry(&q, node, f_deep);
+                setEntry(&~q, reference, f_next, before);
+                setEntry(&~q, node, f_deep, reference);
+            else if atKeyword(&q, "GENERATED") or atKeyword(&q, "AS") then
+                notAcceptedHere(&~q, "a generated column");
+                going := false;
+            else
+                going := false;
+            end if;
+        end while;
+        setEntry(&~q, node, f_x, flagOf(not_null) + (2 * flagOf(primary)) + (4 * flagOf(defaulted)));
+        return node;
+    end;
+
+    -- create table, read from the word table on: flag says if not
+    -- exists, list is the first column and joins the first constraint.
+    -- A constraint has the first of its names as its first number; a
+    -- check has its value there, and a foreign key has what it
+    -- references as its second number.
+    generic [R: Region]
+    function parseCreateTable(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_create_table;
+        expectKeyword(&~q, "TABLE");
+        if acceptKeyword(&~q, "IF") then
+            expectKeyword(&~q, "NOT");
+            expectKeyword(&~q, "EXISTS");
+            made.flag := true;
+        end if;
+        let table: Index := expectName(&~q, "a table name");
+        made.name := tokenText(&q, table);
+        made.line := tokenEntry(&q, table, 1);
+        made.column := tokenEntry(&q, table, 2);
+        if atSign(&q, ".") then
+            notAcceptedHere(&~q, "a schema name");
+        else if atKeyword(&q, "AS") then
+            notAcceptedHere(&~q, "CREATE TABLE ... AS");
+        end if;
+        expectSign(&~q, "(");
+        var last_column: Index := 0;
+        var last_constraint: Index := 0;
+        var going: Bool := true;
+        while going do
+            if atKeyword(&q, "CONSTRAINT") or atKeyword(&q, "PRIMARY") or atKeyword(&q, "UNIQUE") or atKeyword(&q, "CHECK")
+                or atKeyword(&q, "FOREIGN") then
+                if acceptKeyword(&~q, "CONSTRAINT") then
+                    ignore(expectName(&~q, "a constraint name"));
+                end if;
+                let t: Index := current(&q);
+                var node: Index := 0;
+                if acceptKeyword(&~q, "PRIMARY") then
+                    expectKeyword(&~q, "KEY");
+                    let names: Index := parseNameList(&~q, "a column");
+                    parseConflictClause(&~q);
+                    node := nodeAtToken(&~q, n_primary, t);
+                    setEntry(&~q, node, f_x, names);
+                else if acceptKeyword(&~q, "UNIQUE") then
+                    let names: Index := parseNameList(&~q, "a column");
+                    parseConflictClause(&~q);
+                    node := nodeAtToken(&~q, n_unique, t);
+                    setEntry(&~q, node, f_x, names);
+                else if acceptKeyword(&~q, "CHECK") then
+                    expectSign(&~q, "(");
+                    let value: Index := parseExpr(&~q);
+                    expectSign(&~q, ")");
+                    node := nodeAtToken(&~q, n_check, t);
+                    setEntry(&~q, node, f_x, value);
+                else if acceptKeyword(&~q, "FOREIGN") then
+                    expectKeyword(&~q, "KEY");
+                    let names: Index := parseNameList(&~q, "a column");
+                    expectKeyword(&~q, "REFERENCES");
+                    let reference: Index := parseReferences(&~q);
+                    node := nodeAtToken(&~q, n_foreign, t);
+                    setEntry(&~q, node, f_x, names);
+                    setEntry(&~q, node, f_y, reference);
+                else
+                    refuseToken(&~q, 8018, t);
+                    sayOn(&~q, "expected a table constraint, found ");
+                    sayToken(&~q, t);
+                end if;
+                if node /= 0 then
+                    made.joins := linked(&~q, made.joins, last_constraint, node);
+                    last_constraint := node;
+                end if;
+            else
+                let node: Index := parseColdef(&~q);
+                made.list := linked(&~q, made.list, last_column, node);
+                last_column := node;
+            end if;
+            going := acceptSign(&~q, ",");
+        end while;
+        expectSign(&~q, ")");
+        if atKeyword(&q, "STRICT") or atKeyword(&q, "WITHOUT") then
+            going := true;
+            while going do
+                if acceptKeyword(&~q, "STRICT") then
+                    made.strict := true;
+                else if acceptKeyword(&~q, "WITHOUT") then
+                    let t: Index := current(&q);
+                    if isKeyword(&q, t, "ROWID") then
+                        ignore(advance(&~q));
+                    else
+                        refuseToken(&~q, 8019, t);
+                    end if;
+                    made.rowless := true;
+                else
+                    let t: Index := current(&q);
+                    refuseToken(&~q, 8020, t);
+                    sayOn(&~q, "expected STRICT or WITHOUT ROWID, found ");
+                    sayToken(&~q, t);
+                end if;
+                going := acceptSign(&~q, ",");
+            end while;
+        end if;
+        return made;
+    end;
+
+    -- create index, read from the word index or unique on: flag says if
+    -- not exists, other is the table with its place, list the first
+    -- column.
+    generic [R: Region]
+    function parseCreateIndex(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        made.kind := s_create_index;
+        ignore(acceptKeyword(&~q, "UNIQUE"));
+        expectKeyword(&~q, "INDEX");
+        if acceptKeyword(&~q, "IF") then
+            expectKeyword(&~q, "NOT");
+            expectKeyword(&~q, "EXISTS");
+            made.flag := true;
+        end if;
+        let name: Index := expectName(&~q, "an index name");
+        made.name := tokenText(&q, name);
+        made.line := tokenEntry(&q, name, 1);
+        made.column := tokenEntry(&q, name, 2);
+        expectKeyword(&~q, "ON");
+        let table: Index := expectName(&~q, "a table");
+        made.other := tokenText(&q, table);
+        made.other_line := tokenEntry(&q, table, 1);
+        made.other_column := tokenEntry(&q, table, 2);
+        if not atSign(&q, "(") then
+            let here: Index := current(&q);
+            refuseToken(&~q, 8021, here);
+        end if;
+        made.list := parseNameList(&~q, "a column (an index on an expression is not accepted)");
+        if acceptKeyword(&~q, "WHERE") then
+            made.condition := parseExpr(&~q);
+        end if;
+        return made;
+    end;
+
+    -- alter table, read from the word table on.  A renamed column has
+    -- its old name in other, with its place, and its new one in second;
+    -- a renamed table has its new name in other; an added column is
+    -- list; a dropped one is other, with its place.
+    generic [R: Region]
+    function parseAlter(q: &![Query, R]): Statement is
+        var made: Statement := noStatement();
+        expectKeyword(&~q, "TABLE");
+        let table: Index := expectName(&~q, "a table");
+        made.name := tokenText(&q, table);
+        made.line := tokenEntry(&q, table, 1);
+        made.column := tokenEntry(&q, table, 2);
+        if acceptKeyword(&~q, "RENAME") then
+            if acceptKeyword(&~q, "TO") then
+                let target: Index := expectName(&~q, "a table name");
+                made.kind := s_rename_table;
+                made.other := tokenText(&q, target);
+            else
+                ignore(acceptKeyword(&~q, "COLUMN"));
+                let old: Index := expectName(&~q, "a column");
+                expectKeyword(&~q, "TO");
+                let target: Index := expectName(&~q, "a column name");
+                made.kind := s_rename_column;
+                made.other := tokenText(&q, old);
+                made.other_line := tokenEntry(&q, old, 1);
+                made.other_column := tokenEntry(&q, old, 2);
+                made.second := tokenText(&q, target);
+            end if;
+        else if acceptKeyword(&~q, "ADD") then
+            ignore(acceptKeyword(&~q, "COLUMN"));
+            made.kind := s_add_column;
+            made.list := parseColdef(&~q);
+        else if acceptKeyword(&~q, "DROP") then
+            ignore(acceptKeyword(&~q, "COLUMN"));
+            let dropped: Index := expectName(&~q, "a column");
+            made.kind := s_drop_column;
+            made.other := tokenText(&q, dropped);
+            made.other_line := tokenEntry(&q, dropped, 1);
+            made.other_column := tokenEntry(&q, dropped, 2);
+        else
+            let here: Index := current(&q);
+            refuseToken(&~q, 8022, here);
+        end if;
+        return made;
+    end;
+
+    -- drop table or drop index, read after the second word: flag says if
+    -- exists.
+    -- What a drop of a kind names, as the text of a fault says it.
+    function dropWhat(kind: Index): Span[Nat8, Static] is
+        if kind = s_drop_table then
+            return "a table";
+        end if;
+        return "an index";
+    end;
+
+    generic [R: Region]
+    function parseDrop(q: &![Query, R], kind: Index): Statement is
+        var made: Statement := noStatement();
+        made.kind := kind;
+        if acceptKeyword(&~q, "IF") then
+            expectKeyword(&~q, "EXISTS");
+            made.flag := true;
+        end if;
+        let name: Index := expectName(&~q, dropWhat(kind));
+        made.name := tokenText(&q, name);
+        made.line := tokenEntry(&q, name, 1);
+        made.column := tokenEntry(&q, name, 2);
+        return made;
+    end;
+
+    generic [R: Region]
+    function parseStatement(q: &![Query, R], in_migration: Bool): Statement is
+        let t: Index := current(&q);
+        if atKeyword(&q, "SELECT") then
+            return parseSelect(&~q);
+        else if atKeyword(&q, "INSERT") or atKeyword(&q, "REPLACE") then
+            return parseInsert(&~q);
+        else if atKeyword(&q, "UPDATE") then
+            return parseUpdate(&~q);
+        else if atKeyword(&q, "DELETE") then
+            return parseDelete(&~q);
+        else if atKeyword(&q, "WITH") then
+            notAccepted(&~q, t, "WITH");
+            return noStatement();
+        end if;
+        if not in_migration then
+            refuseToken(&~q, 8026, t);
+            sayOn(&~q, "a query is SELECT, INSERT, UPDATE or DELETE, not ");
+            sayToken(&~q, t);
+            return noStatement();
+        end if;
+        if acceptKeyword(&~q, "CREATE") then
+            if atKeyword(&q, "TEMP") or atKeyword(&q, "TEMPORARY") then
+                notAcceptedHere(&~q, "a temporary table");
+            end if;
+            if atKeyword(&q, "TABLE") then
+                return parseCreateTable(&~q);
+            else if atKeyword(&q, "UNIQUE") or atKeyword(&q, "INDEX") then
+                return parseCreateIndex(&~q);
+            end if;
+            let here: Index := current(&q);
+            refuseToken(&~q, 8023, here);
+            sayOn(&~q, "CREATE ");
+            sayToken(&~q, here);
+            sayOn(&~q, " is not accepted in a migration, which creates a table (CREATE TABLE) or an index (CREATE INDEX, CREATE UNIQUE INDEX)");
+            return noStatement();
+        else if acceptKeyword(&~q, "ALTER") then
+            return parseAlter(&~q);
+        else if acceptKeyword(&~q, "DROP") then
+            if acceptKeyword(&~q, "TABLE") then
+                return parseDrop(&~q, s_drop_table);
+            else if acceptKeyword(&~q, "INDEX") then
+                return parseDrop(&~q, s_drop_index);
+            end if;
+            let here: Index := current(&q);
+            refuseToken(&~q, 8024, here);
+            sayOn(&~q, "DROP ");
+            sayToken(&~q, here);
+            sayOn(&~q, " is not accepted in a migration");
+            return noStatement();
+        end if;
+        refuseToken(&~q, 8025, t);
+        sayOn(&~q, "a migration may hold CREATE TABLE, CREATE INDEX, ALTER TABLE, DROP TABLE, DROP INDEX, INSERT, UPDATE and DELETE, not ");
+        sayToken(&~q, t);
+        return noStatement();
+    end;
+
+    ---
+    --- Looking up the schema
+    ---
+
+    -- The table of a name, counted from 1, and 0 when the schema has
+    -- none of that name.
+    generic [R: Region, S: Region]
+    function findTable(q: &[Query, R], s: &[Schema, S], name: Index): Index is
+        let total: Index := tableTotal(s);
+        var table: Index := 0;
+        while table < total do
+            if tableState(s, table) = 1 then
+                if sameWord(keptName(s, tableName(s, table)), textOf(q, name)) then
+                    return table + 1;
+                end if;
+            end if;
+            table := table + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The column of a name in a table, counted from 1, and 0 when the
+    -- table has none of that name.
+    generic [R: Region, S: Region]
+    function findColumn(q: &[Query, R], s: &[Schema, S], table: Index, name: Index): Index is
+        let total: Index := columnTotal(s);
+        var column: Index := 0;
+        while column < total do
+            if isColumnOf(s, column, table) then
+                if sameWord(keptName(s, columnEntry(s, column, 1)), textOf(q, name)) then
+                    return column + 1;
+                end if;
+            end if;
+            column := column + 1;
+        end while;
+        return 0;
+    end;
+
+    -- Adds a name of the schema to the text of the fault just kept.
+    generic [R: Region, S: Region]
+    function sayKept(q: &![Query, R], s: &[Schema, S], id: Index): Unit is
+        sayOn(&~q, keptName(s, id));
+        return nil;
+    end;
+
+    -- The name of a type as the texts of faults write it.
+    function typeWord(kind: Index): Span[Nat8, Static] is
+        if kind = 1 then
+            return "INTEGER";
+        else if kind = 2 then
+            return "REAL";
+        else if kind = 3 then
+            return "TEXT";
+        end if;
+        return "BLOB";
+    end;
+
+    -- The type of a value as the texts of faults write it: NULL for
+    -- the value that has none.
+    function valueWord(kind: Index): Span[Nat8, Static] is
+        if kind = 0 then
+            return "NULL";
+        end if;
+        return typeWord(kind);
+    end;
+
+    -- The sign of a comparison by its number, as the texts of faults
+    -- write it: = and == are both =, != and <> are both <>.
+    function compareWord(sign: Index): Span[Nat8, Static] is
+        if sign = 1 then
+            return "=";
+        else if sign = 2 then
+            return "<>";
+        else if sign = 3 then
+            return "<";
+        else if sign = 4 then
+            return "<=";
+        else if sign = 5 then
+            return ">";
+        end if;
+        return ">=";
+    end;
+
+    -- The table of a name, or the fault 8027 at a place; the table is
+    -- counted from 1 and 0 with the fault.
+    generic [R: Region, S: Region]
+    function theTable(q: &![Query, R], s: &[Schema, S], name: Index, line: Index, column: Index): Index is
+        let table: Index := findTable(&q, s, name);
+        if table = 0 then
+            refuse(&~q, 8027, line, column);
+            sayOn(&~q, "there is no table ");
+            sayTextOf(&~q, name);
+            sayOn(&~q, " in the schema the migrations build");
+        end if;
+        return table;
+    end;
+
+    -- The column of a name in a table, or the fault 8028 at a place.
+    generic [R: Region, S: Region]
+    function theColumn(q: &![Query, R], s: &[Schema, S], table: Index, name: Index, line: Index, column: Index): Index is
+        let found: Index := findColumn(&q, s, table, name);
+        if found = 0 then
+            refuse(&~q, 8028, line, column);
+            sayOn(&~q, "table ");
+            sayKept(&~q, s, tableName(s, table));
+            sayOn(&~q, " has no column ");
+            sayTextOf(&~q, name);
+        end if;
+        return found;
+    end;
+
+    ---
+    --- The check of values
+    ---
+
+    -- The type of a value: 0 for the NULL that is written, else the
+    -- number of its type, and whether it can be NULL.
+    record Value: Free is
+        kind: Index;
+        nullable: Bool;
+    end;
+
+    -- The type the place of a value asks for, when it asks for one.
+    record Want: Free is
+        given: Bool;
+        kind: Index;
+        nullable: Bool;
+    end;
+
+    -- The types of the two sides of a sign.
+    record Sides: Free is
+        left: Value;
+        right: Value;
+    end;
+
+    -- What a value is checked in: how many of the tables in scope are in
+    -- reach, and whether an aggregate may stand here.
+    record Reach: Free is
+        scope: Index;
+        aggregates: Bool;
+    end;
+
+    function noValue(): Value is
+        return Value(kind => 0, nullable => true);
+    end;
+
+    function noWant(): Want is
+        return Want(given => false, kind => 0, nullable => false);
+    end;
+
+    function wantOf(kind: Index, nullable: Bool): Want is
+        return Want(given => true, kind => kind, nullable => nullable);
+    end;
+
+    -- What one side of a sign tells the parameter on the other.
+    function hintOf(value: Value): Want is
+        if value.kind = 0 then
+            return noWant();
+        end if;
+        return wantOf(value.kind, false);
+    end;
+
+    function isNumeric(kind: Index): Bool is
+        return (kind = 1) or (kind = 2);
+    end;
+
+    function isCompatible(left: Index, right: Index): Bool is
+        return (left = right) or (isNumeric(left) and isNumeric(right));
+    end;
+
+    generic [R: Region]
+    function isParameter(q: &[Query, R], node: Index): Bool is
+        return nodeEntry(q, node, 0) = e_param;
+    end;
+
+    generic [R: Region]
+    function scopeEntry(q: &[Query, R], place: Index, entry: Index): Index is
+        return nth(scopeOf(q), (place * 3) + entry);
+    end;
+
+    -- Puts a table in reach, under an alias.
+    generic [R: Region]
+    function pushScope(q: &![Query, R], alias: Index, table: Index, nullable: Bool): Unit is
+        insertBack(scopeMut(&~q), alias);
+        insertBack(scopeMut(&~q), table);
+        insertBack(scopeMut(&~q), flagOf(nullable));
+        return nil;
+    end;
+
+    generic [R: Region]
+    function clearScope(q: &![Query, R]): Unit is
+        while bufferLength(scopeOf(&q)) > 0 do
+            ignore(removeLast(scopeMut(&~q)));
+        end while;
+        return nil;
+    end;
+
+    -- The type of a column that is named, with or without its table.
+    generic [R: Region, S: Region]
+    function columnValue(q: &![Query, R], s: &[Schema, S], node: Index, reach: Reach): Value is
+        let name: Index := nodeEntry(&q, node, f_two);
+        var entry: Index := 0;
+        var column: Index := 0;
+        var hits: Index := 0;
+        var place: Index := 0;
+        if nodeEntry(&q, node, f_x) = 1 then
+            let qualifier: Index := nodeEntry(&q, node, f_one);
+            while place < reach.scope do
+                if sameWord(textOf(&q, scopeEntry(&q, place, 0)), textOf(&q, qualifier)) then
+                    if hits = 0 then
+                        entry := place;
+                    end if;
+                    hits := hits + 1;
+                end if;
+                place := place + 1;
+            end while;
+            if hits = 0 then
+                refuseNode(&~q, 8030, node);
+                sayOn(&~q, "there is no table or alias ");
+                sayTextOf(&~q, qualifier);
+                sayOn(&~q, " in this query");
+                return noValue();
+            else if hits > 1 then
+                refuse(&~q, internal_code, 0, 0);
+                return noValue();
+            end if;
+            let line: Index := nodeEntry(&q, node, f_line);
+            let at: Index := nodeEntry(&q, node, f_column);
+            let picked: Index := scopeEntry(&q, entry, 1);
+            column := theColumn(&~q, s, picked, name, line, at);
+            if column = 0 then
+                return noValue();
+            end if;
+        else
+            while place < reach.scope do
+                let found: Index := findColumn(&q, s, scopeEntry(&q, place, 1), name);
+                if found /= 0 then
+                    if hits = 0 then
+                        entry := place;
+                        column := found;
+                    end if;
+                    hits := hits + 1;
+                end if;
+                place := place + 1;
+            end while;
+            if hits = 0 then
+                if reach.scope = 0 then
+                    refuseNode(&~q, 8032, node);
+                    sayTextOf(&~q, name);
+                    sayOn(&~q, ": this query has no table to take a column from");
+                else
+                    refuseNode(&~q, 8033, node);
+                    sayOn(&~q, "no table of this query has a column ");
+                    sayTextOf(&~q, name);
+                    sayOn(&~q, " (");
+                    var listed: Index := 0;
+                    while listed < reach.scope do
+                        if listed > 0 then
+                            sayOn(&~q, ", ");
+                        end if;
+                        let listed_table: Index := scopeEntry(&q, listed, 1);
+                        sayKept(&~q, s, tableName(s, listed_table));
+                        listed := listed + 1;
+                    end while;
+                    sayOn(&~q, ")");
+                end if;
+                return noValue();
+            else if hits > 1 then
+                refuseNode(&~q, 8034, node);
+                sayOn(&~q, "more than one table of this query has a column ");
+                sayTextOf(&~q, name);
+                sayOn(&~q, ": name the table, as in t.");
+                sayTextOf(&~q, name);
+                return noValue();
+            end if;
+        end if;
+        let nullable: Bool := (columnEntry(s, column - 1, 3) = 0) or (scopeEntry(&q, entry, 2) = 1);
+        return Value(kind => columnEntry(s, column - 1, 2), nullable => nullable);
+    end;
+
+    -- The types of two sides of one sign.  A parameter takes its type
+    -- from the other side, so the other side is checked first.
+    generic [R: Region, S: Region]
+    function sidesOf(q: &![Query, R], s: &[Schema, S], left: Index, right: Index, reach: Reach): Sides is
+        if isParameter(&q, left) and isParameter(&q, right) then
+            refuseNode(&~q, 8068, left);
+            return Sides(left => noValue(), right => noValue());
+        end if;
+        if isParameter(&q, left) then
+            let second: Value := valueOf(&~q, s, right, reach, noWant());
+            let first: Value := valueOf(&~q, s, left, reach, hintOf(second));
+            return Sides(left => first, right => second);
+        end if;
+        let first: Value := valueOf(&~q, s, left, reach, noWant());
+        let second: Value := valueOf(&~q, s, right, reach, hintOf(first));
+        return Sides(left => first, right => second);
+    end;
+
+    -- The one argument of a function, and 0 with the fault 8056 when it
+    -- has not exactly one.
+    generic [R: Region]
+    function oneArgument(q: &![Query, R], node: Index): Index is
+        if nodeEntry(&q, node, f_z) /= 1 then
+            refuseNode(&~q, 8056, node);
+            sayCalled(&~q, node);
+            sayOn(&~q, "() takes one argument here");
+            return 0;
+        end if;
+        return nodeEntry(&q, node, f_x);
+    end;
+
+    -- The type of an argument that has to be a number.
+    generic [R: Region, S: Region]
+    function numberOf(q: &![Query, R], s: &[Schema, S], node: Index, argument: Index, reach: Reach): Value is
+        if hasFailed(&q) then
+            return noValue();
+        end if;
+        let value: Value := valueOf(&~q, s, argument, reach, noWant());
+        if hasFailed(&q) then
+            return noValue();
+        end if;
+        if not isNumeric(value.kind) then
+            refuseNode(&~q, 8057, node);
+            sayCalled(&~q, node);
+            sayOn(&~q, "() of ");
+            sayOn(&~q, valueWord(value.kind));
+            sayOn(&~q, ": it takes a number");
+            return noValue();
+        end if;
+        return value;
+    end;
+
+    -- The type of coalesce and of ifnull.
+    generic [R: Region, S: Region]
+    function coalesceValue(q: &![Query, R], s: &[Schema, S], node: Index, reach: Reach, two_only: Bool): Value is
+        let count: Index := nodeEntry(&q, node, f_z);
+        if (count < 2) or (two_only and (count /= 2)) then
+            refuseNode(&~q, 8061, node);
+            sayCalled(&~q, node);
+            if two_only then
+                sayOn(&~q, "() takes two arguments");
+            else
+                sayOn(&~q, "() takes two or more arguments");
+            end if;
+            return noValue();
+        end if;
+        var first: Index := nodeEntry(&q, node, f_x);
+        while (first /= 0) and isParameter(&q, first) do
+            first := nodeEntry(&q, first, f_next);
+        end while;
+        if first = 0 then
+            refuseNode(&~q, 8062, node);
+            sayCalled(&~q, node);
+            sayOn(&~q, "() of parameters only has no type");
+            return noValue();
+        end if;
+        let leading: Value := valueOf(&~q, s, first, reach, noWant());
+        if hasFailed(&q) then
+            return noValue();
+        end if;
+        if leading.kind = 0 then
+            refuseNode(&~q, 8063, first);
+            sayCalled(&~q, node);
+            sayOn(&~q, "() whose first value is NULL");
+            return noValue();
+        end if;
+        var nullable: Bool := true;
+        var argument: Index := nodeEntry(&q, node, f_x);
+        while (argument /= 0) and (not hasFailed(&q)) do
+            if argument = first then
+                nullable := nullable and leading.nullable;
+            else
+                let value: Value := valueOf(&~q, s, argument, reach, wantOf(leading.kind, false));
+                if not hasFailed(&q) then
+                    if (value.kind /= 0) and (not isCompatible(leading.kind, value.kind)) then
+                        refuseNode(&~q, 8064, argument);
+                        sayCalled(&~q, node);
+                        sayOn(&~q, "() of ");
+                        sayOn(&~q, typeWord(leading.kind));
+                        sayOn(&~q, " and ");
+                        sayOn(&~q, typeWord(value.kind));
+                    end if;
+                    nullable := nullable and value.nullable;
+                end if;
+            end if;
+            argument := nodeEntry(&q, argument, f_next);
+        end while;
+        return Value(kind => leading.kind, nullable => nullable);
+    end;
+
+    -- The type of a call of a function.
+    generic [R: Region, S: Region]
+    function callValue(q: &![Query, R], s: &[Schema, S], node: Index, reach: Reach): Value is
+        let name: Index := nodeEntry(&q, node, f_two);
+        let is_count: Bool := sameWord(textOf(&q, name), "count");
+        let is_sum: Bool := sameWord(textOf(&q, name), "sum");
+        let is_total: Bool := sameWord(textOf(&q, name), "total");
+        let is_avg: Bool := sameWord(textOf(&q, name), "avg");
+        let is_least: Bool := sameWord(textOf(&q, name), "min") or sameWord(textOf(&q, name), "max");
+        let aggregate: Bool := is_count or is_sum or is_total or is_avg or is_least;
+        if aggregate and (not reach.aggregates) then
+            refuseNode(&~q, 8054, node);
+            sayCalled(&~q, node);
+            sayOn(&~q, "() here: an aggregate stands in the columns, HAVING or ORDER BY");
+            return noValue();
+        end if;
+        if (nodeEntry(&q, node, f_y) = 1) and (not aggregate) then
+            refuseNode(&~q, 8055, node);
+            return noValue();
+        end if;
+        if is_count then
+            let argument: Index := oneArgument(&~q, node);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if isParameter(&q, argument) then
+                refuseNode(&~q, 8058, node);
+                return noValue();
+            end if;
+            ignore(valueOf(&~q, s, argument, reach, noWant()));
+            return Value(kind => 1, nullable => false);
+        else if is_sum then
+            let argument: Index := oneArgument(&~q, node);
+            let value: Value := numberOf(&~q, s, node, argument, reach);
+            return Value(kind => value.kind, nullable => true);
+        else if is_total then
+            let argument: Index := oneArgument(&~q, node);
+            ignore(numberOf(&~q, s, node, argument, reach));
+            return Value(kind => 2, nullable => false);
+        else if is_avg then
+            let argument: Index := oneArgument(&~q, node);
+            ignore(numberOf(&~q, s, node, argument, reach));
+            return Value(kind => 2, nullable => true);
+        else if is_least then
+            let argument: Index := oneArgument(&~q, node);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if isParameter(&q, argument) then
+                refuseNode(&~q, 8059, node);
+                sayCalled(&~q, node);
+                sayOn(&~q, "() of a parameter");
+                return noValue();
+            end if;
+            let value: Value := valueOf(&~q, s, argument, reach, noWant());
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if value.kind = 0 then
+                refuseNode(&~q, 8060, node);
+                sayCalled(&~q, node);
+                sayOn(&~q, "(NULL)");
+                return noValue();
+            end if;
+            return Value(kind => value.kind, nullable => true);
+        else if sameWord(textOf(&q, name), "coalesce") then
+            return coalesceValue(&~q, s, node, reach, false);
+        else if sameWord(textOf(&q, name), "ifnull") then
+            return coalesceValue(&~q, s, node, reach, true);
+        else if sameWord(textOf(&q, name), "length") then
+            let argument: Index := oneArgument(&~q, node);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let value: Value := valueOf(&~q, s, argument, reach, wantOf(3, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if (value.kind /= 3) and (value.kind /= 4) then
+                refuseNode(&~q, 8065, node);
+                sayOn(&~q, "length() of ");
+                sayOn(&~q, valueWord(value.kind));
+                sayOn(&~q, ": it takes TEXT or BLOB");
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => value.nullable);
+        else if sameWord(textOf(&q, name), "lower") or sameWord(textOf(&q, name), "upper") then
+            let argument: Index := oneArgument(&~q, node);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let value: Value := valueOf(&~q, s, argument, reach, wantOf(3, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if value.kind /= 3 then
+                refuseNode(&~q, 8066, node);
+                sayCalled(&~q, node);
+                sayOn(&~q, "() of ");
+                sayOn(&~q, valueWord(value.kind));
+                sayOn(&~q, ": it takes TEXT");
+                return noValue();
+            end if;
+            return value;
+        else if sameWord(textOf(&q, name), "abs") then
+            let argument: Index := oneArgument(&~q, node);
+            return numberOf(&~q, s, node, argument, reach);
+        end if;
+        refuseNode(&~q, 8067, node);
+        sayCalled(&~q, node);
+        sayOn(&~q, "() is not one of the functions whose type the compiler knows: count, sum, total, avg, min, max, coalesce, ifnull, length, lower, upper, abs");
+        return noValue();
+    end;
+
+    -- The type of a value.  want is the type its place asks for, which a
+    -- parameter takes.
+    generic [R: Region, S: Region]
+    function valueOf(q: &![Query, R], s: &[Schema, S], node: Index, reach: Reach, want: Want): Value is
+        if hasFailed(&q) then
+            return noValue();
+        end if;
+        let kind: Index := nodeEntry(&q, node, 0);
+        let x: Index := nodeEntry(&q, node, f_x);
+        let y: Index := nodeEntry(&q, node, f_y);
+        if kind = e_null then
+            return noValue();
+        else if (kind = e_bool) or (kind = e_int) then
+            return Value(kind => 1, nullable => false);
+        else if kind = e_real then
+            return Value(kind => 2, nullable => false);
+        else if kind = e_str then
+            return Value(kind => 3, nullable => false);
+        else if kind = e_blob then
+            return Value(kind => 4, nullable => false);
+        else if kind = e_param then
+            if not want.given then
+                refuseNode(&~q, 8029, node);
+                sayOn(&~q, "the type of parameter ");
+                sayCount(&~q, x);
+                sayOn(&~q, " cannot be told from where it stands: compare it with a column, or put it where a column's value goes");
+                return noValue();
+            end if;
+            if (x >= 1) and ((x * 2) <= bufferLength(valuesOf(&q))) then
+                storeNth(valuesMut(&~q), (x - 1) * 2, want.kind);
+                storeNth(valuesMut(&~q), ((x - 1) * 2) + 1, flagOf(want.nullable));
+            end if;
+            return Value(kind => want.kind, nullable => want.nullable);
+        else if kind = e_col then
+            return columnValue(&~q, s, node, reach);
+        else if kind = e_neg then
+            let value: Value := valueOf(&~q, s, x, reach, want);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if not isNumeric(value.kind) then
+                refuseNode(&~q, 8035, node);
+                sayOn(&~q, "a sign in front of ");
+                sayOn(&~q, valueWord(value.kind));
+                sayOn(&~q, ": only a number has one");
+                return noValue();
+            end if;
+            return value;
+        else if kind = e_not then
+            let value: Value := valueOf(&~q, s, x, reach, wantOf(1, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if value.kind /= 1 then
+                refuseNode(&~q, 8036, node);
+                sayOn(&~q, "NOT of ");
+                sayOn(&~q, valueWord(value.kind));
+                sayOn(&~q, ": NOT takes a condition");
+                return noValue();
+            end if;
+            return value;
+        else if kind = e_arith then
+            let sides: Sides := sidesOf(&~q, s, x, y, reach);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let left: Value := sides.left;
+            let right: Value := sides.right;
+            if not (isNumeric(left.kind) and isNumeric(right.kind)) then
+                refuseNode(&~q, 8038, node);
+                let sign: Index := nodeEntry(&q, node, f_two);
+                sayOn(&~q, valueWord(left.kind));
+                sayOn(&~q, " ");
+                sayTextOf(&~q, sign);
+                sayOn(&~q, " ");
+                sayOn(&~q, valueWord(right.kind));
+                sayOn(&~q, ": arithmetic takes numbers (INTEGER or REAL)");
+                return noValue();
+            end if;
+            let whole: Bool := (left.kind = 1) and (right.kind = 1);
+            if (nodeEntry(&q, node, f_z) = 1) and (not whole) then
+                refuseNode(&~q, 8037, node);
+                return noValue();
+            end if;
+            if whole then
+                return Value(kind => 1, nullable => left.nullable or right.nullable);
+            end if;
+            return Value(kind => 2, nullable => left.nullable or right.nullable);
+        else if kind = e_concat then
+            let sides: Sides := sidesOf(&~q, s, x, y, reach);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let left: Value := sides.left;
+            let right: Value := sides.right;
+            if (left.kind /= 3) or (right.kind /= 3) then
+                refuseNode(&~q, 8039, node);
+                sayOn(&~q, valueWord(left.kind));
+                sayOn(&~q, " || ");
+                sayOn(&~q, valueWord(right.kind));
+                sayOn(&~q, ": || joins TEXT to TEXT");
+                return noValue();
+            end if;
+            return Value(kind => 3, nullable => left.nullable or right.nullable);
+        else if kind = e_compare then
+            let sides: Sides := sidesOf(&~q, s, x, y, reach);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let left: Value := sides.left;
+            let right: Value := sides.right;
+            if (left.kind = 0) or (right.kind = 0) then
+                refuseNode(&~q, 8040, node);
+                return noValue();
+            end if;
+            if not isCompatible(left.kind, right.kind) then
+                refuseNode(&~q, 8041, node);
+                sayOn(&~q, typeWord(left.kind));
+                sayOn(&~q, " ");
+                let sign: Index := nodeEntry(&q, node, f_two);
+                sayOn(&~q, compareWord(sign));
+                sayOn(&~q, " ");
+                sayOn(&~q, typeWord(right.kind));
+                sayOn(&~q, ": SQLite compares these without converting, and the answer is always the same");
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => left.nullable or right.nullable);
+        else if kind = e_is then
+            let sides: Sides := sidesOf(&~q, s, x, y, reach);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let left: Value := sides.left;
+            let right: Value := sides.right;
+            if (left.kind /= 0) and (right.kind /= 0) and (not isCompatible(left.kind, right.kind)) then
+                refuseNode(&~q, 8042, node);
+                sayOn(&~q, typeWord(left.kind));
+                sayOn(&~q, " IS ");
+                sayOn(&~q, typeWord(right.kind));
+                sayOn(&~q, ": the two can never be the same");
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => false);
+        else if kind = e_null_test then
+            if isParameter(&q, x) then
+                refuseNode(&~q, 8043, node);
+                return noValue();
+            end if;
+            ignore(valueOf(&~q, s, x, reach, noWant()));
+            return Value(kind => 1, nullable => false);
+        else if kind = e_like then
+            let sides: Sides := sidesOf(&~q, s, x, y, reach);
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            let left: Value := sides.left;
+            let right: Value := sides.right;
+            if (left.kind /= 3) or (right.kind /= 3) then
+                refuseNode(&~q, 8044, node);
+                let sign: Index := nodeEntry(&q, node, f_two);
+                sayOn(&~q, valueWord(left.kind));
+                sayOn(&~q, " ");
+                sayUpper(&~q, sign);
+                sayOn(&~q, " ");
+                sayOn(&~q, valueWord(right.kind));
+                sayOn(&~q, ": ");
+                sayUpper(&~q, sign);
+                sayOn(&~q, " compares TEXT with TEXT");
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => left.nullable or right.nullable);
+        else if kind = e_in then
+            if isParameter(&q, x) then
+                refuseNode(&~q, 8045, node);
+                return noValue();
+            end if;
+            let left: Value := valueOf(&~q, s, x, reach, noWant());
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if left.kind = 0 then
+                refuseNode(&~q, 8046, node);
+                return noValue();
+            end if;
+            var nullable: Bool := left.nullable;
+            var item: Index := y;
+            while (item /= 0) and (not hasFailed(&q)) do
+                let value: Value := valueOf(&~q, s, item, reach, wantOf(left.kind, false));
+                if not hasFailed(&q) then
+                    if value.kind = 0 then
+                        refuseNode(&~q, 8047, item);
+                    else if not isCompatible(left.kind, value.kind) then
+                        refuseNode(&~q, 8048, item);
+                        sayOn(&~q, typeWord(left.kind));
+                        sayOn(&~q, " IN (... ");
+                        sayOn(&~q, typeWord(value.kind));
+                        sayOn(&~q, " ...): the two can never be equal");
+                    end if;
+                    nullable := nullable or value.nullable;
+                end if;
+                item := nodeEntry(&q, item, f_next);
+            end while;
+            return Value(kind => 1, nullable => nullable);
+        else if kind = e_between then
+            if isParameter(&q, x) then
+                refuseNode(&~q, 8049, node);
+                return noValue();
+            end if;
+            let left: Value := valueOf(&~q, s, x, reach, noWant());
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if left.kind = 0 then
+                refuseNode(&~q, 8050, node);
+                return noValue();
+            end if;
+            let z: Index := nodeEntry(&q, node, f_z);
+            let low: Value := valueOf(&~q, s, y, reach, wantOf(left.kind, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if (low.kind = 0) or (not isCompatible(left.kind, low.kind)) then
+                refuseNode(&~q, 8051, y);
+                sayOn(&~q, "BETWEEN compares ");
+                sayOn(&~q, typeWord(left.kind));
+                sayOn(&~q, " with ");
+                sayOn(&~q, valueWord(low.kind));
+                return noValue();
+            end if;
+            let high: Value := valueOf(&~q, s, z, reach, wantOf(left.kind, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if (high.kind = 0) or (not isCompatible(left.kind, high.kind)) then
+                refuseNode(&~q, 8051, z);
+                sayOn(&~q, "BETWEEN compares ");
+                sayOn(&~q, typeWord(left.kind));
+                sayOn(&~q, " with ");
+                sayOn(&~q, valueWord(high.kind));
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => left.nullable or low.nullable or high.nullable);
+        else if kind = e_logic then
+            let left: Value := valueOf(&~q, s, x, reach, wantOf(1, false));
+            let right: Value := valueOf(&~q, s, y, reach, wantOf(1, false));
+            if hasFailed(&q) then
+                return noValue();
+            end if;
+            if (left.kind /= 1) or (right.kind /= 1) then
+                refuseNode(&~q, 8052, node);
+                let sign: Index := nodeEntry(&q, node, f_two);
+                sayOn(&~q, valueWord(left.kind));
+                sayOn(&~q, " ");
+                sayUpper(&~q, sign);
+                sayOn(&~q, " ");
+                sayOn(&~q, valueWord(right.kind));
+                sayOn(&~q, ": ");
+                sayUpper(&~q, sign);
+                sayOn(&~q, " joins conditions");
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => left.nullable or right.nullable);
+        else if kind = e_count_star then
+            if not reach.aggregates then
+                refuseNode(&~q, 8053, node);
+                return noValue();
+            end if;
+            return Value(kind => 1, nullable => false);
+        else if kind = e_call then
+            return callValue(&~q, s, node, reach);
+        end if;
+        refuse(&~q, internal_code, 0, 0);
+        return noValue();
+    end;
+
+    -- A value that has to be a condition.
+    generic [R: Region, S: Region]
+    function checkCondition(q: &![Query, R], s: &[Schema, S], node: Index, reach: Reach, what: Span[Nat8, Static]): Unit is
+        let value: Value := valueOf(&~q, s, node, reach, wantOf(1, false));
+        if (not hasFailed(&q)) and (value.kind /= 1) then
+            refuseNode(&~q, 8069, node);
+            sayOn(&~q, what);
+            sayOn(&~q, " is ");
+            sayOn(&~q, valueWord(value.kind));
+            sayOn(&~q, ", and it has to be a condition");
+        end if;
+        return nil;
+    end;
+
+    -- Adds the name of a column to the text of the fault just kept: a
+    -- name of the schema when kept, else a text of the query.
+    generic [R: Region, S: Region]
+    function sayColumn(q: &![Query, R], s: &[Schema, S], name: Index, kept: Bool): Unit is
+        if kept then
+            sayKept(&~q, s, name);
+        else
+            sayTextOf(&~q, name);
+        end if;
+        return nil;
+    end;
+
+    -- A value that is stored into a column of a type: what a table that
+    -- is strict takes without a fault when the statement runs.
+    generic [R: Region, S: Region]
+    function store(q: &![Query, R], s: &[Schema, S], type_no: Index, not_null: Bool, node: Index, reach: Reach, name: Index, kept: Bool): Unit is
+        let value: Value := valueOf(&~q, s, node, reach, wantOf(type_no, not not_null));
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        if value.kind = 0 then
+            if not_null then
+                refuseNode(&~q, 8076, node);
+                sayOn(&~q, "NULL into ");
+                sayColumn(&~q, s, name, kept);
+                sayOn(&~q, ", which is NOT NULL");
+            end if;
+            return nil;
+        end if;
+        if not ((value.kind = type_no) or ((type_no = 2) and (value.kind = 1))) then
+            refuseNode(&~q, 8077, node);
+            sayOn(&~q, typeWord(value.kind));
+            sayOn(&~q, " into ");
+            sayColumn(&~q, s, name, kept);
+            sayOn(&~q, ", a ");
+            sayOn(&~q, typeWord(type_no));
+            sayOn(&~q, " column: a STRICT table refuses it");
+            return nil;
+        end if;
+        if value.nullable and not_null then
+            refuseNode(&~q, 8078, node);
+            sayOn(&~q, "a value that may be NULL into ");
+            sayColumn(&~q, s, name, kept);
+            sayOn(&~q, ", which is NOT NULL");
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- The columns of a row
+    ---
+
+    generic [R: Region]
+    function foundTotal(q: &[Query, R]): Index is
+        return bufferLength(foundOf(q)) / 5;
+    end;
+
+    generic [R: Region]
+    function foundEntry(q: &[Query, R], place: Index, entry: Index): Index is
+        return nth(foundOf(q), (place * 5) + entry);
+    end;
+
+    -- Adds a column to the row, or keeps the fault 8070 for a name that
+    -- cannot name a field.
+    generic [R: Region]
+    function addFound(q: &![Query, R], name: Index, type_no: Index, nullable: Bool, line: Index, column: Index): Unit is
+        if not isFieldName(textOf(&q, name)) then
+            refuse(&~q, 8070, line, column);
+            sayOn(&~q, "the column ");
+            sayTextOf(&~q, name);
+            sayOn(&~q, " cannot name a field of the row type: give it a name with AS");
+            return nil;
+        end if;
+        insertBack(foundMut(&~q), name);
+        insertBack(foundMut(&~q), type_no);
+        insertBack(foundMut(&~q), flagOf(nullable));
+        insertBack(foundMut(&~q), line);
+        insertBack(foundMut(&~q), column);
+        return nil;
+    end;
+
+    -- Adds every column of a table in reach to the row.
+    generic [R: Region, S: Region]
+    function addTableColumns(q: &![Query, R], s: &[Schema, S], place: Index, line: Index, at: Index): Unit is
+        let table: Index := scopeEntry(&q, place, 1);
+        let outer: Bool := scopeEntry(&q, place, 2) = 1;
+        let total: Index := columnTotal(s);
+        var column: Index := 0;
+        while (column < total) and (not hasFailed(&q)) do
+            if isColumnOf(s, column, table) then
+                let name: Index := adoptName(&~q, s, columnEntry(s, column, 1));
+                let nullable: Bool := (columnEntry(s, column, 3) = 0) or outer;
+                addFound(&~q, name, columnEntry(s, column, 2), nullable, line, at);
+            end if;
+            column := column + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The columns of the row a list of results gives.
+    generic [R: Region, S: Region]
+    function resultColumns(q: &![Query, R], s: &[Schema, S], first: Index, reach: Reach): Unit is
+        var item: Index := first;
+        while (item /= 0) and (not hasFailed(&q)) do
+            let kind: Index := nodeEntry(&q, item, 0);
+            let line: Index := nodeEntry(&q, item, f_line);
+            let at: Index := nodeEntry(&q, item, f_column);
+            if kind = n_star then
+                if reach.scope = 0 then
+                    refuse(&~q, 8071, line, at);
+                end if;
+                var place: Index := 0;
+                while place < reach.scope do
+                    addTableColumns(&~q, s, place, line, at);
+                    place := place + 1;
+                end while;
+            else if kind = n_table_star then
+                let name: Index := nodeEntry(&q, item, f_two);
+                var hits: Index := 0;
+                var entry: Index := 0;
+                var place: Index := 0;
+                while place < reach.scope do
+                    if sameWord(textOf(&q, scopeEntry(&q, place, 0)), textOf(&q, name)) then
+                        if hits = 0 then
+                            entry := place;
+                        end if;
+                        hits := hits + 1;
+                    end if;
+                    place := place + 1;
+                end while;
+                if hits = 1 then
+                    addTableColumns(&~q, s, entry, line, at);
+                else
+                    refuse(&~q, 8072, line, at);
+                    sayOn(&~q, "there is no table or alias ");
+                    sayTextOf(&~q, name);
+                    sayOn(&~q, " in this query");
+                end if;
+            else
+                let node: Index := nodeEntry(&q, item, f_x);
+                let value: Value := valueOf(&~q, s, node, reach, noWant());
+                if not hasFailed(&q) then
+                    let node_line: Index := nodeEntry(&q, node, f_line);
+                    let node_at: Index := nodeEntry(&q, node, f_column);
+                    if value.kind = 0 then
+                        refuse(&~q, 8073, node_line, node_at);
+                    else if nodeEntry(&q, item, f_y) = 1 then
+                        let name: Index := nodeEntry(&q, item, f_one);
+                        addFound(&~q, name, value.kind, value.nullable, node_line, node_at);
+                    else if nodeEntry(&q, node, 0) = e_col then
+                        let name: Index := nodeEntry(&q, node, f_two);
+                        addFound(&~q, name, value.kind, value.nullable, node_line, node_at);
+                    else
+                        refuse(&~q, 8074, node_line, node_at);
+                    end if;
+                end if;
+            end if;
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        let total: Index := foundTotal(&q);
+        var place: Index := 0;
+        while (place < total) and (not hasFailed(&q)) do
+            var same: Index := 0;
+            var other: Index := 0;
+            while other < total do
+                if sameWord(textOf(&q, foundEntry(&q, other, 0)), textOf(&q, foundEntry(&q, place, 0))) then
+                    same := same + 1;
+                end if;
+                other := other + 1;
+            end while;
+            if same > 1 then
+                let line: Index := foundEntry(&q, place, 3);
+                let at: Index := foundEntry(&q, place, 4);
+                refuse(&~q, 8075, line, at);
+                let called: Index := foundEntry(&q, place, 0);
+                sayOn(&~q, "two columns of the result are called ");
+                sayTextOf(&~q, called);
+                sayOn(&~q, ": rename one with AS");
+            end if;
+            place := place + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The columns a statement gives back with returning, when it has
+    -- that.
+    generic [R: Region, S: Region]
+    function returningColumns(q: &![Query, R], s: &[Schema, S], first: Index, reach: Reach): Unit is
+        if first /= 0 then
+            resultColumns(&~q, s, first, reach);
+            q->rows := true;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- The check of a statement
+    ---
+
+    -- Puts the table of a source in reach, or keeps the fault 8027.
+    generic [R: Region, S: Region]
+    function reachSource(q: &![Query, R], s: &[Schema, S], source: Index, outer: Bool): Unit is
+        let line: Index := nodeEntry(&q, source, f_line);
+        let at: Index := nodeEntry(&q, source, f_column);
+        let name: Index := nodeEntry(&q, source, f_two);
+        let table: Index := theTable(&~q, s, name, line, at);
+        if table = 0 then
+            return nil;
+        end if;
+        if nodeEntry(&q, source, f_y) = 1 then
+            let alias: Index := nodeEntry(&q, source, f_one);
+            pushScope(&~q, alias, table - 1, outer);
+        else
+            let alias: Index := adoptName(&~q, s, tableName(s, table - 1));
+            pushScope(&~q, alias, table - 1, outer);
+        end if;
+        return nil;
+    end;
+
+    -- Puts one table in reach, alone, under its own name.
+    generic [R: Region, S: Region]
+    function reachOnly(q: &![Query, R], s: &[Schema, S], table: Index): Unit is
+        clearScope(&~q);
+        let alias: Index := adoptName(&~q, s, tableName(s, table));
+        pushScope(&~q, alias, table, false);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function checkSelect(q: &![Query, R], s: &[Schema, S], st: Statement): Unit is
+        if st.source /= 0 then
+            reachSource(&~q, s, st.source, false);
+        end if;
+        var join: Index := st.joins;
+        while (join /= 0) and (not hasFailed(&q)) do
+            let before: Index := bufferLength(scopeOf(&q)) / 3;
+            let picked: Bool := nodeEntry(&q, join, f_x) = 1;
+            reachSource(&~q, s, join, picked);
+            if not hasFailed(&q) then
+                var place: Index := 0;
+                while place < before do
+                    if sameWord(textOf(&q, scopeEntry(&q, place, 0)), textOf(&q, scopeEntry(&q, before, 0))) then
+                        refuseNode(&~q, 8079, join);
+                        let alias: Index := scopeEntry(&q, before, 0);
+                        sayTextOf(&~q, alias);
+                        sayOn(&~q, " stands twice in FROM: give one an alias");
+                    end if;
+                    place := place + 1;
+                end while;
+                let on: Index := nodeEntry(&q, join, f_z);
+                if on /= 0 then
+                    checkCondition(&~q, s, on, Reach(scope => before + 1, aggregates => false), "the ON condition");
+                end if;
+            end if;
+            join := nodeEntry(&q, join, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        let scope: Index := bufferLength(scopeOf(&q)) / 3;
+        let plain: Reach := Reach(scope => scope, aggregates => false);
+        let grouped: Reach := Reach(scope => scope, aggregates => true);
+        if st.condition /= 0 then
+            checkCondition(&~q, s, st.condition, plain, "the WHERE condition");
+        end if;
+        var item: Index := st.group;
+        while item /= 0 do
+            ignore(valueOf(&~q, s, item, plain, noWant()));
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        resultColumns(&~q, s, st.list, grouped);
+        if st.having /= 0 then
+            checkCondition(&~q, s, st.having, grouped, "the HAVING condition");
+        end if;
+        item := st.order;
+        while (item /= 0) and (not hasFailed(&q)) do
+            let kind: Index := nodeEntry(&q, item, 0);
+            var checked: Bool := kind /= e_int;
+            if (kind = e_col) and (nodeEntry(&q, item, f_x) = 0) then
+                let name: Index := nodeEntry(&q, item, f_two);
+                var is_result: Bool := false;
+                var place: Index := 0;
+                while place < foundTotal(&q) do
+                    if sameWord(textOf(&q, foundEntry(&q, place, 0)), textOf(&q, name)) then
+                        is_result := true;
+                    end if;
+                    place := place + 1;
+                end while;
+                var is_column: Bool := false;
+                place := 0;
+                while place < scope do
+                    if findColumn(&q, s, scopeEntry(&q, place, 1), name) /= 0 then
+                        is_column := true;
+                    end if;
+                    place := place + 1;
+                end while;
+                checked := not (is_result and (not is_column));
+            end if;
+            if checked then
+                ignore(valueOf(&~q, s, item, grouped, noWant()));
+            end if;
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        item := st.limit;
+        while (item /= 0) and (not hasFailed(&q)) do
+            let value: Value := valueOf(&~q, s, item, plain, wantOf(1, false));
+            if (not hasFailed(&q)) and ((value.kind /= 1) or value.nullable) then
+                refuseNode(&~q, 8081, item);
+            end if;
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        q->rows := true;
+        q->writes := false;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function checkInsert(q: &![Query, R], s: &[Schema, S], st: Statement): Unit is
+        let found: Index := theTable(&~q, s, st.name, st.line, st.column);
+        if found = 0 then
+            return nil;
+        end if;
+        let table: Index := found - 1;
+        var named: Buffer[Index] := allocateEmpty();
+        if st.flag then
+            var item: Index := st.list;
+            while (item /= 0) and (not hasFailed(&q)) do
+                var earlier: Index := st.list;
+                while earlier /= item do
+                    if sameWord(textOf(&q, nodeEntry(&q, earlier, f_two)), textOf(&q, nodeEntry(&q, item, f_two))) then
+                        refuseNode(&~q, 8082, item);
+                        let twice: Index := nodeEntry(&q, item, f_two);
+                        sayTextOf(&~q, twice);
+                        sayOn(&~q, " is named twice");
+                    end if;
+                    earlier := nodeEntry(&q, earlier, f_next);
+                end while;
+                item := nodeEntry(&q, item, f_next);
+            end while;
+            item := st.list;
+            while (item /= 0) and (not hasFailed(&q)) do
+                let line: Index := nodeEntry(&q, item, f_line);
+                let at: Index := nodeEntry(&q, item, f_column);
+                let picked: Index := nodeEntry(&q, item, f_two);
+                let column: Index := theColumn(&~q, s, table, picked, line, at);
+                if column /= 0 then
+                    insertBack(&!named, column - 1);
+                end if;
+                item := nodeEntry(&q, item, f_next);
+            end while;
+        else
+            var column: Index := 0;
+            while column < columnTotal(s) do
+                if isColumnOf(s, column, table) then
+                    insertBack(&!named, column);
+                end if;
+                column := column + 1;
+            end while;
+        end if;
+        let count: Index := bufferLength(&named);
+        var column: Index := 0;
+        while (column < columnTotal(s)) and (not hasFailed(&q)) do
+            if isColumnOf(s, column, table) and (columnEntry(s, column, 3) = 1) and (columnEntry(s, column, 4) = 0) then
+                var given: Bool := false;
+                var place: Index := 0;
+                while place < count do
+                    if nth(&named, place) = column then
+                        given := true;
+                    end if;
+                    place := place + 1;
+                end while;
+                if not given then
+                    refuse(&~q, 8083, st.line, st.column);
+                    sayOn(&~q, "the INSERT leaves out ");
+                    sayKept(&~q, s, columnEntry(s, column, 1));
+                    sayOn(&~q, ", which is NOT NULL and has no DEFAULT");
+                end if;
+            end if;
+            column := column + 1;
+        end while;
+        if (st.source = 0) and (count > 0) and st.flag then
+            refuse(&~q, 8084, st.line, st.column);
+        end if;
+        let nothing: Reach := Reach(scope => 0, aggregates => false);
+        var row: Index := st.source;
+        while (row /= 0) and (not hasFailed(&q)) do
+            if nodeEntry(&q, row, f_z) /= count then
+                refuse(&~q, 8085, st.line, st.column);
+                let given: Index := nodeEntry(&q, row, f_z);
+                sayOn(&~q, "a row of ");
+                sayCount(&~q, given);
+                sayOn(&~q, " values for ");
+                sayCount(&~q, count);
+                sayOn(&~q, " columns");
+            else
+                var value: Index := nodeEntry(&q, row, f_x);
+                var place: Index := 0;
+                while (value /= 0) and (place < count) and (not hasFailed(&q)) do
+                    let target: Index := nth(&named, place);
+                    store(&~q, s, columnEntry(s, target, 2), columnEntry(s, target, 3) = 1, value, nothing, columnEntry(s, target, 1), true);
+                    value := nodeEntry(&q, value, f_next);
+                    place := place + 1;
+                end while;
+            end if;
+            row := nodeEntry(&q, row, f_next);
+        end while;
+        destroyFree(named);
+        if not hasFailed(&q) then
+            reachOnly(&~q, s, table);
+            returningColumns(&~q, s, st.returning, Reach(scope => 1, aggregates => false));
+        end if;
+        q->writes := true;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function checkUpdate(q: &![Query, R], s: &[Schema, S], st: Statement): Unit is
+        let found: Index := theTable(&~q, s, st.name, st.line, st.column);
+        if found = 0 then
+            return nil;
+        end if;
+        let table: Index := found - 1;
+        let reach: Reach := Reach(scope => 1, aggregates => false);
+        reachOnly(&~q, s, table);
+        var item: Index := st.list;
+        while (item /= 0) and (not hasFailed(&q)) do
+            let line: Index := nodeEntry(&q, item, f_line);
+            let at: Index := nodeEntry(&q, item, f_column);
+            let picked: Index := nodeEntry(&q, item, f_two);
+            let column: Index := theColumn(&~q, s, table, picked, line, at);
+            if column /= 0 then
+                let value: Index := nodeEntry(&q, item, f_x);
+                store(&~q, s, columnEntry(s, column - 1, 2), columnEntry(s, column - 1, 3) = 1, value, reach, columnEntry(s, column - 1, 1), true);
+            end if;
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        if (st.condition /= 0) and (not hasFailed(&q)) then
+            checkCondition(&~q, s, st.condition, reach, "the WHERE condition");
+        end if;
+        if not hasFailed(&q) then
+            returningColumns(&~q, s, st.returning, reach);
+        end if;
+        q->writes := true;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function checkDelete(q: &![Query, R], s: &[Schema, S], st: Statement): Unit is
+        let found: Index := theTable(&~q, s, st.name, st.line, st.column);
+        if found = 0 then
+            return nil;
+        end if;
+        let reach: Reach := Reach(scope => 1, aggregates => false);
+        reachOnly(&~q, s, found - 1);
+        if st.condition /= 0 then
+            checkCondition(&~q, s, st.condition, reach, "the WHERE condition");
+        end if;
+        if not hasFailed(&q) then
+            returningColumns(&~q, s, st.returning, reach);
+        end if;
+        q->writes := true;
+        return nil;
+    end;
+
+    -- Checks a statement of a query against the schema.
+    generic [R: Region, S: Region]
+    function checkStatement(q: &![Query, R], s: &[Schema, S], st: Statement): Unit is
+        clearScope(&~q);
+        while bufferLength(foundOf(&q)) > 0 do
+            ignore(removeLast(foundMut(&~q)));
+        end while;
+        q->rows := false;
+        q->writes := false;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        if st.kind = s_select then
+            checkSelect(&~q, s, st);
+        else if st.kind = s_insert then
+            checkInsert(&~q, s, st);
+        else if st.kind = s_update then
+            checkUpdate(&~q, s, st);
+        else if st.kind = s_delete then
+            checkDelete(&~q, s, st);
+        else
+            refuse(&~q, internal_code, 0, 0);
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Replaying a migration
+    ---
+
+    -- The number of the type a column is defined with, or 0 with one of
+    -- the faults 8086 to 8088.
+    generic [R: Region]
+    function definedType(q: &![Query, R], coldef: Index): Index is
+        let written: Index := nodeEntry(&q, coldef, f_one);
+        if sameWord(textOf(&q, written), "INT") or sameWord(textOf(&q, written), "INTEGER") then
+            return 1;
+        else if sameWord(textOf(&q, written), "REAL") then
+            return 2;
+        else if sameWord(textOf(&q, written), "TEXT") then
+            return 3;
+        else if sameWord(textOf(&q, written), "BLOB") then
+            return 4;
+        else if sameWord(textOf(&q, written), "ANY") then
+            refuseNode(&~q, 8086, coldef);
+            let cname: Index := nodeEntry(&q, coldef, f_two);
+            sayTextOf(&~q, cname);
+            sayOn(&~q, " is ANY: a column the compiler checks against has one of INT, INTEGER, REAL, TEXT, BLOB");
+            return 0;
+        else if spanLength(textOf(&q, written)) = 0 then
+            refuseNode(&~q, 8087, coldef);
+            let cname: Index := nodeEntry(&q, coldef, f_two);
+            sayTextOf(&~q, cname);
+            sayOn(&~q, " has no type: a STRICT table gives every column one");
+            return 0;
+        end if;
+        refuseNode(&~q, 8088, coldef);
+        let cname: Index := nodeEntry(&q, coldef, f_two);
+        sayTextOf(&~q, cname);
+        sayOn(&~q, " is ");
+        sayUpper(&~q, written);
+        sayOn(&~q, ", which is not a STRICT type: INT, INTEGER, REAL, TEXT, BLOB");
+        return 0;
+    end;
+
+    -- Checks what a references names: the table, which may be the one
+    -- that is being made, and its columns.
+    generic [R: Region, S: Region]
+    function checkReferences(q: &![Query, R], s: &[Schema, S], self: Index, reference: Index): Unit is
+        let line: Index := nodeEntry(&q, reference, f_line);
+        let at: Index := nodeEntry(&q, reference, f_column);
+        let name: Index := nodeEntry(&q, reference, f_two);
+        var table: Index := self;
+        if not sameWord(keptName(s, tableName(s, self)), textOf(&q, name)) then
+            let found: Index := theTable(&~q, s, name, line, at);
+            if found = 0 then
+                return nil;
+            end if;
+            table := found - 1;
+        end if;
+        var item: Index := nodeEntry(&q, reference, f_x);
+        while (item /= 0) and (not hasFailed(&q)) do
+            let picked: Index := nodeEntry(&q, item, f_two);
+            ignore(theColumn(&~q, s, table, picked, line, at));
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        return nil;
+    end;
+
+    -- Checks that every name of a list is a column of a table, each at
+    -- its own place.
+    generic [R: Region, S: Region]
+    function checkNames(q: &![Query, R], s: &[Schema, S], table: Index, first: Index): Unit is
+        var item: Index := first;
+        while (item /= 0) and (not hasFailed(&q)) do
+            let line: Index := nodeEntry(&q, item, f_line);
+            let at: Index := nodeEntry(&q, item, f_column);
+            let picked: Index := nodeEntry(&q, item, f_two);
+            ignore(theColumn(&~q, s, table, picked, line, at));
+            item := nodeEntry(&q, item, f_next);
+        end while;
+        return nil;
+    end;
+
+    -- Whether a name is one of the names of the primary keys a table is
+    -- given as constraints.
+    generic [R: Region]
+    function inTableKey(q: &[Query, R], st: Statement, name: Index): Bool is
+        var constraint: Index := st.joins;
+        while constraint /= 0 do
+            if nodeEntry(q, constraint, 0) = n_primary then
+                var item: Index := nodeEntry(q, constraint, f_x);
+                while item /= 0 do
+                    if sameWord(textOf(q, nodeEntry(q, item, f_two)), textOf(q, name)) then
+                        return true;
+                    end if;
+                    item := nodeEntry(q, item, f_next);
+                end while;
+            end if;
+            constraint := nodeEntry(q, constraint, f_next);
+        end while;
+        return false;
+    end;
+
+    generic [R: Region, S: Region]
+    function applyCreateTable(q: &![Query, R], s: &![Schema, S], st: Statement): Unit is
+        if findTable(&q, &s, st.name) /= 0 then
+            if not st.flag then
+                refuse(&~q, 8089, st.line, st.column);
+                sayOn(&~q, "table ");
+                sayTextOf(&~q, st.name);
+                sayOn(&~q, " exists already");
+            end if;
+            return nil;
+        end if;
+        if not st.strict then
+            refuse(&~q, 8090, st.line, st.column);
+            sayOn(&~q, "table ");
+            sayTextOf(&~q, st.name);
+            sayOn(&~q, " is not STRICT: without STRICT, SQLite stores a value of any type in any column, and the types the compiler checks would not hold");
+            return nil;
+        end if;
+        var coldef: Index := st.list;
+        var column_keys: Index := 0;
+        while (coldef /= 0) and (not hasFailed(&q)) do
+            var earlier: Index := st.list;
+            while earlier /= coldef do
+                if sameWord(textOf(&q, nodeEntry(&q, earlier, f_two)), textOf(&q, nodeEntry(&q, coldef, f_two))) then
+                    refuseNode(&~q, 8091, coldef);
+                    let cname: Index := nodeEntry(&q, coldef, f_two);
+                    sayOn(&~q, "column ");
+                    sayTextOf(&~q, cname);
+                    sayOn(&~q, " is defined twice");
+                end if;
+                earlier := nodeEntry(&q, earlier, f_next);
+            end while;
+            if ((nodeEntry(&q, coldef, f_x) / 2) % 2) = 1 then
+                column_keys := column_keys + 1;
+            end if;
+            coldef := nodeEntry(&q, coldef, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        var key_names: Index := 0;
+        var constraint: Index := st.joins;
+        while constraint /= 0 do
+            if nodeEntry(&q, constraint, 0) = n_primary then
+                var item: Index := nodeEntry(&q, constraint, f_x);
+                while item /= 0 do
+                    key_names := key_names + 1;
+                    item := nodeEntry(&q, item, f_next);
+                end while;
+            end if;
+            constraint := nodeEntry(&q, constraint, f_next);
+        end while;
+        var keys: Index := column_keys;
+        if key_names > 0 then
+            keys := keys + 1;
+        end if;
+        if keys > 1 then
+            refuse(&~q, 8092, st.line, st.column);
+            sayOn(&~q, "table ");
+            sayTextOf(&~q, st.name);
+            sayOn(&~q, " has more than one PRIMARY KEY");
+            return nil;
+        end if;
+        constraint := st.joins;
+        while constraint /= 0 do
+            if nodeEntry(&q, constraint, 0) = n_primary then
+                var item: Index := nodeEntry(&q, constraint, f_x);
+                while item /= 0 do
+                    var defined: Bool := false;
+                    coldef := st.list;
+                    while coldef /= 0 do
+                        if sameWord(textOf(&q, nodeEntry(&q, coldef, f_two)), textOf(&q, nodeEntry(&q, item, f_two))) then
+                            defined := true;
+                        end if;
+                        coldef := nodeEntry(&q, coldef, f_next);
+                    end while;
+                    if not defined then
+                        refuse(&~q, 8093, st.line, st.column);
+                        let key: Index := nodeEntry(&q, item, f_two);
+                        sayOn(&~q, "the PRIMARY KEY names ");
+                        sayTextOf(&~q, key);
+                        sayOn(&~q, ", which is not a column of ");
+                        sayTextOf(&~q, st.name);
+                    end if;
+                    item := nodeEntry(&q, item, f_next);
+                end while;
+            end if;
+            constraint := nodeEntry(&q, constraint, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        let table: Index := tableTotal(&s);
+        let table_name: Index := keepName(&~s, textOf(&q, st.name));
+        insertBack(schemaTablesMut(&~s), table_name);
+        insertBack(schemaTablesMut(&~s), 2);
+        let first_column: Index := columnTotal(&s);
+        coldef := st.list;
+        while (coldef /= 0) and (not hasFailed(&q)) do
+            let type_no: Index := definedType(&~q, coldef);
+            if type_no /= 0 then
+                let flags: Index := nodeEntry(&q, coldef, f_x);
+                let name: Index := nodeEntry(&q, coldef, f_two);
+                let primary: Bool := ((flags / 2) % 2) = 1;
+                let in_key: Bool := primary or inTableKey(&q, st, name);
+                let whole_key: Bool := primary or (key_names = 1);
+                let row_id: Bool := (not st.rowless) and sameWord(textOf(&q, nodeEntry(&q, coldef, f_one)), "INTEGER") and in_key
+                    and whole_key;
+                let kept: Index := keepName(&~s, textOf(&q, name));
+                addColumn(&~s, table, kept, type_no, ((flags % 2) = 1) or in_key, ((flags / 4) = 1) or row_id);
+            end if;
+            coldef := nodeEntry(&q, coldef, f_next);
+        end while;
+        let nothing: Reach := Reach(scope => 0, aggregates => false);
+        var column: Index := first_column;
+        coldef := st.list;
+        while (coldef /= 0) and (not hasFailed(&q)) do
+            let default: Index := nodeEntry(&q, coldef, f_y);
+            if default /= 0 then
+                store(&~q, &s, columnEntry(&s, column, 2), columnEntry(&s, column, 3) = 1, default, nothing, columnEntry(&s, column, 1), true);
+            end if;
+            var reference: Index := nodeEntry(&q, coldef, f_deep);
+            while (reference /= 0) and (not hasFailed(&q)) do
+                checkReferences(&~q, &s, table, reference);
+                reference := nodeEntry(&q, reference, f_next);
+            end while;
+            column := column + 1;
+            coldef := nodeEntry(&q, coldef, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        clearScope(&~q);
+        pushScope(&~q, st.name, table, false);
+        let own: Reach := Reach(scope => 1, aggregates => false);
+        coldef := st.list;
+        while (coldef /= 0) and (not hasFailed(&q)) do
+            var check: Index := nodeEntry(&q, coldef, f_z);
+            while (check /= 0) and (not hasFailed(&q)) do
+                let picked: Index := nodeEntry(&q, check, f_x);
+                checkCondition(&~q, &s, picked, own, "a CHECK");
+                check := nodeEntry(&q, check, f_next);
+            end while;
+            coldef := nodeEntry(&q, coldef, f_next);
+        end while;
+        constraint := st.joins;
+        while (constraint /= 0) and (not hasFailed(&q)) do
+            let kind: Index := nodeEntry(&q, constraint, 0);
+            if (kind = n_primary) or (kind = n_unique) then
+                let picked: Index := nodeEntry(&q, constraint, f_x);
+                checkNames(&~q, &s, table, picked);
+            else if kind = n_check then
+                let picked: Index := nodeEntry(&q, constraint, f_x);
+                checkCondition(&~q, &s, picked, own, "a CHECK");
+            else
+                let picked: Index := nodeEntry(&q, constraint, f_x);
+                checkNames(&~q, &s, table, picked);
+                if not hasFailed(&q) then
+                    let referenced: Index := nodeEntry(&q, constraint, f_y);
+                    checkReferences(&~q, &s, table, referenced);
+                end if;
+            end if;
+            constraint := nodeEntry(&q, constraint, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        storeNth(schemaTablesMut(&~s), (table * 2) + 1, 1);
+        s->live := s->live + 1;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function applyAddColumn(q: &![Query, R], s: &![Schema, S], st: Statement): Unit is
+        let found: Index := theTable(&~q, &s, st.name, st.line, st.column);
+        if found = 0 then
+            return nil;
+        end if;
+        let table: Index := found - 1;
+        let coldef: Index := st.list;
+        let name: Index := nodeEntry(&q, coldef, f_two);
+        let flags: Index := nodeEntry(&q, coldef, f_x);
+        let not_null: Bool := (flags % 2) = 1;
+        let defaulted: Bool := (flags / 4) = 1;
+        if findColumn(&q, &s, table, name) /= 0 then
+            refuseNode(&~q, 8094, coldef);
+            sayOn(&~q, "table ");
+            sayTextOf(&~q, st.name);
+            sayOn(&~q, " has a column ");
+            sayTextOf(&~q, name);
+            sayOn(&~q, " already");
+            return nil;
+        end if;
+        if ((flags / 2) % 2) = 1 then
+            refuseNode(&~q, 8095, coldef);
+            return nil;
+        end if;
+        if not_null and (not defaulted) then
+            refuseNode(&~q, 8096, coldef);
+            sayTextOf(&~q, name);
+            sayOn(&~q, " is NOT NULL without a DEFAULT, and SQLite refuses to add such a column to a table that has rows");
+            return nil;
+        end if;
+        let type_no: Index := definedType(&~q, coldef);
+        if type_no = 0 then
+            return nil;
+        end if;
+        let default: Index := nodeEntry(&q, coldef, f_y);
+        if default /= 0 then
+            store(&~q, &s, type_no, not_null, default, Reach(scope => 0, aggregates => false), name, false);
+        end if;
+        var reference: Index := nodeEntry(&q, coldef, f_deep);
+        while (reference /= 0) and (not hasFailed(&q)) do
+            checkReferences(&~q, &s, table, reference);
+            reference := nodeEntry(&q, reference, f_next);
+        end while;
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        let kept: Index := keepName(&~s, textOf(&q, name));
+        addColumn(&~s, table, kept, type_no, not_null, defaulted);
+        return nil;
+    end;
+
+    -- The index of a name, counted from 1, and 0 when there is none.
+    generic [R: Region, S: Region]
+    function findIndex(q: &[Query, R], s: &[Schema, S], name: Index): Index is
+        let total: Index := bufferLength(schemaIndexes(s)) / 3;
+        var place: Index := 0;
+        while place < total do
+            if nth(schemaIndexes(s), (place * 3) + 2) = 1 then
+                if sameWord(keptName(s, nth(schemaIndexes(s), place * 3)), textOf(q, name)) then
+                    return place + 1;
+                end if;
+            end if;
+            place := place + 1;
+        end while;
+        return 0;
+    end;
+
+    -- Replays one statement of a migration into the schema.
+    generic [R: Region, S: Region]
+    function applyStatement(q: &![Query, R], s: &![Schema, S], st: Statement): Unit is
+        if hasFailed(&q) then
+            return nil;
+        end if;
+        if st.kind = s_create_table then
+            applyCreateTable(&~q, &~s, st);
+        else if st.kind = s_add_column then
+            applyAddColumn(&~q, &~s, st);
+        else if st.kind = s_rename_table then
+            let found: Index := theTable(&~q, &s, st.name, st.line, st.column);
+            if found /= 0 then
+                if findTable(&q, &s, st.other) /= 0 then
+                    refuse(&~q, 8097, st.line, st.column);
+                    sayOn(&~q, "table ");
+                    sayTextOf(&~q, st.other);
+                    sayOn(&~q, " exists already");
+                else
+                    let kept: Index := keepName(&~s, textOf(&q, st.other));
+                    storeNth(schemaTablesMut(&~s), (found - 1) * 2, kept);
+                end if;
+            end if;
+        else if st.kind = s_rename_column then
+            let found: Index := theTable(&~q, &s, st.name, st.line, st.column);
+            if found /= 0 then
+                let column: Index := theColumn(&~q, &s, found - 1, st.other, st.other_line, st.other_column);
+                if column /= 0 then
+                    if findColumn(&q, &s, found - 1, st.second) /= 0 then
+                        refuse(&~q, 8098, st.other_line, st.other_column);
+                        sayOn(&~q, "table ");
+                        sayTextOf(&~q, st.name);
+                        sayOn(&~q, " has a column ");
+                        sayTextOf(&~q, st.second);
+                        sayOn(&~q, " already");
+                    else
+                        let kept: Index := keepName(&~s, textOf(&q, st.second));
+                        storeNth(schemaColumnsMut(&~s), ((column - 1) * 6) + 1, kept);
+                    end if;
+                end if;
+            end if;
+        else if st.kind = s_drop_column then
+            let found: Index := theTable(&~q, &s, st.name, st.line, st.column);
+            if found /= 0 then
+                let column: Index := theColumn(&~q, &s, found - 1, st.other, st.other_line, st.other_column);
+                if column /= 0 then
+                    var left: Index := 0;
+                    var other: Index := 0;
+                    while other < columnTotal(&s) do
+                        if isColumnOf(&s, other, found - 1) and (other /= (column - 1)) then
+                            left := left + 1;
+                        end if;
+                        other := other + 1;
+                    end while;
+                    if left = 0 then
+                        refuse(&~q, 8099, st.other_line, st.other_column);
+                    else
+                        storeNth(schemaColumnsMut(&~s), ((column - 1) * 6) + 5, 0);
+                    end if;
+                end if;
+            end if;
+        else if st.kind = s_drop_table then
+            let found: Index := findTable(&q, &s, st.name);
+            if found /= 0 then
+                let total: Index := bufferLength(schemaIndexes(&s)) / 3;
+                var place: Index := 0;
+                while place < total do
+                    if nth(schemaIndexes(&s), (place * 3) + 1) = (found - 1) then
+                        storeNth(schemaIndexesMut(&~s), (place * 3) + 2, 0);
+                    end if;
+                    place := place + 1;
+                end while;
+                storeNth(schemaTablesMut(&~s), ((found - 1) * 2) + 1, 0);
+                s->live := s->live - 1;
+            else if not st.flag then
+                refuse(&~q, 8100, st.line, st.column);
+                sayOn(&~q, "there is no table ");
+                sayTextOf(&~q, st.name);
+                sayOn(&~q, " to drop");
+            end if;
+        else if st.kind = s_create_index then
+            if findIndex(&q, &s, st.name) /= 0 then
+                if not st.flag then
+                    refuse(&~q, 8101, st.line, st.column);
+                    sayOn(&~q, "index ");
+                    sayTextOf(&~q, st.name);
+                    sayOn(&~q, " exists already");
+                end if;
+            else
+                let found: Index := theTable(&~q, &s, st.other, st.other_line, st.other_column);
+                if found /= 0 then
+                    checkNames(&~q, &s, found - 1, st.list);
+                    if (st.condition /= 0) and (not hasFailed(&q)) then
+                        reachOnly(&~q, &s, found - 1);
+                        checkCondition(&~q, &s, st.condition, Reach(scope => 1, aggregates => false), "the WHERE of an index");
+                    end if;
+                    if not hasFailed(&q) then
+                        let kept: Index := keepName(&~s, textOf(&q, st.name));
+                        insertBack(schemaIndexesMut(&~s), kept);
+                        insertBack(schemaIndexesMut(&~s), found - 1);
+                        insertBack(schemaIndexesMut(&~s), 1);
+                    end if;
+                end if;
+            end if;
+        else if st.kind = s_drop_index then
+            let found: Index := findIndex(&q, &s, st.name);
+            if found /= 0 then
+                storeNth(schemaIndexesMut(&~s), ((found - 1) * 3) + 2, 0);
+            else if not st.flag then
+                refuse(&~q, 8102, st.line, st.column);
+                sayOn(&~q, "there is no index ");
+                sayTextOf(&~q, st.name);
+                sayOn(&~q, " to drop");
+            end if;
+        else if st.kind = s_select then
+            refuse(&~q, internal_code, 0, 0);
+        else
+            checkStatement(&~q, &s, st);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function queryText(query: &[Query, R]): Span[Nat8, R] is
+        return wholeSpan(&(query->said));
+    end;
+
+    generic [R: Region]
+    function faultOf(q: &[Query, R]): SqlFault is
+        if q->code = 0 then
+            return SqlFault(refused => false, code => 0, line => 0, column => 0);
+        end if;
+        var code: Index := q->code;
+        if code > 9999 then
+            code := internal_code;
+        end if;
+        return SqlFault(refused => true, code => code, line => q->fault_line, column => q->fault_column);
+    end;
+
+    generic [R: Region, T: Region]
+    function replayMigration(schema: &![Schema, R], text: Span[Nat8, T]): SqlFault is
+        var said: Buffer[Nat8] := allocateEmpty();
+        let fault: SqlFault := replayMigrationSaying(&~schema, text, &!said);
+        destroyFree(said);
+        return fault;
+    end;
+
+    generic [R: Region, T: Region, O: Region]
+    function replayMigrationSaying(schema: &![Schema, R], text: Span[Nat8, T], said: &![Buffer[Nat8], O]): SqlFault is
+        var q: Query := makeQuery();
+        readTokens(&!q, text);
+        if not hasFailed(&q) then
+            let last: Index := lastToken(&q);
+            var token: Index := 0;
+            var going: Bool := true;
+            while going and (token < last) do
+                if tokenKind(&q, token) = t_param then
+                    refuseToken(&!q, 8109, token);
+                    going := false;
+                end if;
+                token := token + 1;
+            end while;
+        end if;
+        while tokenKind(&q, current(&q)) /= t_eof do
+            if not acceptSign(&!q, ";") then
+                let st: Statement := parseStatement(&!q, true);
+                let next: Index := current(&q);
+                if (tokenKind(&q, next) /= t_eof) and (not isSign(&q, next, ";")) then
+                    refuseToken(&!q, 8108, next);
+                    sayOn(&!q, "expected ; after the statement, found ");
+                    sayToken(&!q, next);
+                end if;
+                applyStatement(&!q, &~schema, st);
+            end if;
+        end while;
+        let fault: SqlFault := faultOf(&q);
+        appendSpan(&~said, queryText(&q));
+        destroyQuery(q);
+        return fault;
+    end;
+
+    generic [R: Region, T: Region]
+    function checkQuery(schema: &[Schema, R], text: Span[Nat8, T], given: Index): Query is
+        var q: Query := makeQuery();
+        readTokens(&!q, text);
+        let st: Statement := parseStatement(&!q, false);
+        ignore(acceptSign(&!q, ";"));
+        let next: Index := current(&q);
+        if tokenKind(&q, next) /= t_eof then
+            refuseToken(&!q, 8111, next);
+            sayOn(&!q, "one statement per query; found ");
+            sayToken(&!q, next);
+            sayOn(&!q, " after it");
+        end if;
+        if q.parameters /= given then
+            refuse(&!q, 8112, 0, 0);
+            sayOn(&!q, "the SQL has ");
+            let parameters: Index := q.parameters;
+            sayCount(&!q, parameters);
+            if parameters = 1 then
+                sayOn(&!q, " parameter and ");
+            else
+                sayOn(&!q, " parameters and ");
+            end if;
+            sayCount(&!q, given);
+            if given = 1 then
+                sayOn(&!q, " value is given");
+            else
+                sayOn(&!q, " values are given");
+            end if;
+        end if;
+        var place: Index := 0;
+        while place < q.parameters do
+            insertBack(valuesMut(&!q), 0);
+            insertBack(valuesMut(&!q), 0);
+            place := place + 1;
+        end while;
+        checkStatement(&!q, schema, st);
+        place := 0;
+        while (place < q.parameters) and (not hasFailed(&q)) do
+            if nth(valuesOf(&q), place * 2) = 0 then
+                refuse(&!q, internal_code, 0, 0);
+            end if;
+            place := place + 1;
+        end while;
+        if hasFailed(&q) then
+            q.columns := 0;
+        else
+            q.columns := foundTotal(&q);
+        end if;
+        return q;
+    end;
+
+    generic [R: Region]
+    function queryFault(query: &[Query, R]): SqlFault is
+        return faultOf(query);
+    end;
+
+    generic [R: Region]
+    function givesRows(query: &[Query, R]): Bool is
+        return query->rows and (query->code = 0);
+    end;
+
+    generic [R: Region]
+    function writesRows(query: &[Query, R]): Bool is
+        return query->writes;
+    end;
+
+    generic [R: Region]
+    function columnCount(query: &[Query, R]): Index is
+        return query->columns;
+    end;
+
+    generic [R: Region]
+    function columnName(query: &[Query, R], place: Index): Span[Nat8, R] is
+        return textOf(query, foundEntry(query, place, 0));
+    end;
+
+    generic [R: Region]
+    function columnType(query: &[Query, R], place: Index): Index is
+        let kind: Index := foundEntry(query, place, 1);
+        if (kind < 1) or (kind > 4) then
+            return 1;
+        end if;
+        return kind;
+    end;
+
+    generic [R: Region]
+    function columnIsNullable(query: &[Query, R], place: Index): Bool is
+        return foundEntry(query, place, 2) = 1;
+    end;
+
+    generic [R: Region]
+    function parameterCount(query: &[Query, R]): Index is
+        if (query->parameters * 2) > bufferLength(valuesOf(query)) then
+            return 0;
+        end if;
+        return query->parameters;
+    end;
+
+    generic [R: Region]
+    function parameterType(query: &[Query, R], place: Index): Index is
+        let kind: Index := nth(valuesOf(query), place * 2);
+        if kind > 4 then
+            return 0;
+        end if;
+        return kind;
+    end;
+
+    generic [R: Region]
+    function parameterIsNullable(query: &[Query, R], place: Index): Bool is
+        return nth(valuesOf(query), (place * 2) + 1) = 1;
+    end;
+end module body.

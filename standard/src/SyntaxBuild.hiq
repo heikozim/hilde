@@ -1,0 +1,1116 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    destroyString,
+    fromSpan,
+    asSpan,
+    length
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length as bufferLength,
+    nthRef,
+    nth,
+    removeFirst,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    removeLast
+);
+import Standard.Text (
+    equal,
+    trim
+);
+import Standard.File (
+    FileDescriptor,
+    FileKind,
+    openRead,
+    readExactly,
+    writeAll,
+    closeFile,
+    createNewFile,
+    removeFileIfThere,
+    createDirectory,
+    kindOfTarget,
+    kind_unknown,
+    kind_directory,
+    sameKind as sameFileKind,
+    Command as ChildCommand,
+    Process as Child,
+    ProcessStatus,
+    Running,
+    WaitFailure,
+    makeCommand,
+    addArgument,
+    addEnvironment,
+    spawnProcess,
+    waitProcess,
+    exitedNormally,
+    exitCode,
+    environmentValue,
+    makeNonblocking,
+    readWithin
+);
+
+module body Standard.SyntaxBuild is
+    ---
+    --- Programmes and their output
+    ---
+
+    generic [N: Region]
+    function programOnPath(name: Span[Nat8, N]): String is
+        case environmentValue("PATH") of
+            when Some(value as path: String) do
+                let found: String := onPathOf(asSpan(&path), name);
+                destroyString(path);
+                return found;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    -- The file of a programme name in the first directory of a value of
+    -- PATH that has it and is no directory, empty when none has.
+    generic [A: Region, N: Region]
+    function onPathOf(all: Span[Nat8, A], name: Span[Nat8, N]): String is
+        var first: Index := 0;
+        var i: Index := 0;
+        while i <= spanLength(all) do
+            var ends: Bool := i = spanLength(all);
+            if not ends then
+                ends := all[i] = ':';
+            end if;
+            if ends then
+                if i > first then
+                    var candidate: Buffer[Nat8] := allocateEmpty();
+                    appendSpan(&!candidate, spanPart(all, first, i - first));
+                    insertBack(&!candidate, '/');
+                    appendSpan(&!candidate, name);
+                    let kind: FileKind := kindOfTarget(wholeSpan(&candidate));
+                    if (not sameFileKind(kind, kind_unknown)) and (not sameFileKind(kind, kind_directory)) then
+                        let found: String := fromSpan(wholeSpan(&candidate));
+                        destroyFree(candidate);
+                        return found;
+                    end if;
+                    destroyFree(candidate);
+                end if;
+                first := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return fromSpan("");
+    end;
+
+    -- Hands a variable of this process on to a child when it is set.
+    generic [N: Region]
+    function passOn(command: ChildCommand, name: Span[Nat8, N]): ChildCommand is
+        case environmentValue(name) of
+            when Some(value as found: String) do
+                let given: ChildCommand := addEnvironment(command, name, asSpan(&found));
+                destroyString(found);
+                return given;
+            when None do
+                return command;
+        end case;
+    end;
+
+    -- The words of a command joined by blanks, as a message names it.
+    generic [W: Region, O: Region]
+    function appendWords(words: &[Buffer[String], W], out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := 0;
+        while i < bufferLength(words) do
+            if i > 0 then
+                insertBack(&~out, ' ');
+            end if;
+            appendSpan(&~out, asSpan(nthRef(words, i)));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Runs the programme of the first word with the others as its
+    -- arguments, found on the path when the word has no slash, with the
+    -- path, the variables of pkg-config and of zig and the home directory
+    -- as its whole environment.  Its output and its errors are read as
+    -- they come, so that neither pipe fills.  The answer is its exit
+    -- status, or -1 when it did not start or did not end normally.
+    generic [W: Region, O: Region, E: Region]
+    function runCaptured(words: &[Buffer[String], W], out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Int32 is
+        case commandOf(words, 0, bufferLength(words), false) of
+            when Some(value as command: ChildCommand) do
+                return runCommand(command, &~out, &~errors);
+            when None do
+                return -1;
+        end case;
+    end;
+
+    generic [W: Region, O: Region, E: Region]
+    function runInherited(words: &[Buffer[String], W], out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Int32 is
+        case commandOf(words, 0, bufferLength(words), true) of
+            when Some(value as command: ChildCommand) do
+                return runCommand(command, &~out, &~errors);
+            when None do
+                return -1;
+        end case;
+    end;
+
+    -- Runs a command and reads its output and its errors as they come, so
+    -- that neither pipe fills.  The answer is its exit status, or -1 when
+    -- it did not start or did not end normally.
+    generic [O: Region, E: Region]
+    function runCommand(command: ChildCommand, out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Int32 is
+        case spawnProcess(command) of
+            when Some(value as running: Running) do
+                let { process as child: Child, input: FileDescriptor, output: FileDescriptor, errors as error_pipe: FileDescriptor } :=
+                    running;
+                let closed_input: Bool := closeFile(input);
+                var reading: FileDescriptor := output;
+                var draining: FileDescriptor := error_pipe;
+                let output_waits: Bool := makeNonblocking(&!reading);
+                let errors_wait: Bool := makeNonblocking(&!draining);
+                var output_open: Bool := true;
+                var errors_open: Bool := true;
+                while output_open or errors_open do
+                    if output_open then
+                        output_open := readSome(&!reading, &~out);
+                    end if;
+                    if errors_open then
+                        errors_open := readSome(&!draining, &~errors);
+                    end if;
+                end while;
+                let closed_output: Bool := closeFile(reading);
+                let closed_errors: Bool := closeFile(draining);
+                let status: ProcessStatus := waitProcess(child);
+                if exitedNormally(status) then
+                    return exitCode(status);
+                end if;
+                return -1;
+            when None do
+                return -1;
+        end case;
+    end;
+
+    -- The command of the words from first_word up to stop: the programme of
+    -- the first, found on the path when it has no slash, with the others as
+    -- its arguments, and with inherit the environment of the compiler, else
+    -- the path, the variables of pkg-config and of zig and the home
+    -- directory as its whole environment.  None when there is no word or
+    -- the programme is not on the path.
+    generic [W: Region]
+    function commandOf(words: &[Buffer[String], W], first_word: Index, stop: Index, inherit: Bool): Option[ChildCommand] is
+        if first_word >= stop then
+            return None();
+        end if;
+        let first: Span[Nat8, W] := asSpan(nthRef(words, first_word));
+        var slash: Bool := false;
+        var i: Index := 0;
+        while i < spanLength(first) do
+            if first[i] = '/' then
+                slash := true;
+            end if;
+            i := i + 1;
+        end while;
+        var program: String := fromSpan(first);
+        if not slash then
+            destroyString(program);
+            program := programOnPath(first);
+            if length(&program) = 0 then
+                destroyString(program);
+                return None();
+            end if;
+        end if;
+        var command: ChildCommand := makeCommand(asSpan(&program));
+        destroyString(program);
+        var nth_word: Index := first_word + 1;
+        while nth_word < stop do
+            command := addArgument(command, asSpan(nthRef(words, nth_word)));
+            nth_word := nth_word + 1;
+        end while;
+        if inherit then
+            return Some(value => command);
+        end if;
+        case environmentValue("PATH") of
+            when Some(value as path: String) do
+                command := addEnvironment(command, "PATH", asSpan(&path));
+                destroyString(path);
+            when None do
+                command := addEnvironment(command, "PATH", "");
+        end case;
+        command := passOn(command, "PKG_CONFIG_PATH");
+        command := passOn(command, "PKG_CONFIG_LIBDIR");
+        command := passOn(command, "ZIG_GLOBAL_CACHE_DIR");
+        command := passOn(command, "ZIG_LOCAL_CACHE_DIR");
+        command := passOn(command, "HOME");
+        return Some(value => command);
+    end;
+
+    -- Reads what a pipe has within a short wait and appends it; false at
+    -- its end or when the kernel refused, true when more may come.
+    generic [F: Region, O: Region]
+    function readSome(file: &![FileDescriptor, F], out: &![Buffer[Nat8], O]): Bool is
+        case readWithin(&~file, 65536, 5) of
+            when Right(right as text: String) do
+                let more: Bool := length(&text) > 0;
+                appendSpan(&~out, asSpan(&text));
+                destroyString(text);
+                return more;
+            when Left(left as failure: WaitFailure) do
+                case failure of
+                    when WaitTimedOut do
+                        return true;
+                    when WaitFailed do
+                        return false;
+                end case;
+        end case;
+    end;
+
+    ---
+    --- The flags of a library
+    ---
+
+    generic [N: Region, F: Region]
+    function appendLibraryFlags(name: Span[Nat8, N], foreign_machine: Bool, flags: &![Buffer[String], F]): Unit is
+        if not foreign_machine then
+            if pkgFlags(name, &~flags) then
+                return nil;
+            end if;
+            var prefixed: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!prefixed, "lib");
+            appendSpan(&!prefixed, name);
+            if pkgFlags(wholeSpan(&prefixed), &~flags) then
+                destroyFree(prefixed);
+                return nil;
+            end if;
+            destroyFree(prefixed);
+        end if;
+        var plain: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!plain, "-l");
+        appendSpan(&!plain, name);
+        insertBack(&~flags, fromSpan(wholeSpan(&plain)));
+        destroyFree(plain);
+        return nil;
+    end;
+
+    -- Appends the flags pkg-config gives for a name, when it knows the
+    -- name and gives at least one; false otherwise, nothing appended.
+    generic [N: Region, F: Region]
+    function pkgFlags(name: Span[Nat8, N], flags: &![Buffer[String], F]): Bool is
+        var asked: Buffer[String] := allocateEmpty();
+        insertBack(&!asked, fromSpan("pkg-config"));
+        insertBack(&!asked, fromSpan("--exists"));
+        insertBack(&!asked, fromSpan(name));
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let known: Int32 := runCaptured(&asked, &!out, &!errors);
+        dropWords(asked);
+        destroyFree(out);
+        destroyFree(errors);
+        if known /= 0 then
+            return false;
+        end if;
+        var flags_asked: Buffer[String] := allocateEmpty();
+        insertBack(&!flags_asked, fromSpan("pkg-config"));
+        insertBack(&!flags_asked, fromSpan("--cflags"));
+        insertBack(&!flags_asked, fromSpan("--libs"));
+        insertBack(&!flags_asked, fromSpan(name));
+        var answer: Buffer[Nat8] := allocateEmpty();
+        var answer_errors: Buffer[Nat8] := allocateEmpty();
+        let given: Int32 := runCaptured(&flags_asked, &!answer, &!answer_errors);
+        dropWords(flags_asked);
+        destroyFree(answer_errors);
+        if given /= 0 then
+            destroyFree(answer);
+            return false;
+        end if;
+        let before: Index := bufferLength(&flags);
+        splitWords(wholeSpan(&answer), &~flags);
+        destroyFree(answer);
+        return bufferLength(&flags) > before;
+    end;
+
+    -- Appends the words of a text, split at blanks, tabs and line ends.
+    generic [T: Region, F: Region]
+    function splitWords(text: Span[Nat8, T], flags: &![Buffer[String], F]): Unit is
+        var first: Index := 0;
+        var i: Index := 0;
+        while i <= spanLength(text) do
+            var ends: Bool := i = spanLength(text);
+            if not ends then
+                ends := (text[i] = ' ') or (text[i] = '\t') or (text[i] = '\n');
+            end if;
+            if ends then
+                if i > first then
+                    insertBack(&~flags, fromSpan(spanPart(text, first, i - first)));
+                end if;
+                first := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    function dropWords(words: Buffer[String]): Unit is
+        var left: Buffer[String] := words;
+        while bufferLength(&left) > 0 do
+            destroyString(removeLast(&!left));
+        end while;
+        destroyEmpty(left);
+        return nil;
+    end;
+
+    ---
+    --- The temporary file
+    ---
+
+    -- A new file for the C in the temporary directory the environment
+    -- names, or else /tmp, named hilde_ with six hexadecimal figures and .c, made with
+    -- the mode 0600 only when nothing is at that name.  The path is
+    -- appended to path; false when no file could be made or written.
+    generic [C: Region, P: Region]
+    function writeTemporary(code: Span[Nat8, C], path: &![Buffer[Nat8], P]): Bool is
+        var tries: Index := 0;
+        while tries < 1000 do
+            var candidate: Buffer[Nat8] := allocateEmpty();
+            appendTemporaryDirectory(&!candidate);
+            appendSpan(&!candidate, "hilde_");
+            if not appendRandomHex(&!candidate) then
+                destroyFree(candidate);
+                return false;
+            end if;
+            appendSpan(&!candidate, ".c");
+            case createNewFile(wholeSpan(&candidate), 384) of
+                when Some(value as opened: FileDescriptor) do
+                    var file: FileDescriptor := opened;
+                    let written: Bool := writeAll(&!file, code);
+                    let closed: Bool := closeFile(file);
+                    appendSpan(&~path, wholeSpan(&candidate));
+                    destroyFree(candidate);
+                    return written and closed;
+                when None do
+                    destroyFree(candidate);
+            end case;
+            tries := tries + 1;
+        end while;
+        return false;
+    end;
+
+    -- The temporary directory with a slash after it.
+    generic [O: Region]
+    function appendTemporaryDirectory(out: &![Buffer[Nat8], O]): Unit is
+        var dir: String := fromSpan("/tmp");
+        case environmentValue("TMPDIR") of
+            when Some(value as found: String) do
+                destroyString(dir);
+                dir := found;
+            when None do
+                skip;
+        end case;
+        appendSlashed(asSpan(&dir), &~out);
+        destroyString(dir);
+        return nil;
+    end;
+
+    -- A directory with a slash after it, unless it ends with one.
+    generic [D: Region, O: Region]
+    function appendSlashed(dir: Span[Nat8, D], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, dir);
+        let size: Index := spanLength(dir);
+        var slashed: Bool := false;
+        if size > 0 then
+            slashed := dir[size - 1] = '/';
+        end if;
+        if not slashed then
+            insertBack(&~out, '/');
+        end if;
+        return nil;
+    end;
+
+    -- Six hexadecimal figures from three bytes of /dev/urandom.
+    generic [O: Region]
+    function appendRandomHex(out: &![Buffer[Nat8], O]): Bool is
+        case openRead("/dev/urandom") of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let bytes: Option[String] := readExactly(&!file, 3);
+                let closed: Bool := closeFile(file);
+                case bytes of
+                    when Some(value as random: String) do
+                        appendHex(asSpan(&random), &~out);
+                        destroyString(random);
+                        return true;
+                    when None do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Two small hexadecimal figures for every byte.
+    generic [B: Region, O: Region]
+    function appendHex(bytes: Span[Nat8, B], out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789abcdef";
+        var i: Index := 0;
+        while i < spanLength(bytes) do
+            let byte: Nat8 := bytes[i];
+            insertBack(&~out, figures[byteIndex(byte / 16)]);
+            insertBack(&~out, figures[byteIndex(byte % 16)]);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- A byte as an index.
+    function byteIndex(byte: Nat8): Index is
+        case toIndex(byte) of
+            when Some(value as found: Index) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    ---
+    --- The build
+    ---
+
+    generic [C: Region, L: Region, X: Region, O: Region, M: Region]
+    function buildOneFile(code: Span[Nat8, C], libraries: &[Buffer[String], L], cross: Span[Nat8, X], foreign_machine: Bool,
+        output: Span[Nat8, O], message: &![Buffer[Nat8], M]): Index is
+        var path: Buffer[Nat8] := allocateEmpty();
+        if not writeTemporary(code, &!path) then
+            if bufferLength(&path) > 0 then
+                let gone: Bool := removeFileIfThere(wholeSpan(&path));
+            end if;
+            appendSpan(&~message, "the C cannot be written to the temporary directory");
+            destroyFree(path);
+            return 1015;
+        end if;
+        var words: Buffer[String] := allocateEmpty();
+        appendCompiler(cross, &!words);
+        insertBack(&!words, fromSpan("-std=c17"));
+        insertBack(&!words, fromSpan("-Wall"));
+        insertBack(&!words, fromSpan("-Wextra"));
+        insertBack(&!words, fromSpan("-O2"));
+        insertBack(&!words, fromSpan("-fno-strict-aliasing"));
+        insertBack(&!words, fromSpan(wholeSpan(&path)));
+        var nth_library: Index := 0;
+        while nth_library < bufferLength(libraries) do
+            appendLibraryFlags(asSpan(nthRef(libraries, nth_library)), foreign_machine, &!words);
+            nth_library := nth_library + 1;
+        end while;
+        insertBack(&!words, fromSpan("-o"));
+        insertBack(&!words, fromSpan(output));
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let status: Int32 := runCaptured(&words, &!out, &!errors);
+        let gone: Bool := removeFileIfThere(wholeSpan(&path));
+        destroyFree(path);
+        var fault: Index := 0;
+        if status /= 0 then
+            appendCompilerFailure(&words, status, wholeSpan(&out), wholeSpan(&errors), &~message);
+            fault := 1014;
+        end if;
+        dropWords(words);
+        destroyFree(out);
+        destroyFree(errors);
+        return fault;
+    end;
+
+    generic [C: Region, L: Region, X: Region, O: Region, M: Region]
+    function buildLibrary(code: Span[Nat8, C], libraries: &[Buffer[String], L], cross: Span[Nat8, X], foreign_machine: Bool,
+        shared: Bool, output: Span[Nat8, O], message: &![Buffer[Nat8], M]): Index is
+        var path: Buffer[Nat8] := allocateEmpty();
+        if not writeTemporary(code, &!path) then
+            if bufferLength(&path) > 0 then
+                let gone: Bool := removeFileIfThere(wholeSpan(&path));
+            end if;
+            appendSpan(&~message, "the C cannot be written to the temporary directory");
+            destroyFree(path);
+            return 1015;
+        end if;
+        var flags: Buffer[String] := allocateEmpty();
+        var nth_library: Index := 0;
+        while nth_library < bufferLength(libraries) do
+            appendLibraryFlags(asSpan(nthRef(libraries, nth_library)), foreign_machine, &!flags);
+            nth_library := nth_library + 1;
+        end while;
+        var words: Buffer[String] := allocateEmpty();
+        appendCompiler(cross, &!words);
+        insertBack(&!words, fromSpan("-std=c17"));
+        insertBack(&!words, fromSpan("-Wall"));
+        insertBack(&!words, fromSpan("-Wextra"));
+        insertBack(&!words, fromSpan("-fPIC"));
+        insertBack(&!words, fromSpan("-O2"));
+        insertBack(&!words, fromSpan("-fno-strict-aliasing"));
+        var fault: Index := 0;
+        if shared then
+            insertBack(&!words, fromSpan("-shared"));
+            insertBack(&!words, fromSpan("-fvisibility=hidden"));
+            insertBack(&!words, fromSpan(wholeSpan(&path)));
+            appendCopies(&flags, "", &!words);
+            insertBack(&!words, fromSpan("-o"));
+            insertBack(&!words, fromSpan(output));
+            fault := runOrSay(&words, "the C compiler", &~message);
+        else
+            -- The object is named as the C file, its .c made .o.
+            var object: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!object, spanPart(wholeSpan(&path), 0, bufferLength(&path) - 2));
+            appendSpan(&!object, ".o");
+            appendCompileFlags(&flags, &!words);
+            insertBack(&!words, fromSpan("-c"));
+            insertBack(&!words, fromSpan(wholeSpan(&path)));
+            insertBack(&!words, fromSpan("-o"));
+            insertBack(&!words, fromSpan(wholeSpan(&object)));
+            fault := runOrSay(&words, "the C compiler", &~message);
+            if fault = 0 then
+                let stale: Bool := removeFileIfThere(output);
+                var archive: Buffer[String] := allocateEmpty();
+                insertBack(&!archive, fromSpan("ar"));
+                insertBack(&!archive, fromSpan("rcs"));
+                insertBack(&!archive, fromSpan(output));
+                insertBack(&!archive, fromSpan(wholeSpan(&object)));
+                fault := runOrSay(&archive, "the archiver ar", &~message);
+                dropWords(archive);
+            end if;
+            let object_gone: Bool := removeFileIfThere(wholeSpan(&object));
+            destroyFree(object);
+        end if;
+        let gone: Bool := removeFileIfThere(wholeSpan(&path));
+        destroyFree(path);
+        dropWords(flags);
+        dropWords(words);
+        return fault;
+    end;
+
+    -- Appends the flags of the libraries a compilation without a link
+    -- takes: those that begin with -I or -D and have more after it.
+    generic [F: Region, W: Region]
+    function appendCompileFlags(flags: &[Buffer[String], F], words: &![Buffer[String], W]): Unit is
+        var i: Index := 0;
+        while i < bufferLength(flags) do
+            let flag: Span[Nat8, F] := asSpan(nthRef(flags, i));
+            if (spanLength(flag) > 2) and (flag[0] = '-') and ((flag[1] = 'I') or (flag[1] = 'D')) then
+                insertBack(&~words, fromSpan(flag));
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Runs the words and waits for them: 0 when the programme ended with
+    -- 0, else 1014 with the line that names the tool that failed, the
+    -- command and what it wrote appended to message.
+    generic [W: Region, T: Region, M: Region]
+    function runOrSay(words: &[Buffer[String], W], tool: Span[Nat8, T], message: &![Buffer[Nat8], M]): Index is
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let status: Int32 := runCaptured(words, &!out, &!errors);
+        var fault: Index := 0;
+        if status /= 0 then
+            appendSpan(&~message, tool);
+            appendSpan(&~message, " failed: ");
+            appendWords(words, &~message);
+            insertBack(&~message, '\n');
+            appendSpan(&~message, wholeSpan(&out));
+            appendSpan(&~message, wholeSpan(&errors));
+            fault := 1014;
+        end if;
+        destroyFree(out);
+        destroyFree(errors);
+        return fault;
+    end;
+
+    generic [P: Region, C: Region, O: Region, E: Region, L: Region, M: Region]
+    function buildWasmFile(compiler: &[Buffer[String], P], reactor: Bool, code: Span[Nat8, C], output: Span[Nat8, O],
+        exports: &[Buffer[String], E], libraries: &[Buffer[String], L], message: &![Buffer[Nat8], M]): Index is
+        var path: Buffer[Nat8] := allocateEmpty();
+        if not writeTemporary(code, &!path) then
+            if bufferLength(&path) > 0 then
+                let gone: Bool := removeFileIfThere(wholeSpan(&path));
+            end if;
+            appendSpan(&~message, "the C cannot be written to the temporary directory");
+            destroyFree(path);
+            return 1015;
+        end if;
+        let fault: Index := buildWasmModule(compiler, reactor, wholeSpan(&path), output, exports, libraries, &~message);
+        let gone: Bool := removeFileIfThere(wholeSpan(&path));
+        destroyFree(path);
+        return fault;
+    end;
+
+    generic [S: Region, L: Region, F: Region, O: Region, M: Region]
+    function buildTestFile(source: Span[Nat8, S], libraries: &[Buffer[String], L], flags: &[Buffer[String], F],
+        output: Span[Nat8, O], message: &![Buffer[Nat8], M]): Index is
+        var words: Buffer[String] := allocateEmpty();
+        appendCompiler("", &!words);
+        insertBack(&!words, fromSpan("-std=c17"));
+        insertBack(&!words, fromSpan("-Wall"));
+        insertBack(&!words, fromSpan("-Wextra"));
+        var nth_flag: Index := 0;
+        while nth_flag < bufferLength(flags) do
+            insertBack(&!words, fromSpan(asSpan(nthRef(flags, nth_flag))));
+            nth_flag := nth_flag + 1;
+        end while;
+        insertBack(&!words, fromSpan(source));
+        var nth_library: Index := 0;
+        while nth_library < bufferLength(libraries) do
+            appendLibraryFlags(asSpan(nthRef(libraries, nth_library)), false, &!words);
+            nth_library := nth_library + 1;
+        end while;
+        insertBack(&!words, fromSpan("-o"));
+        insertBack(&!words, fromSpan(output));
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let status: Int32 := runCaptured(&words, &!out, &!errors);
+        var fault: Index := 0;
+        if status /= 0 then
+            appendCompilerFailure(&words, status, wholeSpan(&out), wholeSpan(&errors), &~message);
+            fault := 1014;
+        end if;
+        dropWords(words);
+        destroyFree(out);
+        destroyFree(errors);
+        return fault;
+    end;
+
+    -- Appends a number of the exit of a command in decimal figures.
+    generic [O: Region]
+    function appendStatus(value: Int32, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var rest: Int32 := value;
+        if rest < 0 then
+            insertBack(&~out, '-');
+            rest := 0 - rest;
+        end if;
+        if rest >= 10 then
+            appendStatus(rest / 10, &~out);
+        end if;
+        var figure: Index := 0;
+        var left: Int32 := rest % 10;
+        while left > 0 do
+            figure := figure + 1;
+            left := left - 1;
+        end while;
+        insertBack(out, figures[figure]);
+        return nil;
+    end;
+
+    -- The text of the error of a C compiler that failed: its command, its
+    -- exit and what it wrote, in the words of the error H1014.
+    generic [W: Region, A: Region, B: Region, M: Region]
+    function appendCompilerFailure(words: &[Buffer[String], W], status: Int32, out: Span[Nat8, A], errors: Span[Nat8, B],
+        message: &![Buffer[Nat8], M]): Unit is
+        appendSpan(&~message, "Failed to run C compiler.\n\nCommand: `");
+        appendWords(words, &~message);
+        appendSpan(&~message, "`\n\nExit code: ");
+        appendStatus(status, &~message);
+        appendSpan(&~message, "\n\nStandard output:\n");
+        appendSpan(&~message, out);
+        appendSpan(&~message, "\n\nStandard error:\n");
+        appendSpan(&~message, errors);
+        return nil;
+    end;
+
+    -- The value of a variable of the environment, empty when it is not set.
+    generic [N: Region]
+    function environmentText(name: Span[Nat8, N]): String is
+        case environmentValue(name) of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    generic [V: Region, W: Region, P: Region]
+    function appendWasmCompiler(zig_version: Span[Nat8, V], words: &![Buffer[String], W], passed: &![Buffer[Nat8], P]): Index is
+        let asked: String := environmentText("HILDE_WASM_CC");
+        let choice: Index := choiceOf(asSpan(&asked));
+        destroyString(asked);
+        if choice = 3 then
+            return 1039;
+        end if;
+        if (choice /= 2) and appendZig(zig_version, &~words, &~passed) then
+            return 0;
+        end if;
+        if (choice /= 1) and appendClang(&~words) then
+            return 0;
+        end if;
+        return 1038;
+    end;
+
+    -- The compiler HILDE_WASM_CC asks for: 0 for none, 1 for zig, 2 for
+    -- clang, 3 for another.
+    generic [A: Region]
+    function choiceOf(asked: Span[Nat8, A]): Index is
+        if spanLength(asked) = 0 then
+            return 0;
+        end if;
+        if equal(asked, "zig") then
+            return 1;
+        end if;
+        if equal(asked, "clang") then
+            return 2;
+        end if;
+        return 3;
+    end;
+
+    -- zig cc for wasm32-wasi appended when zig is there at the version
+    -- given; a zig of another version is noted in passed.
+    generic [V: Region, W: Region, P: Region]
+    function appendZig(zig_version: Span[Nat8, V], words: &![Buffer[String], W], passed: &![Buffer[Nat8], P]): Bool is
+        var zig: String := environmentText("HILDE_ZIG");
+        if length(&zig) = 0 then
+            destroyString(zig);
+            zig := programOnPath("zig");
+        end if;
+        if length(&zig) = 0 then
+            destroyString(zig);
+            return false;
+        end if;
+        var asking: Buffer[String] := allocateEmpty();
+        insertBack(&!asking, fromSpan(asSpan(&zig)));
+        insertBack(&!asking, fromSpan("version"));
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let status: Int32 := runCaptured(&asking, &!out, &!errors);
+        dropWords(asking);
+        let fits: Bool := (status = 0) and equal(trim(wholeSpan(&out)), zig_version);
+        if fits then
+            insertBack(&~words, zig);
+            insertBack(&~words, fromSpan("cc"));
+            insertBack(&~words, fromSpan("-target"));
+            insertBack(&~words, fromSpan("wasm32-wasi"));
+        else
+            appendSpan(&~passed, asSpan(&zig));
+            appendSpan(&~passed, " is version ");
+            if status = 0 then
+                appendSpan(&~passed, trim(wholeSpan(&out)));
+            else
+                appendSpan(&~passed, "unknown");
+            end if;
+            destroyString(zig);
+        end if;
+        destroyFree(out);
+        destroyFree(errors);
+        return fits;
+    end;
+
+    -- clang for wasm32-wasi appended when it, wasm-ld and the C library
+    -- of WASI are there.
+    generic [W: Region]
+    function appendClang(words: &![Buffer[String], W]): Bool is
+        let clang: String := programOnPath("clang");
+        let linker: String := programOnPath("wasm-ld");
+        var flags: Buffer[String] := allocateEmpty();
+        let library: Bool := appendSysrootFlags(&!flags);
+        let found: Bool := (length(&clang) > 0) and (length(&linker) > 0) and library;
+        destroyString(linker);
+        if found then
+            insertBack(&~words, clang);
+            insertBack(&~words, fromSpan("--target=wasm32-wasi"));
+            var nth_flag: Index := 0;
+            while nth_flag < bufferLength(&flags) do
+                insertBack(&~words, fromSpan(asSpan(nthRef(&flags, nth_flag))));
+                nth_flag := nth_flag + 1;
+            end while;
+        else
+            destroyString(clang);
+        end if;
+        dropWords(flags);
+        return found;
+    end;
+
+    -- The flags that give clang the C library of WASI: a sysroot from
+    -- WASI_SYSROOT or one of the two places wasi-sdk and its packages use,
+    -- or the headers where Debian's wasi-libc puts them.  False, nothing
+    -- appended, when there is none.
+    generic [F: Region]
+    function appendSysrootFlags(flags: &![Buffer[String], F]): Bool is
+        let given: String := environmentText("WASI_SYSROOT");
+        if (length(&given) > 0) and holdsInclude(asSpan(&given)) then
+            appendSysroot(asSpan(&given), &~flags);
+            destroyString(given);
+            return true;
+        end if;
+        destroyString(given);
+        if holdsInclude("/usr/share/wasi-sysroot") then
+            appendSysroot("/usr/share/wasi-sysroot", &~flags);
+            return true;
+        end if;
+        if holdsInclude("/opt/wasi-sdk/share/wasi-sysroot") then
+            appendSysroot("/opt/wasi-sdk/share/wasi-sysroot", &~flags);
+            return true;
+        end if;
+        if not sameFileKind(kindOfTarget("/usr/include/wasm32-wasi/stdio.h"), kind_unknown) then
+            insertBack(&~flags, fromSpan("-nostdlibinc"));
+            insertBack(&~flags, fromSpan("-isystem"));
+            insertBack(&~flags, fromSpan("/usr/include/wasm32-wasi"));
+            return true;
+        end if;
+        return false;
+    end;
+
+    -- Whether a directory holds include.
+    generic [D: Region]
+    function holdsInclude(dir: Span[Nat8, D]): Bool is
+        var path: Buffer[Nat8] := allocateEmpty();
+        appendSlashed(dir, &!path);
+        appendSpan(&!path, "include");
+        let there: Bool := not sameFileKind(kindOfTarget(wholeSpan(&path)), kind_unknown);
+        destroyFree(path);
+        return there;
+    end;
+
+    generic [D: Region, F: Region]
+    function appendSysroot(dir: Span[Nat8, D], flags: &![Buffer[String], F]): Unit is
+        var flag: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!flag, "--sysroot=");
+        appendSpan(&!flag, dir);
+        insertBack(&~flags, fromSpan(wholeSpan(&flag)));
+        destroyFree(flag);
+        return nil;
+    end;
+
+    generic [C: Region, S: Region, O: Region, E: Region, L: Region, M: Region]
+    function buildWasmModule(compiler: &[Buffer[String], C], reactor: Bool, source: Span[Nat8, S], output: Span[Nat8, O],
+        exports: &[Buffer[String], E], libraries: &[Buffer[String], L], message: &![Buffer[Nat8], M]): Index is
+        var words: Buffer[String] := allocateEmpty();
+        appendCopies(compiler, "", &!words);
+        if reactor then
+            insertBack(&!words, fromSpan("-mexec-model=reactor"));
+        end if;
+        insertBack(&!words, fromSpan("-std=c17"));
+        insertBack(&!words, fromSpan("-Wall"));
+        insertBack(&!words, fromSpan("-Wextra"));
+        insertBack(&!words, fromSpan("-O2"));
+        insertBack(&!words, fromSpan(source));
+        appendCopies(libraries, "-l", &!words);
+        insertBack(&!words, fromSpan("-lwasi-emulated-mman"));
+        insertBack(&!words, fromSpan("-lwasi-emulated-signal"));
+        insertBack(&!words, fromSpan("-lwasi-emulated-process-clocks"));
+        insertBack(&!words, fromSpan("-lwasi-emulated-getpid"));
+        insertBack(&!words, fromSpan("-Wl,-z,stack-size=8388608"));
+        if reactor then
+            insertBack(&!words, fromSpan("-Wl,--export=hilde_start"));
+            insertBack(&!words, fromSpan("-Wl,--export=hilde_end"));
+            insertBack(&!words, fromSpan("-Wl,--export=hilde_set_abort_handler"));
+            insertBack(&!words, fromSpan("-Wl,--export=hilde_wasm_alloc"));
+            insertBack(&!words, fromSpan("-Wl,--export=hilde_wasm_free"));
+        end if;
+        appendCopies(exports, "-Wl,--export=", &!words);
+        insertBack(&!words, fromSpan("-o"));
+        insertBack(&!words, fromSpan(output));
+        var out: Buffer[Nat8] := allocateEmpty();
+        var errors: Buffer[Nat8] := allocateEmpty();
+        let status: Int32 := runCaptured(&words, &!out, &!errors);
+        var fault: Index := 0;
+        if status /= 0 then
+            appendSpan(&~message, "the compiler for wasm32-wasi failed: ");
+            appendWords(&words, &~message);
+            insertBack(&~message, '\n');
+            appendSpan(&~message, wholeSpan(&out));
+            appendSpan(&~message, wholeSpan(&errors));
+            fault := 1014;
+        end if;
+        dropWords(words);
+        destroyFree(out);
+        destroyFree(errors);
+        return fault;
+    end;
+
+    -- Appends every word of a list with a prefix before it.
+    generic [L: Region, P: Region, W: Region]
+    function appendCopies(list: &[Buffer[String], L], prefix: Span[Nat8, P], words: &![Buffer[String], W]): Unit is
+        var nth_word: Index := 0;
+        while nth_word < bufferLength(list) do
+            var word: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!word, prefix);
+            appendSpan(&!word, asSpan(nthRef(list, nth_word)));
+            insertBack(&~words, fromSpan(wholeSpan(&word)));
+            destroyFree(word);
+            nth_word := nth_word + 1;
+        end while;
+        return nil;
+    end;
+
+    function wasmRuntime(): String is
+        let given: String := environmentText("HILDE_WASMTIME");
+        if length(&given) > 0 then
+            return given;
+        end if;
+        destroyString(given);
+        return programOnPath("wasmtime");
+    end;
+
+    -- The first words of the C compiler: cc, or for a machine of --target
+    -- zig cc with -target and the machine when zig is there, from
+    -- HILDE_ZIG when that is set and not empty, else from the path.
+    generic [X: Region, W: Region]
+    function appendCompiler(cross: Span[Nat8, X], words: &![Buffer[String], W]): Unit is
+        if spanLength(cross) = 0 then
+            insertBack(&~words, fromSpan("cc"));
+            return nil;
+        end if;
+        var zig: String := fromSpan("");
+        case environmentValue("HILDE_ZIG") of
+            when Some(value as found: String) do
+                destroyString(zig);
+                zig := found;
+            when None do
+                skip;
+        end case;
+        if length(&zig) = 0 then
+            destroyString(zig);
+            zig := programOnPath("zig");
+        end if;
+        if length(&zig) = 0 then
+            destroyString(zig);
+            insertBack(&~words, fromSpan("cc"));
+            return nil;
+        end if;
+        insertBack(&~words, zig);
+        insertBack(&~words, fromSpan("cc"));
+        insertBack(&~words, fromSpan("-target"));
+        insertBack(&~words, fromSpan(cross));
+        return nil;
+    end;
+
+    ---
+    --- Many at once
+    ---
+
+    -- A child of runAll and its two pipes, each with whether it is still
+    -- open.
+    record Job: Linear is
+        child: Child;
+        output: FileDescriptor;
+        errors: FileDescriptor;
+        output_open: Bool;
+        errors_open: Bool;
+    end;
+
+    -- Starts the command of a range of words with its input closed and its
+    -- pipes not waiting; None when it could not be started.
+    generic [W: Region]
+    function startJob(words: &[Buffer[String], W], first_word: Index, stop: Index): Option[Job] is
+        case commandOf(words, first_word, stop, false) of
+            when Some(value as command: ChildCommand) do
+                case spawnProcess(command) of
+                    when Some(value as running: Running) do
+                        let { process as child: Child, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } :=
+                            running;
+                        let closed_input: Bool := closeFile(input);
+                        var reading: FileDescriptor := output;
+                        var draining: FileDescriptor := errors;
+                        let output_waits: Bool := makeNonblocking(&!reading);
+                        let errors_wait: Bool := makeNonblocking(&!draining);
+                        return Some(value => Job(child => child, output => reading, errors => draining, output_open => true,
+                            errors_open => true));
+                    when None do
+                        return None();
+                end case;
+            when None do
+                return None();
+        end case;
+    end;
+
+    -- Reads what the pipes of a job have.  Left with whether the child
+    -- ended with 0 when both pipes are at their end and it was waited for,
+    -- Right with the job when it runs on.
+    function pollJob(job: Job): Either[Bool, Job] is
+        let { child: Child, output: FileDescriptor, errors: FileDescriptor, output_open: Bool, errors_open: Bool } := job;
+        var reading: FileDescriptor := output;
+        var draining: FileDescriptor := errors;
+        var still_output: Bool := output_open;
+        var still_errors: Bool := errors_open;
+        var thrown: Buffer[Nat8] := allocateEmpty();
+        if still_output then
+            still_output := readSome(&!reading, &!thrown);
+        end if;
+        if still_errors then
+            still_errors := readSome(&!draining, &!thrown);
+        end if;
+        destroyFree(thrown);
+        if still_output or still_errors then
+            return Right(right => Job(child => child, output => reading, errors => draining, output_open => still_output,
+                errors_open => still_errors));
+        end if;
+        let closed_output: Bool := closeFile(reading);
+        let closed_errors: Bool := closeFile(draining);
+        let status: ProcessStatus := waitProcess(child);
+        if exitedNormally(status) then
+            return Left(left => exitCode(status) = 0);
+        end if;
+        return Left(left => false);
+    end;
+
+    generic [W: Region, M: Region]
+    function runAll(words: &[Buffer[String], W], marks: &[Buffer[Index], M], width: Index): Bool is
+        let count: Index := bufferLength(marks) / 2;
+        var running: Buffer[Job] := allocateEmpty();
+        var next: Index := 0;
+        var fine: Bool := true;
+        while (fine and (next < count)) or (bufferLength(&running) > 0) do
+            while fine and (next < count) and (bufferLength(&running) < width) do
+                case startJob(words, nth(marks, next * 2), nth(marks, (next * 2) + 1)) of
+                    when Some(value as job: Job) do
+                        insertBack(&!running, job);
+                    when None do
+                        fine := false;
+                end case;
+                next := next + 1;
+            end while;
+            if bufferLength(&running) > 0 then
+                case pollJob(removeFirst(&!running)) of
+                    when Left(left as ended_well: Bool) do
+                        if not ended_well then
+                            fine := false;
+                        end if;
+                    when Right(right as job: Job) do
+                        insertBack(&!running, job);
+                end case;
+            end if;
+        end while;
+        destroyEmpty(running);
+        return fine;
+    end;
+
+    generic [O: Region]
+    function makeTemporaryDirectory(out: &![Buffer[Nat8], O]): Bool is
+        return makeNamedTemporaryDirectory("hilde_", ".parts", &~out);
+    end;
+
+    generic [P: Region, S: Region, O: Region]
+    function makeNamedTemporaryDirectory(prefix: Span[Nat8, P], suffix: Span[Nat8, S], out: &![Buffer[Nat8], O]): Bool is
+        var tries: Index := 0;
+        while tries < 1000 do
+            var candidate: Buffer[Nat8] := allocateEmpty();
+            appendTemporaryDirectory(&!candidate);
+            appendSpan(&!candidate, prefix);
+            if not appendRandomHex(&!candidate) then
+                destroyFree(candidate);
+                return false;
+            end if;
+            appendSpan(&!candidate, suffix);
+            if createDirectory(wholeSpan(&candidate)) then
+                appendSpan(&~out, wholeSpan(&candidate));
+                destroyFree(candidate);
+                return true;
+            end if;
+            destroyFree(candidate);
+            tries := tries + 1;
+        end while;
+        return false;
+    end;
+end module body.

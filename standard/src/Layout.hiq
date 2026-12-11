@@ -1,0 +1,664 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The tokens wait in a queue until the size of each is known: the size of
+-- a text is its length, that of a break the length up to the next break or
+-- close of its box, that of a box the length of all it holds.  A stack of
+-- the breaks and boxes whose size is not yet known is closed as the next
+-- break or close comes; a token whose text runs past the room left on the
+-- line is laid out as if it were endless.  This is the algorithm of the
+-- Format module of OCaml, with its numbers, so the lines break where its
+-- lines break.
+import Standard.String (
+    String,
+    fromSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    insertBack,
+    nth,
+    storeNth,
+    length,
+    removeLast,
+    wholeSpan
+);
+
+module body Standard.Layout is
+    -- A size taken for endless, as Format takes it.
+    constant infinity: Int64 := 1000000010;
+
+    -- The kinds of tokens.
+    constant kind_text: Int64 := 0;
+    constant kind_begin: Int64 := 1;
+    constant kind_end: Int64 := 2;
+    constant kind_break: Int64 := 3;
+
+    -- A token in the queue: its size, its kind, two fields and its
+    -- length.  A text has its start in the pool of texts and its length, a
+    -- box its indent and its kind, a break its blanks and its offset.
+    constant stride: Index := 5;
+    constant field_size: Index := 0;
+    constant field_kind: Index := 1;
+    constant field_first: Index := 2;
+    constant field_second: Index := 3;
+    constant field_length: Index := 4;
+
+    -- The kinds of boxes laid out; fits is a box whose text fits.
+    constant type_box: Int64 := 0;
+    constant type_hv: Int64 := 1;
+    constant type_hov: Int64 := 2;
+    constant type_v: Int64 := 3;
+    constant type_h: Int64 := 4;
+    constant type_fits: Int64 := 5;
+
+    record Layout: Linear is
+        margin: Int64;
+        max_indent: Int64;
+        space_left: Int64;
+        current_indent: Int64;
+        is_new_line: Bool;
+        left_total: Int64;
+        right_total: Int64;
+        depth: Index;
+        head: Index;
+        given: Index;
+        queue: Buffer[Int64];
+        scan: Buffer[Int64];
+        boxes: Buffer[Int64];
+        texts: Buffer[Nat8];
+        out: Buffer[Nat8];
+        invariant (depth >= 1) and (max_indent < margin);
+    end;
+
+    function int64Of(value: Index): Int64 is
+        case toInt64(value) of
+            when Some(value as converted: Int64) do
+                return converted;
+            when None do
+                return infinity;
+        end case;
+    end;
+
+    function indexOf(value: Int64): Index is
+        case toIndex(value) of
+            when Some(value as converted: Index) do
+                return converted;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function makeLayout(margin: Index): Layout is
+        let wide: Int64 := int64Of(margin);
+        var queue: Buffer[Int64] := allocateEmpty();
+        -- The outer box, of the kind hov, its size not known.
+        insertBack(&!queue, -1);
+        insertBack(&!queue, kind_begin);
+        insertBack(&!queue, 0);
+        insertBack(&!queue, type_hov);
+        insertBack(&!queue, 0);
+        var scan: Buffer[Int64] := allocateEmpty();
+        -- The bottom of the stack, which no token closes, and the outer box.
+        insertBack(&!scan, -1);
+        insertBack(&!scan, -1);
+        insertBack(&!scan, 1);
+        insertBack(&!scan, 0);
+        return Layout(margin => wide, max_indent => wide - 10, space_left => wide, current_indent => 0,
+            is_new_line => true, left_total => 1, right_total => 1, depth => 1, head => 0, given => 0,
+            queue => queue, scan => scan, boxes => allocateEmpty(), texts => allocateEmpty(), out => allocateEmpty());
+    end;
+
+    function destroyLayout(layout: Layout): Unit is
+        let { margin: Int64, max_indent: Int64, space_left: Int64, current_indent: Int64, is_new_line: Bool,
+            left_total: Int64, right_total: Int64, depth: Index, head: Index, given: Index, queue: Buffer[Int64],
+            scan: Buffer[Int64], boxes: Buffer[Int64], texts: Buffer[Nat8], out: Buffer[Nat8] } := layout;
+        destroyFree(queue);
+        destroyFree(scan);
+        destroyFree(boxes);
+        destroyFree(texts);
+        destroyFree(out);
+        return nil;
+    end;
+
+    function boxB(): Index is
+        return 0;
+    end;
+
+    function boxHv(): Index is
+        return 1;
+    end;
+
+    function boxHov(): Index is
+        return 2;
+    end;
+
+    function boxV(): Index is
+        return 3;
+    end;
+
+    function boxH(): Index is
+        return 4;
+    end;
+
+    generic [R: Region]
+    function openBoxes(layout: &[Layout, R]): Index is
+        return layout->depth - 1;
+    end;
+
+    generic [R: Region]
+    function bytesGiven(layout: &[Layout, R]): Index is
+        return layout->given;
+    end;
+
+    generic [R: Region]
+    function queueMut(layout: &![Layout, R]): &![Buffer[Int64], R] is
+        return &!(layout->queue);
+    end;
+
+    generic [R: Region]
+    function queueRead(layout: &[Layout, R]): &[Buffer[Int64], R] is
+        return &(layout->queue);
+    end;
+
+    generic [R: Region]
+    function scanMut(layout: &![Layout, R]): &![Buffer[Int64], R] is
+        return &!(layout->scan);
+    end;
+
+    generic [R: Region]
+    function scanRead(layout: &[Layout, R]): &[Buffer[Int64], R] is
+        return &(layout->scan);
+    end;
+
+    generic [R: Region]
+    function boxesMut(layout: &![Layout, R]): &![Buffer[Int64], R] is
+        return &!(layout->boxes);
+    end;
+
+    generic [R: Region]
+    function boxesRead(layout: &[Layout, R]): &[Buffer[Int64], R] is
+        return &(layout->boxes);
+    end;
+
+    generic [R: Region]
+    function textsMut(layout: &![Layout, R]): &![Buffer[Nat8], R] is
+        return &!(layout->texts);
+    end;
+
+    generic [R: Region]
+    function textsRead(layout: &[Layout, R]): &[Buffer[Nat8], R] is
+        return &(layout->texts);
+    end;
+
+    generic [R: Region]
+    function outMut(layout: &![Layout, R]): &![Buffer[Nat8], R] is
+        return &!(layout->out);
+    end;
+
+    generic [R: Region]
+    function tokenField(layout: &[Layout, R], token: Index, field: Index): Int64 is
+        let queue: &[Buffer[Int64], R] := queueRead(layout);
+        return nth(queue, (token * stride) + field);
+    end;
+
+    generic [R: Region]
+    function setTokenSize(layout: &![Layout, R], token: Index, size: Int64): Unit is
+        let queue: &![Buffer[Int64], R] := queueMut(layout);
+        storeNth(queue, token * stride, size);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function tokenCount(layout: &[Layout, R]): Index is
+        let queue: &[Buffer[Int64], R] := queueRead(layout);
+        return length(queue) / stride;
+    end;
+
+    -- Puts a token at the end of the queue and counts its length; gives
+    -- its place.
+    generic [R: Region]
+    function enqueue(layout: &![Layout, R], size: Int64, kind: Int64, first: Int64, second: Int64, long: Int64): Index is
+        layout->right_total := layout->right_total + long;
+        let place: Index := tokenCount(&~layout);
+        let queue: &![Buffer[Int64], R] := queueMut(layout);
+        insertBack(&~queue, size);
+        insertBack(&~queue, kind);
+        insertBack(&~queue, first);
+        insertBack(&~queue, second);
+        insertBack(queue, long);
+        return place;
+    end;
+
+    generic [R: Region]
+    function pushScan(layout: &![Layout, R], token: Index): Unit is
+        let total: Int64 := layout->right_total;
+        let place: Int64 := int64Of(token);
+        let scan: &![Buffer[Int64], R] := scanMut(layout);
+        insertBack(&~scan, total);
+        insertBack(scan, place);
+        return nil;
+    end;
+
+    -- Empties the stack but for its bottom.
+    generic [R: Region]
+    function resetScan(layout: &![Layout, R]): Unit is
+        let scan: &![Buffer[Int64], R] := scanMut(layout);
+        while length(&~scan) > 2 do
+            let dropped: Int64 := removeLast(&~scan);
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function popScan(layout: &![Layout, R]): Unit is
+        let scan: &![Buffer[Int64], R] := scanMut(layout);
+        let place: Int64 := removeLast(&~scan);
+        let total: Int64 := removeLast(scan);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function scanTop(layout: &[Layout, R], field: Index): Int64 is
+        let scan: &[Buffer[Int64], R] := scanRead(layout);
+        let count: Index := length(scan);
+        return nth(scan, (count - 2) + field);
+    end;
+
+    -- Fixes the size of the break or box on top of the stack when the
+    -- token that ends it comes: a break for a break or close, a box for a
+    -- close.  An entry whose token is laid out already empties the stack.
+    generic [R: Region]
+    function setSize(layout: &![Layout, R], of_break: Bool): Unit is
+        let total: Int64 := scanTop(&~layout, 0);
+        if total < layout->left_total then
+            resetScan(&~layout);
+            return nil;
+        end if;
+        let place: Int64 := scanTop(&~layout, 1);
+        if place < 0 then
+            return nil;
+        end if;
+        let token: Index := indexOf(place);
+        let kind: Int64 := tokenField(&~layout, token, field_kind);
+        let size: Int64 := tokenField(&~layout, token, field_size);
+        let fixed: Int64 := layout->right_total + size;
+        if (kind = kind_break) and of_break then
+            setTokenSize(&~layout, token, fixed);
+            popScan(&~layout);
+        else if (kind = kind_begin) and (not of_break) then
+            setTokenSize(&~layout, token, fixed);
+            popScan(&~layout);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function putBlanks(layout: &![Layout, R], count: Int64): Unit is
+        let out: &![Buffer[Nat8], R] := outMut(layout);
+        var left: Int64 := count;
+        while left > 0 do
+            insertBack(&~out, ' ');
+            left := left - 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function putLineFeed(layout: &![Layout, R]): Unit is
+        let out: &![Buffer[Nat8], R] := outMut(layout);
+        insertBack(out, '\n');
+        return nil;
+    end;
+
+    generic [R: Region]
+    function textByte(layout: &[Layout, R], at: Index): Nat8 is
+        let texts: &[Buffer[Nat8], R] := textsRead(layout);
+        return nth(texts, at);
+    end;
+
+    generic [R: Region]
+    function putByte(layout: &![Layout, R], byte: Nat8): Unit is
+        let out: &![Buffer[Nat8], R] := outMut(layout);
+        insertBack(out, byte);
+        return nil;
+    end;
+
+    -- Copies a text into the pool of texts; gives where it starts there.
+    generic [R: Region, S: Region]
+    function keepText(layout: &![Layout, R], text: Span[Nat8, S]): Index is
+        let texts: &![Buffer[Nat8], R] := textsMut(layout);
+        let start: Index := length(&~texts);
+        let count: Index := spanLength(text);
+        var at: Index := 0;
+        while at < count do
+            insertBack(&~texts, text[at]);
+            at := at + 1;
+        end while;
+        return start;
+    end;
+
+    generic [R: Region]
+    function putText(layout: &![Layout, R], start: Index, count: Index): Unit is
+        var at: Index := 0;
+        while at < count do
+            let byte: Nat8 := textByte(&~layout, start + at);
+            putByte(&~layout, byte);
+            at := at + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function breakNewLine(layout: &![Layout, R], offset: Int64, width: Int64): Unit is
+        putLineFeed(&~layout);
+        layout->is_new_line := true;
+        var indent: Int64 := (layout->margin - width) + offset;
+        if indent > layout->max_indent then
+            indent := layout->max_indent;
+        end if;
+        layout->current_indent := indent;
+        layout->space_left := layout->margin - indent;
+        putBlanks(&~layout, indent);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function breakSameLine(layout: &![Layout, R], blanks: Int64): Unit is
+        layout->space_left := layout->space_left - blanks;
+        putBlanks(&~layout, blanks);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function boxCount(layout: &[Layout, R]): Index is
+        let boxes: &[Buffer[Int64], R] := boxesRead(layout);
+        return length(boxes) / 2;
+    end;
+
+    generic [R: Region]
+    function boxField(layout: &[Layout, R], field: Index): Int64 is
+        let boxes: &[Buffer[Int64], R] := boxesRead(layout);
+        let count: Index := length(boxes);
+        return nth(boxes, (count - 2) + field);
+    end;
+
+    -- Breaks the line at a box that is wider than what is left of it.
+    generic [R: Region]
+    function forceBreakLine(layout: &![Layout, R]): Unit is
+        if boxCount(&~layout) = 0 then
+            putLineFeed(&~layout);
+            return nil;
+        end if;
+        let kind: Int64 := boxField(&~layout, 0);
+        let width: Int64 := boxField(&~layout, 1);
+        if (width > layout->space_left) and (kind /= type_fits) and (kind /= type_h) then
+            breakNewLine(&~layout, 0, width);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function formatBegin(layout: &![Layout, R], size: Int64, indent: Int64, kind: Int64): Unit is
+        let insertion: Int64 := layout->margin - layout->space_left;
+        if insertion > layout->max_indent then
+            forceBreakLine(&~layout);
+        end if;
+        let width: Int64 := layout->space_left - indent;
+        var laid: Int64 := kind;
+        if (kind /= type_v) and (size <= layout->space_left) then
+            laid := type_fits;
+        end if;
+        let boxes: &![Buffer[Int64], R] := boxesMut(layout);
+        insertBack(&~boxes, laid);
+        insertBack(boxes, width);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function formatEnd(layout: &![Layout, R]): Unit is
+        let boxes: &![Buffer[Int64], R] := boxesMut(layout);
+        if length(&~boxes) >= 2 then
+            let width: Int64 := removeLast(&~boxes);
+            let kind: Int64 := removeLast(&~boxes);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function formatBreak(layout: &![Layout, R], size: Int64, blanks: Int64, offset: Int64): Unit is
+        if boxCount(&~layout) = 0 then
+            return nil;
+        end if;
+        let kind: Int64 := boxField(&~layout, 0);
+        let width: Int64 := boxField(&~layout, 1);
+        if (kind = type_fits) or (kind = type_h) then
+            breakSameLine(&~layout, blanks);
+        else if (kind = type_hv) or (kind = type_v) then
+            breakNewLine(&~layout, offset, width);
+        else if kind = type_hov then
+            if size > layout->space_left then
+                breakNewLine(&~layout, offset, width);
+            else
+                breakSameLine(&~layout, blanks);
+            end if;
+        else if layout->is_new_line then
+            breakSameLine(&~layout, blanks);
+        else if size > layout->space_left then
+            breakNewLine(&~layout, offset, width);
+        else if layout->current_indent > ((layout->margin - width) + offset) then
+            breakNewLine(&~layout, offset, width);
+        else
+            breakSameLine(&~layout, blanks);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function formatToken(layout: &![Layout, R], token: Index, size: Int64): Unit is
+        let kind: Int64 := tokenField(&~layout, token, field_kind);
+        let first: Int64 := tokenField(&~layout, token, field_first);
+        let second: Int64 := tokenField(&~layout, token, field_second);
+        if kind = kind_text then
+            layout->space_left := layout->space_left - size;
+            putText(&~layout, indexOf(first), indexOf(second));
+            layout->is_new_line := false;
+        else if kind = kind_begin then
+            formatBegin(&~layout, size, first, second);
+        else if kind = kind_end then
+            formatEnd(&~layout);
+        else
+            formatBreak(&~layout, size, first, second);
+        end if;
+        return nil;
+    end;
+
+    -- Whether a token waits in the queue.
+    generic [R: Region]
+    function waiting(layout: &[Layout, R]): Bool is
+        let count: Index := tokenCount(layout);
+        return layout->head < count;
+    end;
+
+    -- Lays out the tokens at the head of the queue whose size is known, or
+    -- whose text runs past the room left on the line.
+    generic [R: Region]
+    function advanceLeft(layout: &![Layout, R]): Unit is
+        while waiting(&~layout) do
+            let token: Index := layout->head;
+            let size: Int64 := tokenField(&~layout, token, field_size);
+            let pending: Int64 := layout->right_total - layout->left_total;
+            if (size < 0) and (pending < layout->space_left) then
+                return nil;
+            end if;
+            layout->head := token + 1;
+            var known: Int64 := size;
+            if size < 0 then
+                known := infinity;
+            end if;
+            formatToken(&~layout, token, known);
+            let long: Int64 := tokenField(&~layout, token, field_length);
+            layout->left_total := long + layout->left_total;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function openBox(layout: &![Layout, R], kind: Index, indent: Int64): Unit is
+        layout->depth := layout->depth + 1;
+        var laid: Int64 := type_box;
+        if kind = 1 then
+            laid := type_hv;
+        else if kind = 2 then
+            laid := type_hov;
+        else if kind = 3 then
+            laid := type_v;
+        else if kind = 4 then
+            laid := type_h;
+        end if;
+        let size: Int64 := 0 - layout->right_total;
+        let token: Index := enqueue(&~layout, size, kind_begin, indent, laid, 0);
+        pushScan(&~layout, token);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function closeBox(layout: &![Layout, R]): Unit is
+        if layout->depth > 1 then
+            let token: Index := enqueue(&~layout, 0, kind_end, 0, 0, 0);
+            setSize(&~layout, true);
+            setSize(&~layout, false);
+            layout->depth := layout->depth - 1;
+        end if;
+        return nil;
+    end;
+
+    -- Whether a byte continues a character of UTF-8 within a range.
+    generic [S: Region]
+    function within(text: Span[Nat8, S], at: Index, low: Nat8, high: Nat8): Bool is
+        if at >= spanLength(text) then
+            return false;
+        end if;
+        return (text[at] >= low) and (text[at] <= high);
+    end;
+
+    -- How many bytes the decoder of OCaml takes for the character at a
+    -- place: the whole character, or as much of a broken one as could
+    -- begin a character, at least one byte.
+    generic [S: Region]
+    function stepAt(text: Span[Nat8, S], at: Index): Index is
+        let lead: Nat8 := text[at];
+        if lead < 194 then
+            return 1;
+        end if;
+        if lead < 224 then
+            if within(text, at + 1, 128, 191) then
+                return 2;
+            end if;
+            return 1;
+        end if;
+        if lead < 240 then
+            var low: Nat8 := 128;
+            var high: Nat8 := 191;
+            if lead = 224 then
+                low := 160;
+            else if lead = 237 then
+                high := 159;
+            end if;
+            if not within(text, at + 1, low, high) then
+                return 1;
+            end if;
+            if not within(text, at + 2, 128, 191) then
+                return 2;
+            end if;
+            return 3;
+        end if;
+        if lead < 245 then
+            var low: Nat8 := 128;
+            var high: Nat8 := 191;
+            if lead = 240 then
+                low := 144;
+            else if lead = 244 then
+                high := 143;
+            end if;
+            if not within(text, at + 1, low, high) then
+                return 1;
+            end if;
+            if not within(text, at + 2, 128, 191) then
+                return 2;
+            end if;
+            if not within(text, at + 3, 128, 191) then
+                return 3;
+            end if;
+            return 4;
+        end if;
+        return 1;
+    end;
+
+    -- The width of a text as Format measures it: its characters of UTF-8,
+    -- a broken one counted as the decoder of OCaml takes it apart.
+    generic [S: Region]
+    function widthOf(text: Span[Nat8, S]): Index is
+        var count: Index := 0;
+        var at: Index := 0;
+        while at < spanLength(text) do
+            at := at + stepAt(text, at);
+            count := count + 1;
+        end while;
+        return count;
+    end;
+
+    generic [R: Region, S: Region]
+    function addText(layout: &![Layout, R], text: Span[Nat8, S]): Unit is
+        let count: Index := spanLength(text);
+        let start: Index := keepText(&~layout, text);
+        layout->given := layout->given + count;
+        let wide: Int64 := int64Of(widthOf(text));
+        let token: Index := enqueue(&~layout, wide, kind_text, int64Of(start), int64Of(count), wide);
+        advanceLeft(&~layout);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function addBreak(layout: &![Layout, R], blanks: Index, offset: Int64): Unit is
+        layout->given := layout->given + blanks;
+        let size: Int64 := 0 - layout->right_total;
+        let wide: Int64 := int64Of(blanks);
+        let token: Index := enqueue(&~layout, size, kind_break, wide, offset, wide);
+        setSize(&~layout, true);
+        pushScan(&~layout, token);
+        return nil;
+    end;
+
+    -- Lays out all that waits, every size not known taken as endless.
+    generic [R: Region]
+    function flushQueue(layout: &![Layout, R]): Unit is
+        layout->right_total := infinity;
+        advanceLeft(&~layout);
+        return nil;
+    end;
+
+    function finishLayout(layout: Layout): String is
+        var open: Layout := layout;
+        while openBoxes(&open) > 0 do
+            closeBox(&!open);
+        end while;
+        flushQueue(&!open);
+        let { margin: Int64, max_indent: Int64, space_left: Int64, current_indent: Int64, is_new_line: Bool,
+            left_total: Int64, right_total: Int64, depth: Index, head: Index, given: Index, queue: Buffer[Int64],
+            scan: Buffer[Int64], boxes: Buffer[Int64], texts: Buffer[Nat8], out: Buffer[Nat8] } := open;
+        let text: String := fromSpan(wholeSpan(&out));
+        destroyFree(queue);
+        destroyFree(scan);
+        destroyFree(boxes);
+        destroyFree(texts);
+        destroyFree(out);
+        return text;
+    end;
+end module body.

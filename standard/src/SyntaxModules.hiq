@@ -1,0 +1,2170 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    storeNth,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    nthRef,
+    removeFirst,
+    removeLast
+);
+import Standard.String (
+    String,
+    destroyString,
+    fromSpan,
+    asSpan
+);
+import Standard.Text (
+    equal,
+    endsWith,
+    substring
+);
+import Standard.Order (
+    TotalOrder
+);
+import Standard.Sort (
+    sort
+);
+import Standard.File (
+    FileDescriptor,
+    Directory,
+    kind_unknown,
+    kind_directory,
+    sameKind,
+    kindOfTarget,
+    openDirectory,
+    nextEntry,
+    closeDirectory,
+    openRead,
+    readAll,
+    closeFile,
+    realPath
+);
+import Standard.SyntaxToken (
+    Token,
+    TokenKind,
+    ImportKeyword,
+    ModuleKeyword,
+    BodyKeyword,
+    IsKeyword,
+    Identifier,
+    StringConstant,
+    Period,
+    Semicolon,
+    EndOfFile,
+    Unknown,
+    sameKind as sameTokenKind,
+    isTrivia,
+    tokenKind,
+    tokenText
+);
+import Standard.SyntaxLexer (
+    TokenList,
+    lexSource,
+    tokenCount,
+    tokenAt,
+    destroyTokens
+);
+import Standard.SyntaxTree (
+    Tree,
+    NodeKind,
+    ModuleName,
+    ImportStatement,
+    Pragma,
+    nodeKind,
+    sameNodeKind,
+    firstChild,
+    nextChild,
+    childIsToken,
+    childTarget,
+    nodeFirstToken,
+    nodeTokenEnd,
+    treeToken,
+    destroyTree
+);
+import Standard.SyntaxParser (
+    parseInterface,
+    parseBody
+);
+import Standard.SyntaxAbstraction (
+    Embedded,
+    Abstraction,
+    makeEmbedded,
+    destroyEmbedded,
+    abstractTree,
+    destroyAbstraction,
+    isRefused,
+    refusalCode,
+    appendRefusal,
+    systemOfPlatform
+);
+import Standard.Platform (
+    systemName
+);
+
+module body Standard.SyntaxModules is
+    -- texts holds every path and name, each known by where it begins and
+    -- ends.  contents holds the text of every file read.  entries holds a
+    -- module a row of entry_size numbers.  items holds what was given and
+    -- the imports of the modules, three numbers an item: its list and two
+    -- numbers.  order holds the modules found, by their rows.
+    record Search: Linear is
+        texts: Buffer[Nat8];
+        contents: Buffer[String];
+        entries: Buffer[Index];
+        items: Buffer[Index];
+        order: Buffer[Index];
+        refusal: Buffer[Nat8];
+        host_start: Index;
+        host_stop: Index;
+        total: Index;
+        fault: Index;
+        stopped: Bool;
+        fault_start: Index;
+        fault_stop: Index;
+        in_order: Bool;
+        fault_nth: Index;
+        fault_entry: Index;
+        other_start: Index;
+        other_stop: Index;
+        import_start: Index;
+        import_stop: Index;
+        forbid_unsafe: Bool;
+        given_texts: Buffer[Index];
+        invariant (length(&entries) % 12) = 0;
+        invariant (length(&items) % 3) = 0;
+        invariant fault <= 9999;
+    end;
+
+    -- The numbers of a row of entries.
+    constant entry_size: Index := 12;
+    constant e_has_interface: Index := 0;
+    constant e_interface_start: Index := 1;
+    constant e_interface_stop: Index := 2;
+    constant e_body_start: Index := 3;
+    constant e_body_stop: Index := 4;
+    constant e_interface_text: Index := 5;
+    constant e_body_text: Index := 6;
+    constant e_head: Index := 7;
+    constant e_name_start: Index := 8;
+    constant e_name_stop: Index := 9;
+    constant e_imports_first: Index := 10;
+    constant e_imports_count: Index := 11;
+
+    -- The lists of the items.
+    constant list_given: Index := 1;
+    constant list_given_body: Index := 2;
+    constant list_dir: Index := 3;
+    constant list_fallback: Index := 4;
+    constant list_import: Index := 5;
+    constant list_absent: Index := 6;
+    constant list_absent_interface: Index := 7;
+    constant list_absent_body: Index := 8;
+
+    -- The numbers of the errors a search ends with.
+    constant fault_not_a_path: Index := 1022;
+    constant fault_twice: Index := 1024;
+    constant fault_without_body: Index := 1025;
+    constant fault_unreadable: Index := 1034;
+
+    constant slash: Nat8 := 47;
+
+    ---
+    --- The parts of a search
+    ---
+
+    generic [R: Region]
+    function textsOf(search: &[Search, R]): &[Buffer[Nat8], R] is
+        return &(search->texts);
+    end;
+
+    generic [R: Region]
+    function textsMut(search: &![Search, R]): &![Buffer[Nat8], R] is
+        return &!(search->texts);
+    end;
+
+    generic [R: Region]
+    function contentsOf(search: &[Search, R]): &[Buffer[String], R] is
+        return &(search->contents);
+    end;
+
+    generic [R: Region]
+    function contentCount(search: &[Search, R]): Index is
+        return length(&(search->contents));
+    end;
+
+    generic [R: Region]
+    function contentsMut(search: &![Search, R]): &![Buffer[String], R] is
+        return &!(search->contents);
+    end;
+
+    generic [R: Region]
+    function entriesOf(search: &[Search, R]): &[Buffer[Index], R] is
+        return &(search->entries);
+    end;
+
+    generic [R: Region]
+    function entriesMut(search: &![Search, R]): &![Buffer[Index], R] is
+        return &!(search->entries);
+    end;
+
+    generic [R: Region]
+    function itemsOf(search: &[Search, R]): &[Buffer[Index], R] is
+        return &(search->items);
+    end;
+
+    generic [R: Region]
+    function itemsMut(search: &![Search, R]): &![Buffer[Index], R] is
+        return &!(search->items);
+    end;
+
+    generic [R: Region]
+    function orderOf(search: &[Search, R]): &[Buffer[Index], R] is
+        return &(search->order);
+    end;
+
+    generic [R: Region]
+    function orderMut(search: &![Search, R]): &![Buffer[Index], R] is
+        return &!(search->order);
+    end;
+
+    generic [R: Region]
+    function refusalOf(search: &[Search, R]): &[Buffer[Nat8], R] is
+        return &(search->refusal);
+    end;
+
+    generic [R: Region]
+    function refusalMut(search: &![Search, R]): &![Buffer[Nat8], R] is
+        return &!(search->refusal);
+    end;
+
+    -- The bytes of texts from start up to stop.
+    generic [R: Region]
+    function textRange(search: &[Search, R], start: Index, stop: Index): Span[Nat8, R] is
+        return substring(wholeSpan(textsOf(search)), start, stop);
+    end;
+
+    -- Appends bytes to texts and answers where they begin.
+    generic [R: Region, S: Region]
+    function appendText(search: &![Search, R], text: Span[Nat8, S]): Index is
+        let texts: &![Buffer[Nat8], R] := textsMut(search);
+        let start: Index := length(&~texts);
+        appendSpan(texts, text);
+        return start;
+    end;
+
+    generic [R: Region]
+    function textsEnd(search: &[Search, R]): Index is
+        return length(textsOf(search));
+    end;
+
+    generic [R: Region]
+    function addItem(search: &![Search, R], list: Index, first: Index, second: Index): Unit is
+        let items: &![Buffer[Index], R] := itemsMut(search);
+        insertBack(&~items, list);
+        insertBack(&~items, first);
+        insertBack(items, second);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function itemTotal(search: &[Search, R]): Index is
+        return length(itemsOf(search)) / 3;
+    end;
+
+    -- A number of an item: 0 its list, 1 and 2 its two numbers.
+    generic [R: Region]
+    function itemPart(search: &[Search, R], item: Index, part: Index): Index is
+        return nth(itemsOf(search), (item * 3) + part);
+    end;
+
+    generic [R: Region]
+    function entryTotal(search: &[Search, R]): Index is
+        return length(entriesOf(search)) / entry_size;
+    end;
+
+    generic [R: Region]
+    function entryPart(search: &[Search, R], entry: Index, part: Index): Index is
+        return nth(entriesOf(search), (entry * entry_size) + part);
+    end;
+
+    generic [R: Region]
+    function setEntryPart(search: &![Search, R], entry: Index, part: Index, value: Index): Unit is
+        storeNth(entriesMut(search), (entry * entry_size) + part, value);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function nameOf(search: &[Search, R], entry: Index): Span[Nat8, R] is
+        return textRange(search, entryPart(search, entry, e_name_start), entryPart(search, entry, e_name_stop));
+    end;
+
+    generic [R: Region]
+    function interfaceOf(search: &[Search, R], entry: Index): Span[Nat8, R] is
+        return textRange(search, entryPart(search, entry, e_interface_start), entryPart(search, entry, e_interface_stop));
+    end;
+
+    generic [R: Region]
+    function bodyOf(search: &[Search, R], entry: Index): Span[Nat8, R] is
+        return textRange(search, entryPart(search, entry, e_body_start), entryPart(search, entry, e_body_stop));
+    end;
+
+    -- The text of a file read, by its number.
+    generic [R: Region]
+    function contentOf(search: &[Search, R], text: Index): Span[Nat8, R] is
+        return asSpan(nthRef(contentsOf(search), text));
+    end;
+
+    generic [R: Region]
+    function hostOf(search: &[Search, R]): Span[Nat8, R] is
+        return textRange(search, search->host_start, search->host_stop);
+    end;
+
+    generic [R: Region]
+    function failed(search: &[Search, R]): Bool is
+        return search->stopped;
+    end;
+
+    -- Keeps the first fault: its number and the path in texts it names.
+    generic [R: Region]
+    function setFault(search: &![Search, R], code: Index, start: Index, stop: Index): Unit is
+        if not search->stopped then
+            search->stopped := true;
+            search->fault := code;
+            search->fault_start := start;
+            search->fault_stop := stop;
+        end if;
+        return nil;
+    end;
+
+    -- Whether two parts of texts hold the same bytes.
+    generic [R: Region]
+    function sameText(search: &[Search, R], first: Index, first_stop: Index, second: Index, second_stop: Index): Bool is
+        return equal(textRange(search, first, first_stop), textRange(search, second, second_stop));
+    end;
+
+    ---
+    --- What is given
+    ---
+
+    generic [H: Region]
+    function makeSearch(host: Span[Nat8, H]): Search is
+        var texts: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!texts, host);
+        let contents: Buffer[String] := allocateEmpty();
+        let entries: Buffer[Index] := allocateEmpty();
+        let items: Buffer[Index] := allocateEmpty();
+        let order: Buffer[Index] := allocateEmpty();
+        let refusal: Buffer[Nat8] := allocateEmpty();
+        let given_texts: Buffer[Index] := allocateEmpty();
+        return Search(texts => texts, contents => contents, entries => entries, items => items, order => order,
+            refusal => refusal, host_start => 0, host_stop => spanLength(host), total => 0, fault => 0, stopped => false, fault_start => 0,
+            fault_stop => 0, in_order => false, fault_nth => 0, fault_entry => 0, other_start => 0, other_stop => 0,
+            import_start => 0, import_stop => 0, forbid_unsafe => false, given_texts => given_texts);
+    end;
+
+    function destroySearch(search: Search): Unit is
+        let { texts: Buffer[Nat8], contents: Buffer[String], entries: Buffer[Index], items: Buffer[Index],
+            order: Buffer[Index], refusal: Buffer[Nat8], host_start: Index, host_stop: Index, total: Index, fault: Index,
+            stopped: Bool, fault_start: Index, fault_stop: Index, in_order: Bool, fault_nth: Index, fault_entry: Index,
+            other_start: Index, other_stop: Index, import_start: Index, import_stop: Index, forbid_unsafe: Bool,
+            given_texts: Buffer[Index] } := search;
+        destroyFree(given_texts);
+        var strings: Buffer[String] := contents;
+        while length(&strings) > 0 do
+            destroyString(removeLast(&!strings));
+        end while;
+        destroyEmpty(strings);
+        destroyFree(texts);
+        destroyFree(entries);
+        destroyFree(items);
+        destroyFree(order);
+        destroyFree(refusal);
+        return nil;
+    end;
+
+    generic [R: Region, I: Region, B: Region]
+    function addGiven(search: &![Search, R], interface: Span[Nat8, I], body_path: Span[Nat8, B]): Unit is
+        let interface_start: Index := appendText(&~search, interface);
+        let body_start: Index := appendText(&~search, body_path);
+        addItem(&~search, list_given, interface_start, body_start);
+        addItem(&~search, list_given_body, body_start, body_start + spanLength(body_path));
+        return nil;
+    end;
+
+    generic [R: Region, D: Region]
+    function addDirectory(search: &![Search, R], dir: Span[Nat8, D]): Unit is
+        let start: Index := appendText(&~search, dir);
+        addItem(&~search, list_dir, start, start + spanLength(dir));
+        return nil;
+    end;
+
+    generic [R: Region, D: Region]
+    function addFallback(search: &![Search, R], dir: Span[Nat8, D]): Unit is
+        let start: Index := appendText(&~search, dir);
+        addItem(&~search, list_fallback, start, start + spanLength(dir));
+        return nil;
+    end;
+
+    generic [R: Region]
+    function searchFault(search: &[Search, R]): Index is
+        return search->fault;
+    end;
+
+    generic [R: Region]
+    function searchStopped(search: &[Search, R]): Bool is
+        return search->stopped;
+    end;
+
+    generic [R: Region]
+    function faultInOrder(search: &[Search, R]): Bool is
+        return search->in_order;
+    end;
+
+    generic [R: Region]
+    function faultModule(search: &[Search, R]): Index is
+        return search->fault_nth;
+    end;
+
+    generic [R: Region]
+    function faultPath(search: &[Search, R]): Span[Nat8, R] is
+        return textRange(search, search->fault_start, search->fault_stop);
+    end;
+
+    generic [R: Region]
+    function faultOtherPath(search: &[Search, R]): Span[Nat8, R] is
+        return textRange(search, search->other_start, search->other_stop);
+    end;
+
+    generic [R: Region]
+    function faultImport(search: &[Search, R]): Span[Nat8, R] is
+        return textRange(search, search->import_start, search->import_stop);
+    end;
+
+    generic [R: Region]
+    function faultName(search: &[Search, R]): Span[Nat8, R] is
+        let entry: Index := search->fault_entry;
+        if entry = 0 then
+            return textRange(search, 0, 0);
+        end if;
+        return nameOf(search, entry - 1);
+    end;
+
+    generic [R: Region]
+    function moduleTotal(search: &[Search, R]): Index is
+        return search->total;
+    end;
+
+    generic [R: Region]
+    function moduleName(search: &[Search, R], nth: Index): Span[Nat8, R] is
+        return nameOf(search, orderEntry(search, nth));
+    end;
+
+    generic [R: Region]
+    function moduleInterface(search: &[Search, R], nth: Index): Span[Nat8, R] is
+        return interfaceOf(search, orderEntry(search, nth));
+    end;
+
+    generic [R: Region]
+    function moduleBody(search: &[Search, R], nth: Index): Span[Nat8, R] is
+        return bodyOf(search, orderEntry(search, nth));
+    end;
+
+    generic [R: Region]
+    function interfaceSource(search: &[Search, R], nth: Index): Span[Nat8, R] is
+        let entry: Index := orderEntry(search, nth);
+        if entryPart(search, entry, e_has_interface) = 0 then
+            return spanPart(contentOf(search, entryPart(search, entry, e_body_text)), 0, 0);
+        end if;
+        return contentOf(search, entryPart(search, entry, e_interface_text));
+    end;
+
+    generic [R: Region]
+    function bodySource(search: &[Search, R], nth: Index): Span[Nat8, R] is
+        return contentOf(search, entryPart(search, orderEntry(search, nth), e_body_text));
+    end;
+
+    generic [R: Region]
+    function importTotal(search: &[Search, R], nth: Index): Index is
+        return entryPart(search, orderEntry(search, nth), e_imports_count);
+    end;
+
+    generic [R: Region]
+    function importName(search: &[Search, R], nth: Index, k: Index): Span[Nat8, R] is
+        let first: Index := entryPart(search, orderEntry(search, nth), e_imports_first);
+        return textRange(search, itemPart(search, first + k, 1), itemPart(search, first + k, 2));
+    end;
+
+    generic [R: Region]
+    function isGiven(search: &[Search, R], nth: Index): Bool is
+        return orderEntry(search, nth) < countOf(search, list_given);
+    end;
+
+    -- Whether a module found is marked unsafe, its body having the pragma
+    -- Unsafe_Module.  False for a module whose files do not read.
+    generic [R: Region]
+    function moduleUnsafeAt(search: &[Search, R], nth: Index): Bool is
+        return givenUnsafe(search, orderEntry(search, nth));
+    end;
+
+    generic [R: Region]
+    function moduleLibraryAt(search: &[Search, R], nth: Index): Bool is
+        let entry: Index := orderEntry(search, nth);
+        if entryPart(search, entry, e_has_interface) = 1 then
+            if not readsWhole(contentOf(search, entryPart(search, entry, e_interface_text)), true, hostOf(search)) then
+                return false;
+            end if;
+        end if;
+        let content: Span[Nat8, R] := contentOf(search, entryPart(search, entry, e_body_text));
+        if not readsWhole(content, false, hostOf(search)) then
+            return false;
+        end if;
+        let tree: Tree[R] := treeOf(content, false);
+        let named: Bool := hasLibraryPragma(&tree, systemOfPlatform(systemName()));
+        destroyTree(tree);
+        return named;
+    end;
+
+    generic [R: Region]
+    function orderEntry(search: &[Search, R], place: Index): Index is
+        return nth(orderOf(search), place);
+    end;
+
+    ---
+    --- Reading files
+    ---
+
+    -- The bytes the compiler takes off both ends of a source.
+    function isBlank(byte: Nat8): Bool is
+        return (byte = 32) or (byte = 9) or (byte = 10) or (byte = 13) or (byte = 12);
+    end;
+
+    -- A source without the blanks at its ends, as the compiler reads it.
+    generic [S: Region]
+    function trimmed(text: Span[Nat8, S]): Span[Nat8, S] is
+        var start: Index := 0;
+        var stop: Index := spanLength(text);
+        while (start < stop) and isBlank(text[start]) do
+            start := start + 1;
+        end while;
+        while (stop > start) and isBlank(text[stop - 1]) do
+            stop := stop - 1;
+        end while;
+        return substring(text, start, stop);
+    end;
+
+    -- The number plus one of the text given in place of the file whose
+    -- path stands in texts between start and stop; 0 when none is given.
+    generic [R: Region]
+    function givenText(search: &[Search, R], start: Index, stop: Index): Index is
+        let marks: &[Buffer[Index], R] := &(search->given_texts);
+        let path: Span[Nat8, R] := textRange(search, start, stop);
+        var k: Index := 0;
+        while (k + 3) <= length(marks) do
+            if equal(textRange(search, nth(marks, k), nth(marks, k + 1)), path) then
+                return nth(marks, k + 2) + 1;
+            end if;
+            k := k + 3;
+        end while;
+        return 0;
+    end;
+
+    -- Keeps where the path of a given text stands and the number of its
+    -- content.
+    generic [R: Region]
+    function addMarks(search: &![Search, R], path_start: Index, path_stop: Index, number: Index): Unit is
+        let marks: &![Buffer[Index], R] := &!(search->given_texts);
+        insertBack(&~marks, path_start);
+        insertBack(&~marks, path_stop);
+        insertBack(marks, number);
+        return nil;
+    end;
+
+    generic [R: Region, P: Region, T: Region]
+    function addText(search: &![Search, R], path: Span[Nat8, P], text: Span[Nat8, T]): Unit is
+        let number: Index := contentCount(&~search);
+        let path_start: Index := appendText(&~search, path);
+        let path_stop: Index := path_start + spanLength(path);
+        addMarks(&~search, path_start, path_stop, number);
+        insertBack(contentsMut(&~search), fromSpan(text));
+        return nil;
+    end;
+
+    generic [C: Region, H: Region]
+    function sourceReads(content: Span[Nat8, C], interface: Bool, host: Span[Nat8, H]): Bool is
+        return readsWhole(content, interface, host);
+    end;
+
+    -- Reads the file whose path stands in texts and answers the number of
+    -- its text; a file that cannot be read is a fault.
+    generic [R: Region]
+    function readFile(search: &![Search, R], start: Index, stop: Index): Index is
+        let given: Index := givenText(&~search, start, stop);
+        if given > 0 then
+            let kept: String := fromSpan(contentOf(&~search, given - 1));
+            let contents: &![Buffer[String], R] := contentsMut(search);
+            let number: Index := length(&~contents);
+            insertBack(contents, kept);
+            return number;
+        end if;
+        let path: String := fromSpan(textRange(&~search, start, stop));
+        let read: Option[String] := readWhole(asSpan(&path));
+        destroyString(path);
+        case read of
+            when Some(value as text: String) do
+                let kept: String := fromSpan(trimmed(asSpan(&text)));
+                destroyString(text);
+                let contents: &![Buffer[String], R] := contentsMut(search);
+                let number: Index := length(&~contents);
+                insertBack(contents, kept);
+                return number;
+            when None do
+                setFault(search, fault_unreadable, start, stop);
+                return 0;
+        end case;
+    end;
+
+    -- Whether the file whose path stands in texts is given as a text or
+    -- opens for reading.
+    generic [R: Region]
+    function canRead(search: &![Search, R], start: Index, stop: Index): Bool is
+        if givenText(&~search, start, stop) > 0 then
+            return true;
+        end if;
+        let path: String := fromSpan(textRange(&~search, start, stop));
+        var readable: Bool := false;
+        case openRead(asSpan(&path)) of
+            when Some(value as opened: FileDescriptor) do
+                let closed: Bool := closeFile(opened);
+                readable := true;
+            when None do
+                skip;
+        end case;
+        destroyString(path);
+        return readable;
+    end;
+
+    generic [P: Region]
+    function readWhole(path: Span[Nat8, P]): Option[String] is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let text: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                return text;
+            when None do
+                let none: Option[String] := None();
+                return none;
+        end case;
+    end;
+
+    -- Adds a module of an interface, empty when there is none, and a body,
+    -- both in texts, and reads its files, the interface first; a body that
+    -- cannot be read is the fault even when the interface cannot be read
+    -- either.  The answer is its row.
+    generic [R: Region]
+    function addEntry(search: &![Search, R], interface_start: Index, interface_stop: Index, body_start: Index,
+        body_stop: Index): Index is
+        let entry: Index := entryTotal(&~search);
+        let has_interface: Bool := interface_stop > interface_start;
+        var interface_text: Index := 0;
+        var body_text: Index := 0;
+        if has_interface and not canRead(&~search, body_start, body_stop) then
+            body_text := readFile(&~search, body_start, body_stop);
+        else if has_interface then
+            interface_text := readFile(&~search, interface_start, interface_stop);
+        end if;
+        if not failed(&~search) then
+            body_text := readFile(&~search, body_start, body_stop);
+        end if;
+        let entries: &![Buffer[Index], R] := entriesMut(search);
+        if has_interface then
+            insertBack(&~entries, 1);
+        else
+            insertBack(&~entries, 0);
+        end if;
+        insertBack(&~entries, interface_start);
+        insertBack(&~entries, interface_stop);
+        insertBack(&~entries, body_start);
+        insertBack(&~entries, body_stop);
+        insertBack(&~entries, interface_text);
+        insertBack(&~entries, body_text);
+        insertBack(&~entries, 0);
+        insertBack(&~entries, 0);
+        insertBack(&~entries, 0);
+        insertBack(&~entries, 0);
+        insertBack(entries, 0);
+        return entry;
+    end;
+
+    ---
+    --- The head of a module: its name and its imports
+    ---
+
+    -- Reads the name and the imports of a module once: from its tokens,
+    -- else from its whole tree, where a fault ends the search.
+    generic [R: Region]
+    function readHead(search: &![Search, R], entry: Index): Unit is
+        if entryPart(&~search, entry, e_head) = 1 then
+            return nil;
+        end if;
+        var names: Buffer[Nat8] := allocateEmpty();
+        var marks: Buffer[Index] := allocateEmpty();
+        if not quickHead(&~search, entry, &!names, &!marks) then
+            destroyFree(names);
+            destroyFree(marks);
+            names := allocateEmpty();
+            marks := allocateEmpty();
+            var line: Buffer[Nat8] := allocateEmpty();
+            let code: Index := wholeHead(&~search, entry, &!names, &!marks, &!line);
+            destroyFree(line);
+            if code > 0 then
+                destroyFree(names);
+                destroyFree(marks);
+                faultAtEntry(search, entry, code - 1);
+                return nil;
+            end if;
+        end if;
+        keepHead(search, entry, &names, &marks);
+        destroyFree(names);
+        destroyFree(marks);
+        return nil;
+    end;
+
+    -- A fault in the head of a module, named by its body.
+    generic [R: Region]
+    function faultAtEntry(search: &![Search, R], entry: Index, code: Index): Unit is
+        let start: Index := entryPart(&~search, entry, e_body_start);
+        let stop: Index := entryPart(&~search, entry, e_body_stop);
+        setFault(search, code, start, stop);
+        return nil;
+    end;
+
+    -- Keeps a head read into names and marks: the pairs of marks are the
+    -- imports, the last pair the name.
+    generic [R: Region, N: Region, M: Region]
+    function keepHead(search: &![Search, R], entry: Index, names: &[Buffer[Nat8], N], marks: &[Buffer[Index], M]): Unit is
+        let pairs: Index := length(marks) / 2;
+        let base: Index := appendText(&~search, wholeSpan(names));
+        setEntryPart(&~search, entry, e_name_start, base + nth(marks, (pairs * 2) - 2));
+        setEntryPart(&~search, entry, e_name_stop, base + nth(marks, (pairs * 2) - 1));
+        let imports_first: Index := itemTotal(&~search);
+        setEntryPart(&~search, entry, e_imports_first, imports_first);
+        setEntryPart(&~search, entry, e_imports_count, pairs - 1);
+        var pair: Index := 0;
+        while (pair + 1) < pairs do
+            addItem(&~search, list_import, base + nth(marks, pair * 2), base + nth(marks, (pair * 2) + 1));
+            pair := pair + 1;
+        end while;
+        setEntryPart(search, entry, e_head, 1);
+        return nil;
+    end;
+
+    -- The head from the tokens up to the module line, of both files of a
+    -- module with an interface, whose names must be the same; false when
+    -- the tokens do not have that form.
+    generic [R: Region, N: Region, M: Region]
+    function quickHead(search: &[Search, R], entry: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Bool is
+        if entryPart(search, entry, e_has_interface) = 0 then
+            return headOfTokens(contentOf(search, entryPart(search, entry, e_body_text)), &~names, &~marks);
+        end if;
+        var body_names: Buffer[Nat8] := allocateEmpty();
+        var body_marks: Buffer[Index] := allocateEmpty();
+        let interface_read: Bool := headOfTokens(contentOf(search, entryPart(search, entry, e_interface_text)), &~names,
+            &~marks);
+        let body_read: Bool := headOfTokens(contentOf(search, entryPart(search, entry, e_body_text)), &!body_names,
+            &!body_marks);
+        var good: Bool := interface_read and body_read;
+        if good then
+            good := sameLastName(&~names, &~marks, &body_names, &body_marks);
+        end if;
+        if good then
+            joinHeads(&~names, &~marks, &body_names, &body_marks);
+        end if;
+        destroyFree(body_names);
+        destroyFree(body_marks);
+        return good;
+    end;
+
+    -- Whether the names, the last pairs of two heads, are the same.
+    generic [N: Region, M: Region, O: Region, P: Region]
+    function sameLastName(names: &[Buffer[Nat8], N], marks: &[Buffer[Index], M], other_names: &[Buffer[Nat8], O],
+        other_marks: &[Buffer[Index], P]): Bool is
+        let last: Index := length(marks) - 2;
+        let other_last: Index := length(other_marks) - 2;
+        return equal(substring(wholeSpan(names), nth(marks, last), nth(marks, last + 1)),
+            substring(wholeSpan(other_names), nth(other_marks, other_last), nth(other_marks, other_last + 1)));
+    end;
+
+    -- Puts the imports of a second head after those of the first, before
+    -- its name: the imports of the interface, then those of the body.
+    generic [N: Region, M: Region, O: Region, P: Region]
+    function joinHeads(names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M], other_names: &[Buffer[Nat8], O],
+        other_marks: &[Buffer[Index], P]): Unit is
+        let name_stop: Index := removeLast(&~marks);
+        let name_start: Index := removeLast(&~marks);
+        let other_pairs: Index := length(other_marks) / 2;
+        var pair: Index := 0;
+        while (pair + 1) < other_pairs do
+            let start: Index := length(&~names);
+            appendSpan(&~names, substring(wholeSpan(other_names), nth(other_marks, pair * 2),
+                nth(other_marks, (pair * 2) + 1)));
+            insertBack(&~marks, start);
+            insertBack(&~marks, length(&~names));
+            pair := pair + 1;
+        end while;
+        insertBack(&~marks, name_start);
+        insertBack(marks, name_stop);
+        return nil;
+    end;
+
+    -- The index of the first token at or after at that is not trivia.
+    generic [C: Region, Q: Region]
+    function solid(tokens: &[TokenList[C], Q], at: Index): Index is
+        let total: Index := tokenCount(tokens);
+        var place: Index := at;
+        while place < total do
+            if not isTrivia(tokenKind(tokenAt(tokens, place))) then
+                return place;
+            end if;
+            place := place + 1;
+        end while;
+        return total - 1;
+    end;
+
+    generic [C: Region, Q: Region]
+    function kindAt(tokens: &[TokenList[C], Q], at: Index): TokenKind is
+        return tokenKind(tokenAt(tokens, at));
+    end;
+
+    -- The head from the tokens of a source: every import, a module name
+    -- and what follows up to the semicolon, then the name after module or
+    -- module body, which is followed by is.  The imports and the name go
+    -- into names, a pair of marks each.  False when the tokens do not have
+    -- that form or one of them is no token.
+    generic [C: Region, N: Region, M: Region]
+    function headOfTokens(content: Span[Nat8, C], names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Bool is
+        let tokens: TokenList[C] := lexSource(content);
+        let read: Bool := walkTokens(&tokens, &~names, &~marks);
+        destroyTokens(tokens);
+        return read;
+    end;
+
+    generic [C: Region, Q: Region, N: Region, M: Region]
+    function walkTokens(tokens: &[TokenList[C], Q], names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Bool is
+        var at: Index := solid(tokens, 0);
+        while true do
+            let kind: TokenKind := kindAt(tokens, at);
+            if sameTokenKind(kind, Unknown()) or sameTokenKind(kind, EndOfFile()) then
+                return false;
+            end if;
+            if sameTokenKind(kind, ImportKeyword()) then
+                let after: Index := dottedName(tokens, solid(tokens, at + 1), &~names, &~marks);
+                if after = 0 then
+                    return false;
+                end if;
+                at := after;
+                while not sameTokenKind(kindAt(tokens, at), Semicolon()) do
+                    if sameTokenKind(kindAt(tokens, at), EndOfFile()) or sameTokenKind(kindAt(tokens, at), Unknown()) then
+                        return false;
+                    end if;
+                    at := solid(tokens, at + 1);
+                end while;
+                at := solid(tokens, at + 1);
+            else
+                if sameTokenKind(kind, ModuleKeyword()) then
+                    var next: Index := solid(tokens, at + 1);
+                    if sameTokenKind(kindAt(tokens, next), BodyKeyword()) then
+                        next := solid(tokens, next + 1);
+                    end if;
+                    let after: Index := dottedName(tokens, next, &~names, &~marks);
+                    if after = 0 then
+                        return false;
+                    end if;
+                    return sameTokenKind(kindAt(tokens, after), IsKeyword());
+                end if;
+                at := solid(tokens, at + 1);
+            end if;
+        end while;
+    end;
+
+    -- Reads a name of parts separated by full stops from the token at on
+    -- into names, with its pair of marks.  The answer is the token after
+    -- the name, 0 when there is no name there or a token is no token.
+    generic [C: Region, Q: Region, N: Region, M: Region]
+    function dottedName(tokens: &[TokenList[C], Q], at: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Index is
+        let start: Index := length(&~names);
+        var place: Index := at;
+        while true do
+            if not sameTokenKind(kindAt(tokens, place), Identifier()) then
+                return 0;
+            end if;
+            appendSpan(&~names, tokenText(tokenAt(tokens, place)));
+            let next: Index := solid(tokens, place + 1);
+            if sameTokenKind(kindAt(tokens, next), Unknown()) then
+                return 0;
+            end if;
+            if not sameTokenKind(kindAt(tokens, next), Period()) then
+                insertBack(&~marks, start);
+                insertBack(&~marks, length(&~names));
+                return next;
+            end if;
+            insertBack(&~names, '.');
+            place := solid(tokens, next + 1);
+        end while;
+    end;
+
+    -- The head from the whole trees of the files of a module, the
+    -- interface first: the name of the interface when there is one, the
+    -- imports of both.  The answer is 0, or one more than the number of
+    -- the error of the first fault, whose line goes into line.
+    generic [R: Region, N: Region, M: Region, L: Region]
+    function wholeHead(search: &[Search, R], entry: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M],
+        line: &![Buffer[Nat8], L]): Index is
+        if entryPart(search, entry, e_has_interface) = 0 then
+            return headOfTree(contentOf(search, entryPart(search, entry, e_body_text)), false, hostOf(search), &~names,
+                &~marks, &~line);
+        end if;
+        let interface_code: Index := headOfTree(contentOf(search, entryPart(search, entry, e_interface_text)), true,
+            hostOf(search), &~names, &~marks, &~line);
+        if interface_code > 0 then
+            return interface_code;
+        end if;
+        var body_names: Buffer[Nat8] := allocateEmpty();
+        var body_marks: Buffer[Index] := allocateEmpty();
+        let body_code: Index := headOfTree(contentOf(search, entryPart(search, entry, e_body_text)), false,
+            hostOf(search), &!body_names, &!body_marks, &~line);
+        if body_code = 0 then
+            joinHeads(&~names, &~marks, &body_names, &body_marks);
+        end if;
+        destroyFree(body_names);
+        destroyFree(body_marks);
+        return body_code;
+    end;
+
+    -- Whether a module given is unsafe: both of its files read as a tree
+    -- without a fault of the reading, and its body has the pragma
+    -- Unsafe_Module.  A module whose files do not read is left to the
+    -- search, which reports the fault.
+    generic [R: Region]
+    function givenUnsafe(search: &[Search, R], entry: Index): Bool is
+        if entryPart(search, entry, e_has_interface) = 1 then
+            if not readsWhole(contentOf(search, entryPart(search, entry, e_interface_text)), true, hostOf(search)) then
+                return false;
+            end if;
+        end if;
+        let content: Span[Nat8, R] := contentOf(search, entryPart(search, entry, e_body_text));
+        if not readsWhole(content, false, hostOf(search)) then
+            return false;
+        end if;
+        let tree: Tree[R] := treeOf(content, false);
+        let unsafe: Bool := hasUnsafePragma(&tree);
+        destroyTree(tree);
+        return unsafe;
+    end;
+
+    -- Whether a source reads as a tree without a fault of the reading.
+    generic [C: Region, H: Region]
+    function readsWhole(content: Span[Nat8, C], interface: Bool, host: Span[Nat8, H]): Bool is
+        let tree: Tree[C] := treeOf(content, interface);
+        let files: Embedded := makeEmbedded();
+        let made: Abstraction := abstractTree(&tree, host, &files);
+        var good: Bool := true;
+        if isRefused(&made) then
+            good := not readingFault(refusalCode(&made));
+        end if;
+        destroyAbstraction(made);
+        destroyEmbedded(files);
+        destroyTree(tree);
+        return good;
+    end;
+
+    -- Whether one of the pragmas before the module line is Unsafe_Module:
+    -- the first name after the word pragma.
+    generic [C: Region, Q: Region]
+    function hasUnsafePragma(tree: &[Tree[C], Q]): Bool is
+        var child: Index := firstChild(tree, 0);
+        while child /= 0 do
+            if not childIsToken(tree, child) then
+                let node: Index := childTarget(tree, child);
+                if sameNodeKind(nodeKind(tree, node), Pragma()) then
+                    if pragmaNamed(tree, node, "Unsafe_Module") then
+                        return true;
+                    end if;
+                end if;
+            end if;
+            child := nextChild(tree, child);
+        end while;
+        return false;
+    end;
+
+    -- Whether one of the pragmas before the module line is Foreign_Library
+    -- for the host: one without a System, or with the System of the host.
+    generic [C: Region, Q: Region, H: Region]
+    function hasLibraryPragma(tree: &[Tree[C], Q], host: Span[Nat8, H]): Bool is
+        var child: Index := firstChild(tree, 0);
+        while child /= 0 do
+            if not childIsToken(tree, child) then
+                let node: Index := childTarget(tree, child);
+                if sameNodeKind(nodeKind(tree, node), Pragma()) then
+                    if pragmaNamed(tree, node, "Foreign_Library") then
+                        if libraryForHost(tree, node, host) then
+                            return true;
+                        end if;
+                    end if;
+                end if;
+            end if;
+            child := nextChild(tree, child);
+        end while;
+        return false;
+    end;
+
+    -- Whether a pragma Foreign_Library is for the host: the string after
+    -- the word System is the host, or there is no such word.
+    generic [C: Region, Q: Region, H: Region]
+    function libraryForHost(tree: &[Tree[C], Q], node: Index, host: Span[Nat8, H]): Bool is
+        var place: Index := nodeFirstToken(tree, node);
+        let stop: Index := nodeTokenEnd(tree, node);
+        var after_system: Bool := false;
+        while place < stop do
+            let token: Token[C] := treeToken(tree, place);
+            let text: Span[Nat8, C] := tokenText(token);
+            if sameTokenKind(tokenKind(token), Identifier()) and equal(text, "System") then
+                after_system := true;
+            else if after_system and sameTokenKind(tokenKind(token), StringConstant()) then
+                if spanLength(text) < 2 then
+                    return false;
+                end if;
+                return equal(spanPart(text, 1, spanLength(text) - 2), host);
+            end if;
+            place := place + 1;
+        end while;
+        return not after_system;
+    end;
+
+    generic [C: Region, Q: Region, N: Region]
+    function pragmaNamed(tree: &[Tree[C], Q], node: Index, name: Span[Nat8, N]): Bool is
+        var place: Index := nodeFirstToken(tree, node);
+        let stop: Index := nodeTokenEnd(tree, node);
+        while place < stop do
+            let token: Token[C] := treeToken(tree, place);
+            if sameTokenKind(tokenKind(token), Identifier()) then
+                return equal(tokenText(token), name);
+            end if;
+            place := place + 1;
+        end while;
+        return false;
+    end;
+
+    -- The numbers of the errors the compiler finds while it reads the
+    -- tree of a source, before it looks at what the source means: those of
+    -- the tokens and the grammar, below 100, and those of the pragmas of a
+    -- module and of a type.
+    function readingFault(code: Index): Bool is
+        if code < 100 then
+            return true;
+        end if;
+        return (code = 2011) or (code = 2012) or (code = 2013) or (code = 2014) or (code = 2042) or (code = 2043)
+            or (code = 2048) or (code = 2049) or (code = 2068) or (code = 2069) or (code = 2074);
+    end;
+
+    generic [C: Region, H: Region, N: Region, M: Region, L: Region]
+    function headOfTree(content: Span[Nat8, C], interface: Bool, host: Span[Nat8, H], names: &![Buffer[Nat8], N],
+        marks: &![Buffer[Index], M], line: &![Buffer[Nat8], L]): Index is
+        let tree: Tree[C] := treeOf(content, interface);
+        let files: Embedded := makeEmbedded();
+        let made: Abstraction := abstractTree(&tree, host, &files);
+        var answer: Index := 0;
+        if isRefused(&made) then
+            let code: Index := refusalCode(&made);
+            if readingFault(code) then
+                answer := code + 1;
+                appendRefusal(&made, &~line);
+            end if;
+        end if;
+        destroyAbstraction(made);
+        destroyEmbedded(files);
+        if answer = 0 then
+            headOfNodes(&tree, &~names, &~marks);
+        end if;
+        destroyTree(tree);
+        return answer;
+    end;
+
+    generic [C: Region]
+    function treeOf(content: Span[Nat8, C], interface: Bool): Tree[C] is
+        if interface then
+            return parseInterface(content);
+        end if;
+        return parseBody(content);
+    end;
+
+    -- The imports and the name of a tree, from the children of its root.
+    generic [C: Region, Q: Region, N: Region, M: Region]
+    function headOfNodes(tree: &[Tree[C], Q], names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Unit is
+        var name_node: Index := 0;
+        var child: Index := firstChild(tree, 0);
+        while child /= 0 do
+            if not childIsToken(tree, child) then
+                let node: Index := childTarget(tree, child);
+                if sameNodeKind(nodeKind(tree, node), ImportStatement()) then
+                    putNameOf(tree, node, &~names, &~marks);
+                end if;
+                if sameNodeKind(nodeKind(tree, node), ModuleName()) then
+                    name_node := node;
+                end if;
+            end if;
+            child := nextChild(tree, child);
+        end while;
+        putNameText(tree, name_node, &~names, &~marks);
+        return nil;
+    end;
+
+    -- The name of the module a node names, from its child of the kind
+    -- ModuleName.
+    generic [C: Region, Q: Region, N: Region, M: Region]
+    function putNameOf(tree: &[Tree[C], Q], node: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Unit is
+        var child: Index := firstChild(tree, node);
+        while child /= 0 do
+            if not childIsToken(tree, child) then
+                let target: Index := childTarget(tree, child);
+                if sameNodeKind(nodeKind(tree, target), ModuleName()) then
+                    putNameText(tree, target, &~names, &~marks);
+                    return nil;
+                end if;
+            end if;
+            child := nextChild(tree, child);
+        end while;
+        putNameText(tree, 0, &~names, &~marks);
+        return nil;
+    end;
+
+    -- The tokens of a node of the kind ModuleName without the blanks and
+    -- comments in it, with its pair of marks; the root gives an empty name.
+    generic [C: Region, Q: Region, N: Region, M: Region]
+    function putNameText(tree: &[Tree[C], Q], node: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M]): Unit is
+        let start: Index := length(&~names);
+        if node /= 0 then
+            var part: Index := firstChild(tree, node);
+            while part /= 0 do
+                if childIsToken(tree, part) then
+                    let token: Token[C] := treeToken(tree, childTarget(tree, part));
+                    if not isTrivia(tokenKind(token)) then
+                        appendSpan(&~names, tokenText(token));
+                    end if;
+                end if;
+                part := nextChild(tree, part);
+            end while;
+        end if;
+        insertBack(&~marks, start);
+        insertBack(&~marks, length(&~names));
+        return nil;
+    end;
+
+    ---
+    --- Finding the modules
+    ---
+
+    generic [R: Region]
+    function forbidUnsafe(search: &![Search, R]): Unit is
+        search->forbid_unsafe := true;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function findModules(search: &![Search, R]): Unit is
+        let given_total: Index := readGiven(&~search);
+        if search->forbid_unsafe then
+            var unsafe_entry: Index := 0;
+            while (unsafe_entry < given_total) and not failed(&~search) do
+                if givenUnsafe(&~search, unsafe_entry) then
+                    faultAtEntry(&~search, unsafe_entry, 2010);
+                    search->fault_entry := unsafe_entry + 1;
+                    readHead(&~search, unsafe_entry);
+                end if;
+                unsafe_entry := unsafe_entry + 1;
+            end while;
+        end if;
+        var entry: Index := 0;
+        while (entry < given_total) and not failed(&~search) do
+            readHead(&~search, entry);
+            entry := entry + 1;
+        end while;
+        if failed(&~search) then
+            return nil;
+        end if;
+        let dirs: Index := countOf(&~search, list_dir);
+        let fallbacks: Index := countOf(&~search, list_fallback);
+        if (dirs = 0) and (fallbacks = 0) then
+            var given: Index := 0;
+            while given < given_total do
+                insertBack(orderMut(&~search), given);
+                given := given + 1;
+            end while;
+            search->total := given_total;
+            return nil;
+        end if;
+        var sources: Buffer[Index] := allocateEmpty();
+        sourcesOfList(&~search, list_dir, &!sources);
+        if not failed(&~search) then
+            withFallback(&~search, &!sources);
+        end if;
+        if not failed(&~search) then
+            var at: Index := 0;
+            while (at < length(&sources)) and not failed(&~search) do
+                readHead(&~search, nth(&sources, at));
+                at := at + 1;
+            end while;
+        end if;
+        if not failed(&~search) then
+            neededModules(&~search, &sources, given_total);
+        end if;
+        destroyFree(sources);
+        if not failed(&~search) then
+            var given: Index := 0;
+            while given < given_total do
+                insertBack(orderMut(&~search), given);
+                given := given + 1;
+            end while;
+            let found_total: Index := length(orderOf(&~search));
+            search->total := found_total;
+        end if;
+        return nil;
+    end;
+
+    -- Reads the given modules, in their order; the answer is how many.
+    generic [R: Region]
+    function readGiven(search: &![Search, R]): Index is
+        let total: Index := itemTotal(&~search);
+        var count: Index := 0;
+        var item: Index := 0;
+        while (item < total) and not failed(&~search) do
+            if itemPart(&~search, item, 0) = list_given then
+                let interface_start: Index := itemPart(&~search, item, 1);
+                let body_start: Index := itemPart(&~search, item + 1, 1);
+                let body_stop: Index := itemPart(&~search, item + 1, 2);
+                let made: Index := addEntry(&~search, interface_start, body_start, body_start, body_stop);
+                count := count + 1;
+            end if;
+            item := item + 1;
+        end while;
+        return count;
+    end;
+
+    generic [R: Region]
+    function countOf(search: &[Search, R], list: Index): Index is
+        let total: Index := itemTotal(search);
+        var count: Index := 0;
+        var item: Index := 0;
+        while item < total do
+            if itemPart(search, item, 0) = list then
+                count := count + 1;
+            end if;
+            item := item + 1;
+        end while;
+        return count;
+    end;
+
+    -- The modules of the files under the directories of a list: the files
+    -- of every directory in their order, each file once, read into rows.
+    generic [R: Region, S: Region]
+    function sourcesOfList(search: &![Search, R], list: Index, sources: &![Buffer[Index], S]): Unit is
+        var files: Buffer[Index] := allocateEmpty();
+        let total: Index := itemTotal(&~search);
+        var item: Index := 0;
+        while (item < total) and not failed(&~search) do
+            if itemPart(&~search, item, 0) = list then
+                let first: Index := itemPart(&~search, item, 1);
+                let second: Index := itemPart(&~search, item, 2);
+                filesOf(&~search, first, second, &!files);
+            end if;
+            item := item + 1;
+        end while;
+        if not failed(&~search) then
+            var unique: Buffer[Index] := allocateEmpty();
+            uniqueFiles(&~search, &files, &!unique);
+            moduleSources(&~search, &unique, &~sources);
+            destroyFree(unique);
+        end if;
+        destroyFree(files);
+        return nil;
+    end;
+
+    -- The files of a path: every file under a directory, or a body named
+    -- on its own with its interface when that is there.  Any other path is
+    -- a fault.
+    generic [R: Region, F: Region]
+    function filesOf(search: &![Search, R], start: Index, stop: Index, files: &![Buffer[Index], F]): Unit is
+        let path: String := fromSpan(textRange(&~search, start, stop));
+        if isDirectory(asSpan(&path)) then
+            filesUnder(&~search, asSpan(&path), &~files);
+            destroyString(path);
+            return nil;
+        end if;
+        if exists(asSpan(&path)) and endsWith(asSpan(&path), ".hiq") then
+            insertBack(&~files, start);
+            insertBack(&~files, stop);
+            let interface: String := withSuffix(asSpan(&path), ".hih");
+            if exists(asSpan(&interface)) then
+                let interface_start: Index := appendText(&~search, asSpan(&interface));
+                insertBack(&~files, interface_start);
+                insertBack(&~files, textsEnd(&~search));
+            end if;
+            destroyString(interface);
+            destroyString(path);
+            return nil;
+        end if;
+        destroyString(path);
+        setFault(search, fault_not_a_path, start, stop);
+        return nil;
+    end;
+
+    generic [P: Region]
+    function isDirectory(path: Span[Nat8, P]): Bool is
+        return sameKind(kindOfTarget(path), kind_directory);
+    end;
+
+    generic [P: Region]
+    function exists(path: Span[Nat8, P]): Bool is
+        return not sameKind(kindOfTarget(path), kind_unknown);
+    end;
+
+    -- A path whose last four bytes, the suffix of a source, are replaced
+    -- by another.
+    generic [P: Region, S: Region]
+    function withSuffix(path: Span[Nat8, P], suffix: Span[Nat8, S]): String is
+        var bytes: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!bytes, substring(path, 0, spanLength(path) - 4));
+        appendSpan(&!bytes, suffix);
+        let made: String := fromSpan(wholeSpan(&bytes));
+        destroyFree(bytes);
+        return made;
+    end;
+
+    -- A name after a directory, with a slash between them unless the
+    -- directory is empty or ends in one.
+    generic [D: Region, N: Region]
+    function joinName(dir: Span[Nat8, D], name: Span[Nat8, N]): String is
+        var bytes: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!bytes, dir);
+        let size: Index := spanLength(dir);
+        if size > 0 then
+            if dir[size - 1] /= slash then
+                insertBack(&!bytes, slash);
+            end if;
+        end if;
+        appendSpan(&!bytes, name);
+        let made: String := fromSpan(wholeSpan(&bytes));
+        destroyFree(bytes);
+        return made;
+    end;
+
+    -- The files of a tree of directories in the order of their names,
+    -- each as a path under the directory as it was given; a directory
+    -- whose name begins with a full stop or an underscore is left out.
+    generic [R: Region, D: Region, F: Region]
+    function filesUnder(search: &![Search, R], dir: Span[Nat8, D], files: &![Buffer[Index], F]): Unit is
+        var names: Buffer[String] := sortedNames(dir);
+        var at: Index := 0;
+        while at < length(&names) do
+            let path: String := joinName(dir, asSpan(nthRef(&names, at)));
+            if isDirectory(asSpan(&path)) then
+                if entered(asSpan(nthRef(&names, at))) then
+                    filesUnder(&~search, asSpan(&path), &~files);
+                end if;
+            else
+                let start: Index := appendText(&~search, asSpan(&path));
+                insertBack(&~files, start);
+                insertBack(&~files, textsEnd(&~search));
+            end if;
+            destroyString(path);
+            at := at + 1;
+        end while;
+        while length(&names) > 0 do
+            destroyString(removeLast(&!names));
+        end while;
+        destroyEmpty(names);
+        return nil;
+    end;
+
+    generic [N: Region]
+    function entered(name: Span[Nat8, N]): Bool is
+        if spanLength(name) = 0 then
+            return true;
+        end if;
+        return (name[0] /= '.') and (name[0] /= '_');
+    end;
+
+    -- The names in a directory, sorted by their bytes.
+    generic [P: Region]
+    function sortedNames(path: Span[Nat8, P]): Buffer[String] is
+        var names: Buffer[String] := allocateEmpty();
+        case openDirectory(path) of
+            when Some(value as opened: Directory) do
+                var directory: Directory := opened;
+                var more: Bool := true;
+                while more do
+                    case nextEntry(&!directory) of
+                        when Some(value as name: String) do
+                            insertBack(&!names, name);
+                        when None do
+                            more := false;
+                    end case;
+                end while;
+                let closed: Bool := closeDirectory(directory);
+            when None do
+                skip;
+        end case;
+        return sort(names);
+    end;
+
+    -- The files, each once: two paths that the system resolves to the
+    -- same file are one, the first of them kept; a path that does not
+    -- resolve is its own.
+    generic [R: Region, F: Region, U: Region]
+    function uniqueFiles(search: &![Search, R], files: &[Buffer[Index], F], unique: &![Buffer[Index], U]): Unit is
+        var keys: Buffer[String] := allocateEmpty();
+        var at: Index := 0;
+        while at < length(files) do
+            let start: Index := nth(files, at);
+            let stop: Index := nth(files, at + 1);
+            let key: String := keyOf(textRange(&~search, start, stop));
+            if not hasKey(&keys, asSpan(&key)) then
+                insertBack(&~unique, start);
+                insertBack(&~unique, stop);
+            end if;
+            insertBack(&!keys, key);
+            at := at + 2;
+        end while;
+        while length(&keys) > 0 do
+            destroyString(removeLast(&!keys));
+        end while;
+        destroyEmpty(keys);
+        return nil;
+    end;
+
+    generic [P: Region]
+    function keyOf(path: Span[Nat8, P]): String is
+        case realPath(path) of
+            when Some(value as real: String) do
+                return real;
+            when None do
+                return fromSpan(path);
+        end case;
+    end;
+
+    generic [K: Region, S: Region]
+    function hasKey(keys: &[Buffer[String], K], key: Span[Nat8, S]): Bool is
+        var at: Index := 0;
+        while at < length(keys) do
+            if equal(asSpan(nthRef(keys, at)), key) then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    -- The modules of files: a row for each body that is no test, with its
+    -- interface when the files hold it.  An interface without its body is
+    -- noted by the name of its module first, and one whose tree has a
+    -- fault is a fault.
+    generic [R: Region, F: Region, S: Region]
+    function moduleSources(search: &![Search, R], files: &[Buffer[Index], F], sources: &![Buffer[Index], S]): Unit is
+        var at: Index := 0;
+        while (at < length(files)) and not failed(&~search) do
+            let start: Index := nth(files, at);
+            let stop: Index := nth(files, at + 1);
+            if endsWith(textRange(&~search, start, stop), ".hih") then
+                let body_path: String := withSuffix(textRange(&~search, start, stop), ".hiq");
+                if not isBody(&~search, files, asSpan(&body_path)) then
+                    noteWithoutBody(&~search, start, stop, asSpan(&body_path));
+                end if;
+                destroyString(body_path);
+            end if;
+            at := at + 2;
+        end while;
+        at := 0;
+        while (at < length(files)) and not failed(&~search) do
+            let start: Index := nth(files, at);
+            let stop: Index := nth(files, at + 1);
+            if bodyAt(&~search, files, start, stop) then
+                if pathIsBody(textRange(&~search, start, stop)) then
+                    let interface: Index := interfaceIn(&~search, files, start, stop);
+                    var made: Index := 0;
+                    if interface < length(files) then
+                        made := addEntry(&~search, nth(files, interface), nth(files, interface + 1), start, stop);
+                    else
+                        made := addEntry(&~search, 0, 0, start, stop);
+                    end if;
+                    insertBack(&~sources, made);
+                end if;
+            end if;
+            at := at + 2;
+        end while;
+        return nil;
+    end;
+
+    -- Whether the path from start to stop is one of the bodies of files.
+    generic [R: Region, F: Region]
+    function bodyAt(search: &[Search, R], files: &[Buffer[Index], F], start: Index, stop: Index): Bool is
+        return isBody(search, files, textRange(search, start, stop));
+    end;
+
+    -- Whether a path is a body that is no test.
+    generic [P: Region]
+    function pathIsBody(path: Span[Nat8, P]): Bool is
+        return endsWith(path, ".hiq") and not endsWith(path, ".test.hiq");
+    end;
+
+    -- Whether one of the files is the body of the path.
+    generic [R: Region, F: Region, P: Region]
+    function isBody(search: &[Search, R], files: &[Buffer[Index], F], path: Span[Nat8, P]): Bool is
+        if not pathIsBody(path) then
+            return false;
+        end if;
+        var at: Index := 0;
+        while at < length(files) do
+            if equal(textRange(search, nth(files, at), nth(files, at + 1)), path) then
+                return true;
+            end if;
+            at := at + 2;
+        end while;
+        return false;
+    end;
+
+    -- The place in files of the interface of a body, the length of files
+    -- when it is not among them.
+    generic [R: Region, F: Region]
+    function interfaceIn(search: &[Search, R], files: &[Buffer[Index], F], start: Index, stop: Index): Index is
+        let interface: String := withSuffix(textRange(search, start, stop), ".hih");
+        var at: Index := 0;
+        while at < length(files) do
+            if equal(textRange(search, nth(files, at), nth(files, at + 1)), asSpan(&interface)) then
+                destroyString(interface);
+                return at;
+            end if;
+            at := at + 2;
+        end while;
+        destroyString(interface);
+        return length(files);
+    end;
+
+    -- Notes an interface without its body by the name of its module; an
+    -- interface that cannot be read or whose tree has a fault is a fault.
+    generic [R: Region, B: Region]
+    function noteWithoutBody(search: &![Search, R], start: Index, stop: Index, body_path: Span[Nat8, B]): Unit is
+        let text: Index := readFile(&~search, start, stop);
+        if failed(&~search) then
+            return nil;
+        end if;
+        var names: Buffer[Nat8] := allocateEmpty();
+        var marks: Buffer[Index] := allocateEmpty();
+        var line: Buffer[Nat8] := allocateEmpty();
+        let code: Index := headOfText(&~search, text, &!names, &!marks, &!line);
+        destroyFree(line);
+        if code > 0 then
+            destroyFree(names);
+            destroyFree(marks);
+            setFault(search, fault_without_body, start, stop);
+            return nil;
+        end if;
+        let last: Index := length(&marks) - 2;
+        let base: Index := appendText(&~search, wholeSpan(&names));
+        let body_start: Index := appendText(&~search, body_path);
+        addItem(&~search, list_absent, base + nth(&marks, last), base + nth(&marks, last + 1));
+        addItem(&~search, list_absent_interface, start, stop);
+        addItem(search, list_absent_body, body_start, body_start + spanLength(body_path));
+        destroyFree(names);
+        destroyFree(marks);
+        return nil;
+    end;
+
+    -- The head of an interface read as the text of its number.
+    generic [R: Region, N: Region, M: Region, L: Region]
+    function headOfText(search: &[Search, R], text: Index, names: &![Buffer[Nat8], N], marks: &![Buffer[Index], M],
+        line: &![Buffer[Nat8], L]): Index is
+        return headOfTree(contentOf(search, text), true, hostOf(search), &~names, &~marks, &~line);
+    end;
+
+    -- Adds the modules of the library a command falls back on whose names
+    -- none of the sources has.
+    generic [R: Region, S: Region]
+    function withFallback(search: &![Search, R], sources: &![Buffer[Index], S]): Unit is
+        if countOf(&~search, list_fallback) = 0 then
+            return nil;
+        end if;
+        let own: Index := length(&~sources);
+        var at: Index := 0;
+        while (at < own) and not failed(&~search) do
+            readHead(&~search, nth(&~sources, at));
+            at := at + 1;
+        end while;
+        if failed(&~search) then
+            return nil;
+        end if;
+        var library: Buffer[Index] := allocateEmpty();
+        sourcesOfList(&~search, list_fallback, &!library);
+        at := 0;
+        while (at < length(&library)) and not failed(&~search) do
+            readHead(&~search, nth(&library, at));
+            at := at + 1;
+        end while;
+        at := 0;
+        while (at < length(&library)) and not failed(&~search) do
+            let entry: Index := nth(&library, at);
+            if not nameAmong(&~search, &~sources, own, entry) then
+                insertBack(&~sources, entry);
+            end if;
+            at := at + 1;
+        end while;
+        destroyFree(library);
+        return nil;
+    end;
+
+    -- Whether one of the first count sources has the name of an entry.
+    generic [R: Region, S: Region]
+    function nameAmong(search: &[Search, R], sources: &[Buffer[Index], S], count: Index, entry: Index): Bool is
+        var at: Index := 0;
+        while at < count do
+            if equal(nameOf(search, nth(sources, at)), nameOf(search, entry)) then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    -- The modules the given ones import, found among the sources: each
+    -- name is looked at once, the imports of a module found before the
+    -- names that waited, and the one found last stands first.  A name no
+    -- source has is left to the compilation, unless it is the name of an
+    -- interface without its body; a name two sources have is a fault.
+    generic [R: Region, S: Region]
+    function neededModules(search: &![Search, R], sources: &[Buffer[Index], S], given_total: Index): Unit is
+        var taken: Buffer[Index] := allocateEmpty();
+        takeBuiltIn(&~search, &!taken, "Hilde.Pervasive");
+        takeBuiltIn(&~search, &!taken, "Hilde.Memory");
+        takeBuiltIn(&~search, &!taken, "Hilde.Array");
+        var waiting: Buffer[Index] := allocateEmpty();
+        var given: Index := 0;
+        while given < given_total do
+            insertBack(&!taken, entryPart(&~search, given, e_name_start));
+            insertBack(&!taken, entryPart(&~search, given, e_name_stop));
+            given := given + 1;
+        end while;
+        given := given_total;
+        while given > 0 do
+            given := given - 1;
+            pushImports(&~search, &!waiting, given);
+        end while;
+        var found: Buffer[Index] := allocateEmpty();
+        while (length(&waiting) > 0) and not failed(&~search) do
+            let stop: Index := removeLast(&!waiting);
+            let start: Index := removeLast(&!waiting);
+            if not isTaken(&~search, &taken, start, stop) then
+                insertBack(&!taken, start);
+                insertBack(&!taken, stop);
+                let count: Index := sourcesNamed(&~search, sources, start, stop);
+                if count = 0 then
+                    absentFault(&~search, start, stop);
+                end if;
+                if count = 1 then
+                    let entry: Index := lastNamed(&~search, sources, start, stop, 0);
+                    insertBack(&!found, entry);
+                    pushImports(&~search, &!waiting, entry);
+                end if;
+                if count > 1 then
+                    let later: Index := lastNamed(&~search, sources, start, stop, 1);
+                    let latest: Index := lastNamed(&~search, sources, start, stop, 0);
+                    let later_start: Index := entryPart(&~search, later, e_body_start);
+                    let later_stop: Index := entryPart(&~search, later, e_body_stop);
+                    if not failed(&~search) then
+                        search->other_start := entryPart(&~search, latest, e_body_start);
+                        search->other_stop := entryPart(&~search, latest, e_body_stop);
+                        search->import_start := start;
+                        search->import_stop := stop;
+                    end if;
+                    setFault(&~search, fault_twice, later_start, later_stop);
+                end if;
+            end if;
+        end while;
+        while length(&found) > 0 do
+            insertBack(orderMut(&~search), removeLast(&!found));
+        end while;
+        destroyFree(found);
+        destroyFree(waiting);
+        destroyFree(taken);
+        return nil;
+    end;
+
+    generic [R: Region, T: Region, N: Region]
+    function takeBuiltIn(search: &![Search, R], taken: &![Buffer[Index], T], name: Span[Nat8, N]): Unit is
+        let start: Index := appendText(search, name);
+        insertBack(&~taken, start);
+        insertBack(&~taken, start + spanLength(name));
+        return nil;
+    end;
+
+    -- Puts the imports of a module on what waits, so that its first import
+    -- is taken next.
+    generic [R: Region, W: Region]
+    function pushImports(search: &[Search, R], waiting: &![Buffer[Index], W], entry: Index): Unit is
+        let first: Index := entryPart(search, entry, e_imports_first);
+        var count: Index := entryPart(search, entry, e_imports_count);
+        while count > 0 do
+            count := count - 1;
+            insertBack(&~waiting, itemPart(search, first + count, 1));
+            insertBack(&~waiting, itemPart(search, first + count, 2));
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function isTaken(search: &[Search, R], taken: &[Buffer[Index], T], start: Index, stop: Index): Bool is
+        var at: Index := 0;
+        while at < length(taken) do
+            if sameText(search, nth(taken, at), nth(taken, at + 1), start, stop) then
+                return true;
+            end if;
+            at := at + 2;
+        end while;
+        return false;
+    end;
+
+    -- How many sources have a name.
+    generic [R: Region, S: Region]
+    function sourcesNamed(search: &[Search, R], sources: &[Buffer[Index], S], start: Index, stop: Index): Index is
+        var count: Index := 0;
+        var at: Index := 0;
+        while at < length(sources) do
+            let entry: Index := nth(sources, at);
+            if sameText(search, entryPart(search, entry, e_name_start), entryPart(search, entry, e_name_stop), start, stop) then
+                count := count + 1;
+            end if;
+            at := at + 1;
+        end while;
+        return count;
+    end;
+
+    -- The source with a name that comes passed places before the last.
+    generic [R: Region, S: Region]
+    function lastNamed(search: &[Search, R], sources: &[Buffer[Index], S], start: Index, stop: Index, passed: Index): Index is
+        var left: Index := passed;
+        var at: Index := length(sources);
+        while at > 0 do
+            at := at - 1;
+            let entry: Index := nth(sources, at);
+            if sameText(search, entryPart(search, entry, e_name_start), entryPart(search, entry, e_name_stop), start, stop) then
+                if left = 0 then
+                    return entry;
+                end if;
+                left := left - 1;
+            end if;
+        end while;
+        return 0;
+    end;
+
+    -- A name no source has is a fault when an interface without its body
+    -- was noted under it, the last one noted.
+    generic [R: Region]
+    function absentFault(search: &![Search, R], start: Index, stop: Index): Unit is
+        let total: Index := itemTotal(&~search);
+        var item: Index := total;
+        while item > 0 do
+            item := item - 1;
+            if itemPart(&~search, item, 0) = list_absent then
+                if itemNames(&~search, item, start, stop) then
+                    let interface_start: Index := itemPart(&~search, item + 1, 1);
+                    let interface_stop: Index := itemPart(&~search, item + 1, 2);
+                    setFault(search, fault_without_body, interface_start, interface_stop);
+                    return nil;
+                end if;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- Whether the two numbers of an item name the bytes from start to stop.
+    generic [R: Region]
+    function itemNames(search: &[Search, R], item: Index, start: Index, stop: Index): Bool is
+        return sameText(search, itemPart(search, item, 1), itemPart(search, item, 2), start, stop);
+    end;
+
+    ---
+    --- The order
+    ---
+
+    generic [R: Region]
+    function orderModules(search: &![Search, R]): Unit is
+        if failed(&~search) then
+            return nil;
+        end if;
+        let total: Index := length(orderOf(&~search));
+        var heads: Buffer[Index] := allocateEmpty();
+        var names: Buffer[Nat8] := allocateEmpty();
+        var at: Index := 0;
+        while at < total do
+            var marks: Buffer[Index] := allocateEmpty();
+            var line: Buffer[Nat8] := allocateEmpty();
+            let entry: Index := orderEntry(&~search, at);
+            let code: Index := wholeHead(&~search, entry, &!names, &!marks, &!line);
+            if code > 0 then
+                appendSpan(refusalMut(&~search), wholeSpan(&line));
+                faultAtEntry(&~search, entry, code - 1);
+                search->in_order := true;
+                search->fault_nth := at + 1;
+                destroyFree(line);
+                destroyFree(marks);
+                destroyFree(names);
+                destroyFree(heads);
+                return nil;
+            end if;
+            destroyFree(line);
+            insertBack(&!heads, length(&marks) / 2);
+            var mark: Index := 0;
+            while mark < length(&marks) do
+                insertBack(&!heads, nth(&marks, mark));
+                mark := mark + 1;
+            end while;
+            destroyFree(marks);
+            at := at + 1;
+        end while;
+        var placed: Buffer[Index] := allocateEmpty();
+        sortHeads(&names, &heads, total, &!placed);
+        if length(&placed) = total then
+            var sorted: Buffer[Index] := allocateEmpty();
+            var nth_placed: Index := 0;
+            while nth_placed < total do
+                insertBack(&!sorted, orderEntry(&~search, nth(&placed, nth_placed)));
+                nth_placed := nth_placed + 1;
+            end while;
+            var place: Index := 0;
+            while place < total do
+                storeNth(orderMut(&~search), place, nth(&sorted, place));
+                place := place + 1;
+            end while;
+            destroyFree(sorted);
+        end if;
+        destroyFree(placed);
+        destroyFree(names);
+        destroyFree(heads);
+        return nil;
+    end;
+
+    -- The rows of heads: the number of pairs, then the pairs of marks into
+    -- names, the imports first and the name last.  The answer is where the
+    -- row of each module begins.
+    generic [H: Region]
+    function rowStarts(heads: &[Buffer[Index], H], total: Index): Buffer[Index] is
+        var starts: Buffer[Index] := allocateEmpty();
+        var at: Index := 0;
+        var module_count: Index := 0;
+        while module_count < total do
+            insertBack(&!starts, at);
+            at := at + 1 + (nth(heads, at) * 2);
+            module_count := module_count + 1;
+        end while;
+        return starts;
+    end;
+
+    -- Kahn's sort: at every step the module that stood first among those
+    -- whose imports are all placed, an import of itself or of a module
+    -- that is not among them not counted.  placed is shorter than total
+    -- when a cycle stops it.
+    generic [N: Region, H: Region, P: Region]
+    function sortHeads(names: &[Buffer[Nat8], N], heads: &[Buffer[Index], H], total: Index, placed: &![Buffer[Index], P]): Unit is
+        var starts: Buffer[Index] := rowStarts(heads, total);
+        var needs: Buffer[Index] := allocateEmpty();
+        var needs_start: Buffer[Index] := allocateEmpty();
+        var module_count: Index := 0;
+        while module_count < total do
+            insertBack(&!needs_start, length(&needs));
+            let row: Index := nth(&starts, module_count);
+            let pairs: Index := nth(heads, row);
+            var pair: Index := 0;
+            while (pair + 1) < pairs do
+                let found: Index := indexOfName(names, heads, &starts, total, nth(heads, row + 1 + (pair * 2)),
+                    nth(heads, row + 2 + (pair * 2)));
+                if found < total then
+                    insertBack(&!needs, found);
+                end if;
+                pair := pair + 1;
+            end while;
+            module_count := module_count + 1;
+        end while;
+        insertBack(&!needs_start, length(&needs));
+        var done: Buffer[Bool] := allocateEmpty();
+        module_count := 0;
+        while module_count < total do
+            insertBack(&!done, false);
+            module_count := module_count + 1;
+        end while;
+        var progress: Bool := true;
+        while progress and (length(&~placed) < total) do
+            progress := false;
+            var candidate: Index := 0;
+            var picked: Bool := false;
+            while (not picked) and (candidate < total) do
+                if not nth(&done, candidate) then
+                    if ready(&needs, &needs_start, &done, candidate) then
+                        storeNth(&!done, candidate, true);
+                        insertBack(&~placed, candidate);
+                        picked := true;
+                        progress := true;
+                    end if;
+                end if;
+                candidate := candidate + 1;
+            end while;
+        end while;
+        destroyFree(done);
+        destroyFree(needs_start);
+        destroyFree(needs);
+        destroyFree(starts);
+        return nil;
+    end;
+
+    generic [N: Region, D: Region, B: Region]
+    function ready(needs: &[Buffer[Index], N], needs_start: &[Buffer[Index], D], done: &[Buffer[Bool], B], candidate: Index): Bool is
+        var at: Index := nth(needs_start, candidate);
+        let stop: Index := nth(needs_start, candidate + 1);
+        while at < stop do
+            let need: Index := nth(needs, at);
+            if (need /= candidate) and not nth(done, need) then
+                return false;
+            end if;
+            at := at + 1;
+        end while;
+        return true;
+    end;
+
+    -- The first module whose name, the last pair of its row, is the bytes
+    -- of names from start to stop; total when there is none.
+    generic [N: Region, H: Region, S: Region]
+    function indexOfName(names: &[Buffer[Nat8], N], heads: &[Buffer[Index], H], starts: &[Buffer[Index], S], total: Index,
+        start: Index, stop: Index): Index is
+        let wanted: Span[Nat8, N] := substring(wholeSpan(names), start, stop);
+        var module_count: Index := 0;
+        while module_count < total do
+            let row: Index := nth(starts, module_count);
+            let pairs: Index := nth(heads, row);
+            let name_at: Index := row + 1 + ((pairs - 1) * 2);
+            if equal(substring(wholeSpan(names), nth(heads, name_at), nth(heads, name_at + 1)), wanted) then
+                return module_count;
+            end if;
+            module_count := module_count + 1;
+        end while;
+        return total;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendOrder(search: &[Search, R], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "Hilde.Pervasive built-in - -\n");
+        appendSpan(&~out, "Hilde.Memory built-in - -\n");
+        appendSpan(&~out, "Hilde.Array built-in - -\n");
+        if search->in_order then
+            appendSpan(&~out, wholeSpan(refusalOf(search)));
+            return nil;
+        end if;
+        let total: Index := search->total;
+        var at: Index := 0;
+        while at < total do
+            appendSpan(&~out, moduleName(search, at));
+            if isGiven(search, at) then
+                appendSpan(&~out, " given ");
+            else
+                appendSpan(&~out, " needed ");
+            end if;
+            let interface: Span[Nat8, R] := moduleInterface(search, at);
+            if spanLength(interface) = 0 then
+                insertBack(&~out, '-');
+            else
+                appendSpan(&~out, interface);
+            end if;
+            insertBack(&~out, ' ');
+            appendSpan(&~out, moduleBody(search, at));
+            insertBack(&~out, 10);
+            at := at + 1;
+        end while;
+        return nil;
+    end;
+    ---
+    --- The test files of hilde test
+    ---
+
+    -- The files under dir whose names end in .test.hiq, appended in the
+    -- order of the names, a directory whose name begins with a full stop
+    -- or an underscore left out.
+    generic [D: Region, F: Region]
+    function testFilesUnder(dir: Span[Nat8, D], files: &![Buffer[String], F]): Unit is
+        var names: Buffer[String] := sortedNames(dir);
+        var at: Index := 0;
+        while at < length(&names) do
+            let path: String := joinName(dir, asSpan(nthRef(&names, at)));
+            if isDirectory(asSpan(&path)) then
+                if entered(asSpan(nthRef(&names, at))) then
+                    testFilesUnder(asSpan(&path), &~files);
+                end if;
+                destroyString(path);
+            else if endsWith(asSpan(&path), ".test.hiq") then
+                insertBack(&~files, path);
+            else
+                destroyString(path);
+            end if;
+            at := at + 1;
+        end while;
+        while length(&names) > 0 do
+            destroyString(removeLast(&!names));
+        end while;
+        destroyEmpty(names);
+        return nil;
+    end;
+
+    -- The path a file resolves to, or the path itself when it does not.
+    generic [P: Region]
+    function resolvedKey(path: Span[Nat8, P]): String is
+        case realPath(path) of
+            when Some(value as resolved: String) do
+                return resolved;
+            when None do
+                return fromSpan(path);
+        end case;
+    end;
+
+    generic [P: Region, F: Region]
+    function appendTestFiles(paths: &[Buffer[String], P], files: &![Buffer[String], F]): Index is
+        var found: Buffer[String] := allocateEmpty();
+        var fault: Index := 0;
+        var nth_path: Index := 0;
+        while (fault = 0) and (nth_path < length(paths)) do
+            let path: Span[Nat8, P] := asSpan(nthRef(paths, nth_path));
+            if isDirectory(path) then
+                testFilesUnder(path, &!found);
+            else if exists(path) and endsWith(path, ".hiq") then
+                insertBack(&!found, fromSpan(path));
+            else
+                fault := nth_path + 1;
+            end if;
+            nth_path := nth_path + 1;
+        end while;
+        var keys: Buffer[String] := allocateEmpty();
+        while length(&found) > 0 do
+            let file: String := removeFirst(&!found);
+            let key: String := resolvedKey(asSpan(&file));
+            var seen: Bool := false;
+            var k: Index := 0;
+            while k < length(&keys) do
+                if equal(asSpan(nthRef(&keys, k)), asSpan(&key)) then
+                    seen := true;
+                end if;
+                k := k + 1;
+            end while;
+            if seen or (fault /= 0) then
+                destroyString(file);
+                destroyString(key);
+            else
+                insertBack(&~files, file);
+                insertBack(&!keys, key);
+            end if;
+        end while;
+        destroyEmpty(found);
+        while length(&keys) > 0 do
+            destroyString(removeLast(&!keys));
+        end while;
+        destroyEmpty(keys);
+        return fault;
+    end;
+
+    ---
+    --- The module files of hilde modules
+    ---
+
+    -- Every file under dir, appended in the order of the names, a
+    -- directory whose name begins with a full stop or an underscore left
+    -- out.
+    generic [D: Region, F: Region]
+    function everyFileUnder(dir: Span[Nat8, D], files: &![Buffer[String], F]): Unit is
+        var names: Buffer[String] := sortedNames(dir);
+        var at: Index := 0;
+        while at < length(&names) do
+            let path: String := joinName(dir, asSpan(nthRef(&names, at)));
+            if isDirectory(asSpan(&path)) then
+                if entered(asSpan(nthRef(&names, at))) then
+                    everyFileUnder(asSpan(&path), &~files);
+                end if;
+                destroyString(path);
+            else
+                insertBack(&~files, path);
+            end if;
+            at := at + 1;
+        end while;
+        while length(&names) > 0 do
+            destroyString(removeLast(&!names));
+        end while;
+        destroyEmpty(names);
+        return nil;
+    end;
+
+    generic [P: Region, F: Region]
+    function appendModuleFiles(paths: &[Buffer[String], P], files: &![Buffer[String], F]): Index is
+        var found: Buffer[String] := allocateEmpty();
+        var fault: Index := 0;
+        var nth_path: Index := 0;
+        while (fault = 0) and (nth_path < length(paths)) do
+            let path: Span[Nat8, P] := asSpan(nthRef(paths, nth_path));
+            if isDirectory(path) then
+                everyFileUnder(path, &!found);
+            else if exists(path) and endsWith(path, ".hiq") then
+                insertBack(&!found, fromSpan(path));
+                var interface: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!interface, spanPart(path, 0, spanLength(path) - 4));
+                appendSpan(&!interface, ".hih");
+                if exists(wholeSpan(&interface)) then
+                    insertBack(&!found, fromSpan(wholeSpan(&interface)));
+                end if;
+                destroyFree(interface);
+            else
+                fault := nth_path + 1;
+            end if;
+            nth_path := nth_path + 1;
+        end while;
+        var keys: Buffer[String] := allocateEmpty();
+        while length(&found) > 0 do
+            let file: String := removeFirst(&!found);
+            let key: String := resolvedKey(asSpan(&file));
+            var seen: Bool := false;
+            var k: Index := 0;
+            while k < length(&keys) do
+                if equal(asSpan(nthRef(&keys, k)), asSpan(&key)) then
+                    seen := true;
+                end if;
+                k := k + 1;
+            end while;
+            if seen or (fault /= 0) then
+                destroyString(file);
+                destroyString(key);
+            else
+                insertBack(&~files, file);
+                insertBack(&!keys, key);
+            end if;
+        end while;
+        destroyEmpty(found);
+        while length(&keys) > 0 do
+            destroyString(removeLast(&!keys));
+        end while;
+        destroyEmpty(keys);
+        return fault;
+    end;
+end module body.
