@@ -1,0 +1,1128 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The directory of the cache holds key, the secret of the checksums, 32
+-- random bytes with the mode 0600; one file named by 64 hexadecimal
+-- figures and .bin for each entry, a line with the format, a line with
+-- the key, a line with the checksum, then the object; and files ending in
+-- .part, writes not yet renamed into place.  Nothing in an entry is
+-- trusted before its checksum is checked over the bytes read, and the
+-- bytes handed out are those bytes, not the file read a second time.
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    length,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length as bufferLength,
+    nth,
+    nthRef,
+    insertBack,
+    appendSpan,
+    removeLast,
+    wholeSpan
+);
+import Standard.Text (
+    equal
+);
+import Standard.Blake2b (
+    appendBlake2b,
+    appendBlake2bHex
+);
+import Standard.Sort (
+    sortWith
+);
+import Standard.Time (
+    wallNanos,
+    monotonicNanos
+);
+import Standard.Account (
+    runningUser
+);
+import Standard.Signal (
+    processNumber
+);
+import Standard.SyntaxBuild (
+    programOnPath
+);
+import Standard.File (
+    FileDescriptor,
+    FileKind,
+    FileLookup,
+    FileMissing,
+    FileUnreadable,
+    FileFound,
+    FileStatus,
+    Directory,
+    kind_regular,
+    kind_directory,
+    sameKind,
+    kindOfTarget,
+    statusOf,
+    statusOfOpen,
+    openRead,
+    closeFile,
+    readAll,
+    readExactly,
+    writeAll,
+    standardStream,
+    createDirectory,
+    createNewFile,
+    renameFile,
+    linkFile,
+    removeFile,
+    removeFileIfThere,
+    touchFile,
+    realPath,
+    environmentValue,
+    openDirectory,
+    nextEntry,
+    closeDirectory
+);
+
+module body Standard.SyntaxCache is
+    record Cache: Linear is
+        dir: String;
+        secret: String;
+        invariant length(&secret) = 32;
+    end;
+
+    -- A file of the directory seen while cleaning: its time of change in
+    -- seconds, its size, its key as four numbers of sixteen figures each,
+    -- which order the same as the names, and where its name is kept.
+    record Seen: Free is
+        modified: Int64;
+        size: Index;
+        key0: Nat64;
+        key1: Nat64;
+        key2: Nat64;
+        key3: Nat64;
+        at: Index;
+    end;
+
+    constant secret_length: Index := 32;
+    constant hour_seconds: Int64 := 3600;
+    constant nanos_per_second: Nat64 := 1000000000;
+    constant nanos_per_milli: Nat64 := 1000000;
+    constant megabyte: Index := 1048576;
+    constant mode_private: Nat32 := 384;
+    constant mode_others_write: Nat32 := 18;
+    constant mode_others_any: Nat32 := 63;
+
+    function formatLine(): Span[Nat8, Static] is
+        return "hilde-module-cache 1";
+    end;
+
+    function defaultLimit(): Index is
+        return 268435456;
+    end;
+
+    ---
+    --- Numbers and figures
+    ---
+
+    -- A count in decimal figures.
+    generic [O: Region]
+    function appendDecimal(count: Index, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var divisor: Index := 1;
+        while (count / divisor) >= 10 do
+            divisor := divisor * 10;
+        end while;
+        while divisor > 0 do
+            insertBack(&~out, figures[(count / divisor) % 10]);
+            divisor := divisor / 10;
+        end while;
+        return nil;
+    end;
+
+    -- The value of a small hexadecimal figure, 16 for any other byte.
+    function hexValue(byte: Nat8): Nat64 is
+        if (byte >= '0') and (byte <= '9') then
+            return wide(byte - '0');
+        end if;
+        if (byte >= 'a') and (byte <= 'f') then
+            return wide(byte - 'a') + 10;
+        end if;
+        return 16;
+    end;
+
+    function wide(byte: Nat8): Nat64 is
+        case toNat64(byte) of
+            when Some(value as found: Nat64) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function indexOfWide(value: Nat64): Index is
+        case toIndex(value) of
+            when Some(value as found: Index) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function signedOf(value: Nat64): Int64 is
+        case toInt64(value) of
+            when Some(value as found: Int64) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- Sixteen hexadecimal figures from first as a number.
+    generic [K: Region]
+    function hexWord(key: Span[Nat8, K], first: Index): Nat64 is
+        var word: Nat64 := 0;
+        var i: Index := 0;
+        while i < 16 do
+            word := (word * 16) + hexValue(key[first + i]);
+            i := i + 1;
+        end while;
+        return word;
+    end;
+
+    generic [K: Region]
+    function isHexKey(key: Span[Nat8, K]): Bool is
+        if spanLength(key) /= 64 then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < 64 do
+            if hexValue(key[i]) = 16 then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    -- Whether text is a decimal number of one to six figures above 0.
+    generic [T: Region]
+    function smallNumber(text: Span[Nat8, T]): Index is
+        let size: Index := spanLength(text);
+        if (size = 0) or (size > 6) then
+            return 0;
+        end if;
+        var number: Index := 0;
+        var i: Index := 0;
+        while i < size do
+            let byte: Nat8 := text[i];
+            if (byte < '0') or (byte > '9') then
+                return 0;
+            end if;
+            number := (number * 10) + indexOfWide(wide(byte - '0'));
+            i := i + 1;
+        end while;
+        return number;
+    end;
+
+    function limitFromEnvironment(): Index is
+        case environmentValue("HILDE_CACHE_LIMIT_MB") of
+            when Some(value as text: String) do
+                let number: Index := smallNumber(asSpan(&text));
+                destroyString(text);
+                if number > 0 then
+                    return number * megabyte;
+                end if;
+                return defaultLimit();
+            when None do
+                return defaultLimit();
+        end case;
+    end;
+
+    ---
+    --- Keys and checksums
+    ---
+
+    generic [T: Region, O: Region]
+    function appendField(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        appendDecimal(spanLength(text), &~out);
+        insertBack(&~out, ':');
+        appendSpan(&~out, text);
+        return nil;
+    end;
+
+    generic [C: Region, T: Region, O: Region]
+    function beginKey(compiler: Span[Nat8, C], toolchain: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        appendField(formatLine(), &~out);
+        appendField(compiler, &~out);
+        appendField(toolchain, &~out);
+        return nil;
+    end;
+
+    generic [F: Region, O: Region]
+    function appendKey(fields: Span[Nat8, F], out: &![Buffer[Nat8], O]): Unit is
+        appendBlake2bHex(fields, 32, &~out);
+        return nil;
+    end;
+
+    generic [S: Region, M: Region, O: Region]
+    function appendHmac(secret: Span[Nat8, S], message: Span[Nat8, M], out: &![Buffer[Nat8], O]): Unit is
+        let block: Index := 128;
+        var key: Buffer[Nat8] := allocateEmpty();
+        if spanLength(secret) > block then
+            appendBlake2b(secret, 32, &!key);
+        else
+            appendSpan(&!key, secret);
+        end if;
+        while bufferLength(&key) < block do
+            insertBack(&!key, 0);
+        end while;
+        var inner: Buffer[Nat8] := allocateEmpty();
+        var outer: Buffer[Nat8] := allocateEmpty();
+        var i: Index := 0;
+        while i < block do
+            let byte: Nat8 := nth(&key, i);
+            insertBack(&!inner, bitwiseXor(byte, 54));
+            insertBack(&!outer, bitwiseXor(byte, 92));
+            i := i + 1;
+        end while;
+        appendSpan(&!inner, message);
+        appendBlake2b(wholeSpan(&inner), 32, &!outer);
+        appendBlake2bHex(wholeSpan(&outer), 32, &~out);
+        destroyFree(key);
+        destroyFree(inner);
+        destroyFree(outer);
+        return nil;
+    end;
+
+    -- Compares every byte whatever the first difference, so that the time
+    -- taken does not tell how much of a forged checksum was right.
+    generic [A: Region, B: Region]
+    function equalInConstantTime(left: Span[Nat8, A], right: Span[Nat8, B]): Bool is
+        if spanLength(left) /= spanLength(right) then
+            return false;
+        end if;
+        var difference: Nat8 := 0;
+        var i: Index := 0;
+        while i < spanLength(left) do
+            difference := bitwiseOr(difference, bitwiseXor(left[i], right[i]));
+            i := i + 1;
+        end while;
+        return difference = 0;
+    end;
+
+    ---
+    --- What made the build
+    ---
+
+    -- Appends the BLAKE2b-256 of the file at path in hexadecimal; false,
+    -- nothing appended, when it cannot be read.
+    generic [P: Region, O: Region]
+    function appendFileHash(path: Span[Nat8, P], out: &![Buffer[Nat8], O]): Bool is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let bytes: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                case bytes of
+                    when Some(value as text: String) do
+                        appendBlake2bHex(asSpan(&text), 32, &~out);
+                        destroyString(text);
+                        return true;
+                    when None do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether a text holds a slash.
+    generic [T: Region]
+    function hasSlash(text: Span[Nat8, T]): Bool is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            if text[i] = '/' then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    generic [V: Region, P: Region, O: Region]
+    function appendIdentity(version: Span[Nat8, V], program: Span[Nat8, P], out: &![Buffer[Nat8], O]): Bool is
+        var hash: Buffer[Nat8] := allocateEmpty();
+        var found: Bool := appendFileHash("/proc/self/exe", &!hash);
+        if (not found) and (spanLength(program) > 0) then
+            if hasSlash(program) then
+                found := appendFileHash(program, &!hash);
+            else
+                let located: String := programOnPath(program);
+                if length(&located) > 0 then
+                    found := appendFileHash(asSpan(&located), &!hash);
+                end if;
+                destroyString(located);
+            end if;
+        end if;
+        if found then
+            appendSpan(&~out, version);
+            insertBack(&~out, ' ');
+            appendSpan(&~out, wholeSpan(&hash));
+        end if;
+        destroyFree(hash);
+        return found;
+    end;
+
+    -- Appends a line name=value of a variable, empty when it is not set.
+    generic [N: Region, O: Region]
+    function appendVariable(name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '\n');
+        appendSpan(&~out, name);
+        insertBack(&~out, '=');
+        case environmentValue(name) of
+            when Some(value as found: String) do
+                appendSpan(&~out, asSpan(&found));
+                destroyString(found);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    generic [T: Region, X: Region, O: Region]
+    function appendToolchain(target: Span[Nat8, T], cross: Span[Nat8, X], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "target=");
+        appendSpan(&~out, target);
+        appendSpan(&~out, "\ncc=");
+        let cc: String := programOnPath("cc");
+        if length(&cc) = 0 then
+            appendSpan(&~out, "none");
+        else
+            case realPath(asSpan(&cc)) of
+                when Some(value as real: String) do
+                    var hash: Buffer[Nat8] := allocateEmpty();
+                    if appendFileHash(asSpan(&real), &!hash) then
+                        appendSpan(&~out, asSpan(&real));
+                        insertBack(&~out, ' ');
+                        appendSpan(&~out, wholeSpan(&hash));
+                    else
+                        appendSpan(&~out, asSpan(&cc));
+                    end if;
+                    destroyFree(hash);
+                    destroyString(real);
+                when None do
+                    appendSpan(&~out, asSpan(&cc));
+            end case;
+        end if;
+        destroyString(cc);
+        appendSpan(&~out, "\ncross_triple=");
+        appendSpan(&~out, cross);
+        appendVariable("PATH", &~out);
+        appendVariable("PKG_CONFIG_PATH", &~out);
+        appendVariable("PKG_CONFIG_LIBDIR", &~out);
+        appendVariable("HILDE_ZIG", &~out);
+        appendVariable("HILDE_WASM_CC", &~out);
+        appendVariable("WASI_SYSROOT", &~out);
+        return nil;
+    end;
+
+    ---
+    --- Files of the cache
+    ---
+
+    -- Appends dir, a slash unless dir ends with one, and name.
+    generic [D: Region, N: Region, O: Region]
+    function appendJoined(dir: Span[Nat8, D], name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, dir);
+        let size: Index := spanLength(dir);
+        var slashed: Bool := false;
+        if size > 0 then
+            slashed := dir[size - 1] = '/';
+        end if;
+        if not slashed then
+            insertBack(&~out, '/');
+        end if;
+        appendSpan(&~out, name);
+        return nil;
+    end;
+
+    -- Appends to why the reason a file of the cache is not what it should
+    -- be: not of the kind, of another user, or with a bit of forbidden in
+    -- its mode.  The status is handed back when it is right.
+    generic [P: Region, W: Region]
+    function checkOwned(path: Span[Nat8, P], kind: FileKind, forbidden: Nat32, why: &![Buffer[Nat8], W]): Option[FileStatus] is
+        case statusOf(path) of
+            when FileMissing do
+                appendSpan(&~why, path);
+                appendSpan(&~why, ": No such file or directory");
+                return None();
+            when FileUnreadable do
+                appendSpan(&~why, path);
+                appendSpan(&~why, ": cannot be looked at");
+                return None();
+            when FileFound(status as found: FileStatus) do
+                if not sameKind(found.kind, kind) then
+                    appendSpan(&~why, path);
+                    if sameKind(kind, kind_directory) then
+                        appendSpan(&~why, " is not a directory");
+                    else
+                        appendSpan(&~why, " is not a regular file");
+                    end if;
+                    return None();
+                end if;
+                if found.owner /= runningUser() then
+                    appendSpan(&~why, path);
+                    appendSpan(&~why, " belongs to another user");
+                    return None();
+                end if;
+                if bitwiseAnd(found.mode, forbidden) /= 0 then
+                    appendSpan(&~why, path);
+                    appendSpan(&~why, " has the mode ");
+                    appendOctal(found.mode, &~why);
+                    return None();
+                end if;
+                return Some(value => found);
+        end case;
+    end;
+
+    -- A mode in octal figures.
+    generic [O: Region]
+    function appendOctal(mode: Nat32, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "01234567";
+        var divisor: Nat32 := 1;
+        while (mode / divisor) >= 8 do
+            divisor := divisor * 8;
+        end while;
+        while divisor > 0 do
+            insertBack(&~out, figures[indexOfWide(wide32((mode / divisor) % 8))]);
+            divisor := divisor / 8;
+        end while;
+        return nil;
+    end;
+
+    function wide32(value: Nat32): Nat64 is
+        case toNat64(value) of
+            when Some(value as found: Nat64) do
+                return found;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- Reads a file opened after its status was taken, refused when the
+    -- file opened is not the one looked at, or is larger than limit bytes.
+    generic [P: Region, W: Region]
+    function readChecked(path: Span[Nat8, P], seen: FileStatus, limit: Index, why: &![Buffer[Nat8], W]): Option[String] is
+        if indexOfWide(seen.size) > limit then
+            appendSpan(&~why, path);
+            appendSpan(&~why, " is larger than the limit");
+            return None();
+        end if;
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                var same: Bool := false;
+                case statusOfOpen(&file) of
+                    when Some(value as now: FileStatus) do
+                        same := (now.device = seen.device) and (now.inode = seen.inode);
+                    when None do
+                        skip;
+                end case;
+                if not same then
+                    let closed_early: Bool := closeFile(file);
+                    appendSpan(&~why, path);
+                    appendSpan(&~why, " changed while it was opened");
+                    return None();
+                end if;
+                let bytes: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                case bytes of
+                    when Some(value as text: String) do
+                        return Some(value => text);
+                    when None do
+                        appendSpan(&~why, path);
+                        appendSpan(&~why, ": cannot be read");
+                        return None();
+                end case;
+            when None do
+                appendSpan(&~why, path);
+                appendSpan(&~why, ": cannot be opened");
+                return None();
+        end case;
+    end;
+
+    -- Appends count random bytes from /dev/urandom; false when there are none.
+    generic [O: Region]
+    function appendRandom(count: Index, out: &![Buffer[Nat8], O]): Bool is
+        case openRead("/dev/urandom") of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let bytes: Option[String] := readExactly(&!file, count);
+                let closed: Bool := closeFile(file);
+                case bytes of
+                    when Some(value as random: String) do
+                        appendSpan(&~out, asSpan(&random));
+                        destroyString(random);
+                        return true;
+                    when None do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Writes the bytes to a new file of the directory and moves it to the
+    -- name: renamed over what stands there, or with replace false linked,
+    -- so that a file already there is kept.
+    generic [D: Region, N: Region, B: Region]
+    function writeNew(dir: Span[Nat8, D], name: Span[Nat8, N], mode: Nat32, bytes: Span[Nat8, B], replace: Bool): Bool is
+        var suffix: Buffer[Nat8] := allocateEmpty();
+        var random: Buffer[Nat8] := allocateEmpty();
+        if appendRandom(8, &!random) then
+            var hex: Buffer[Nat8] := allocateEmpty();
+            appendBlake2bHex(wholeSpan(&random), 32, &!hex);
+            appendSpan(&!suffix, spanPart(wholeSpan(&hex), 0, 16));
+            destroyFree(hex);
+        else
+            insertBack(&!suffix, 'x');
+        end if;
+        destroyFree(random);
+        var part_name: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!part_name, '.');
+        appendSpan(&!part_name, name);
+        insertBack(&!part_name, '.');
+        appendSignedDecimal(processNumber(), &!part_name);
+        insertBack(&!part_name, '.');
+        appendSpan(&!part_name, wholeSpan(&suffix));
+        appendSpan(&!part_name, ".part");
+        destroyFree(suffix);
+        var part: Buffer[Nat8] := allocateEmpty();
+        appendJoined(dir, wholeSpan(&part_name), &!part);
+        destroyFree(part_name);
+        var target: Buffer[Nat8] := allocateEmpty();
+        appendJoined(dir, name, &!target);
+        var done: Bool := false;
+        case createNewFile(wholeSpan(&part), mode) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let written: Bool := writeAll(&!file, bytes);
+                let closed: Bool := closeFile(file);
+                if written and closed then
+                    if replace then
+                        done := renameFile(wholeSpan(&part), wholeSpan(&target));
+                    else
+                        done := linkFile(wholeSpan(&part), wholeSpan(&target));
+                    end if;
+                end if;
+                if not (done and replace) then
+                    let gone: Bool := removeFileIfThere(wholeSpan(&part));
+                end if;
+            when None do
+                skip;
+        end case;
+        destroyFree(part);
+        destroyFree(target);
+        return done;
+    end;
+
+    -- A number of a process in decimal figures, a minus before a negative one.
+    generic [O: Region]
+    function appendSignedDecimal(number: Int32, out: &![Buffer[Nat8], O]): Unit is
+        var value: Int64 := 0;
+        case toInt64(number) of
+            when Some(value as found: Int64) do
+                value := found;
+            when None do
+                skip;
+        end case;
+        if value < 0 then
+            insertBack(&~out, '-');
+            value := 0 - value;
+        end if;
+        case toIndex(value) of
+            when Some(value as count: Index) do
+                appendDecimal(count, &~out);
+            when None do
+                insertBack(&~out, '0');
+        end case;
+        return nil;
+    end;
+
+    -- The secret of the cache at dir, made when there is none: two
+    -- compilers may make it at once, the first link wins, and both read
+    -- the file that stands afterwards.
+    generic [D: Region]
+    function readSecret(dir: Span[Nat8, D]): Either[String, String] is
+        var path: Buffer[Nat8] := allocateEmpty();
+        appendJoined(dir, "key", &!path);
+        let kind: FileKind := kindOfTarget(wholeSpan(&path));
+        if not sameKind(kind, kind_regular) then
+            if not sameKind(kind, kind_directory) then
+                var fresh: Buffer[Nat8] := allocateEmpty();
+                if not appendRandom(secret_length, &!fresh) then
+                    destroyFree(fresh);
+                    destroyFree(path);
+                    return Left(left => fromSpan("no random bytes for the secret"));
+                end if;
+                let linked: Bool := writeNew(dir, "key", mode_private, wholeSpan(&fresh), false);
+                destroyFree(fresh);
+            end if;
+        end if;
+        var why: Buffer[Nat8] := allocateEmpty();
+        case checkOwned(wholeSpan(&path), kind_regular, mode_others_any, &!why) of
+            when Some(value as seen: FileStatus) do
+                case readChecked(wholeSpan(&path), seen, secret_length, &!why) of
+                    when Some(value as secret: String) do
+                        if length(&secret) = secret_length then
+                            destroyFree(why);
+                            destroyFree(path);
+                            return Right(right => secret);
+                        end if;
+                        destroyString(secret);
+                        appendSpan(&!why, wholeSpan(&path));
+                        appendSpan(&!why, " does not hold 32 bytes");
+                    when None do
+                        skip;
+                end case;
+            when None do
+                skip;
+        end case;
+        destroyFree(path);
+        let reason: String := fromSpan(wholeSpan(&why));
+        destroyFree(why);
+        return Left(left => reason);
+    end;
+
+    -- Makes dir and the directories above it that are missing.
+    generic [D: Region]
+    function makeDirectories(dir: Span[Nat8, D]): Unit is
+        if not sameKind(kindOfTarget(dir), kind_directory) then
+            var end_of_parent: Index := spanLength(dir);
+            while (end_of_parent > 0) and (dir[end_of_parent - 1] /= '/') do
+                end_of_parent := end_of_parent - 1;
+            end while;
+            while (end_of_parent > 1) and (dir[end_of_parent - 1] = '/') do
+                end_of_parent := end_of_parent - 1;
+            end while;
+            if (end_of_parent > 0) and (end_of_parent < spanLength(dir)) then
+                makeDirectories(spanPart(dir, 0, end_of_parent));
+            end if;
+            let made: Bool := createDirectory(dir);
+        end if;
+        return nil;
+    end;
+
+    generic [D: Region]
+    function openAt(dir: Span[Nat8, D]): Either[String, Cache] is
+        var absolute: Bool := false;
+        if spanLength(dir) > 0 then
+            absolute := dir[0] = '/';
+        end if;
+        if not absolute then
+            var relative: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!relative, dir);
+            appendSpan(&!relative, " is not an absolute path");
+            let reason: String := fromSpan(wholeSpan(&relative));
+            destroyFree(relative);
+            return Left(left => reason);
+        end if;
+        makeDirectories(dir);
+        var why: Buffer[Nat8] := allocateEmpty();
+        case checkOwned(dir, kind_directory, mode_others_write, &!why) of
+            when Some(value as seen: FileStatus) do
+                destroyFree(why);
+                case readSecret(dir) of
+                    when Right(right as secret: String) do
+                        if length(&secret) /= secret_length then
+                            destroyString(secret);
+                            return Left(left => fromSpan("the secret does not hold 32 bytes"));
+                        end if;
+                        return Right(right => Cache(dir => fromSpan(dir), secret => secret));
+                    when Left(left as reason: String) do
+                        return Left(left => reason);
+                end case;
+            when None do
+                let reason: String := fromSpan(wholeSpan(&why));
+                destroyFree(why);
+                return Left(left => reason);
+        end case;
+    end;
+
+    -- The value of a variable when it is set and not empty.
+    generic [N: Region]
+    function nonEmpty(name: Span[Nat8, N]): Option[String] is
+        case environmentValue(name) of
+            when Some(value as found: String) do
+                if length(&found) > 0 then
+                    return Some(value => found);
+                end if;
+                destroyString(found);
+                return None();
+            when None do
+                return None();
+        end case;
+    end;
+
+    -- Opens the cache at base followed by tail.
+    generic [B: Region, T: Region]
+    function openBelow(base: Span[Nat8, B], tail: Span[Nat8, T]): Either[String, Cache] is
+        var dir: Buffer[Nat8] := allocateEmpty();
+        appendJoined(base, tail, &!dir);
+        let opened: Either[String, Cache] := openAt(wholeSpan(&dir));
+        destroyFree(dir);
+        return opened;
+    end;
+
+    function openDefault(): Either[String, Cache] is
+        case environmentValue("HILDE_CACHE") of
+            when Some(value as switch: String) do
+                let off: Bool := equal(asSpan(&switch), "off") or equal(asSpan(&switch), "0");
+                destroyString(switch);
+                if off then
+                    return Left(left => fromSpan("switched off by HILDE_CACHE"));
+                end if;
+            when None do
+                skip;
+        end case;
+        case nonEmpty("HILDE_CACHE_DIR") of
+            when Some(value as dir: String) do
+                let opened: Either[String, Cache] := openAt(asSpan(&dir));
+                destroyString(dir);
+                return opened;
+            when None do
+                skip;
+        end case;
+        case nonEmpty("XDG_CACHE_HOME") of
+            when Some(value as base: String) do
+                if nthOf(asSpan(&base), 0) = '/' then
+                    let opened: Either[String, Cache] := openBelow(asSpan(&base), "hilde/modules");
+                    destroyString(base);
+                    return opened;
+                end if;
+                destroyString(base);
+            when None do
+                skip;
+        end case;
+        case nonEmpty("HOME") of
+            when Some(value as home: String) do
+                let opened: Either[String, Cache] := openBelow(asSpan(&home), ".cache/hilde/modules");
+                destroyString(home);
+                return opened;
+            when None do
+                return Left(left => fromSpan("neither HILDE_CACHE_DIR, XDG_CACHE_HOME nor HOME is set"));
+        end case;
+    end;
+
+    -- The byte at i of a text that has it.
+    generic [T: Region]
+    function nthOf(text: Span[Nat8, T], i: Index): Nat8 is
+        if i < spanLength(text) then
+            return text[i];
+        end if;
+        return 0;
+    end;
+
+    function destroyCache(cache: Cache): Unit is
+        let { dir: String, secret: String } := cache;
+        destroyString(dir);
+        destroyString(secret);
+        return nil;
+    end;
+
+    ---
+    --- Entries
+    ---
+
+    -- The path of the entry of a key.
+    generic [C: Region, K: Region, O: Region]
+    function appendEntryPath(cache: &[Cache, C], key: Span[Nat8, K], out: &![Buffer[Nat8], O]): Unit is
+        appendJoined(asSpan(&(cache->dir)), key, &~out);
+        appendSpan(&~out, ".bin");
+        return nil;
+    end;
+
+    -- The two lines an entry of a key begins with.
+    generic [K: Region, O: Region]
+    function appendHeader(key: Span[Nat8, K], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, formatLine());
+        insertBack(&~out, '\n');
+        appendSpan(&~out, key);
+        insertBack(&~out, '\n');
+        return nil;
+    end;
+
+    -- A refusal that removes the file first.
+    generic [P: Region, W: Region]
+    function refuse(path: Span[Nat8, P], why: Span[Nat8, W]): Lookup is
+        let gone: Bool := removeFile(path);
+        return Refused(why => fromSpan(why));
+    end;
+
+    generic [C: Region, K: Region]
+    function lookupEntry(cache: &[Cache, C], key: Span[Nat8, K]): Lookup is
+        if not isHexKey(key) then
+            return Refused(why => fromSpan("the key is not 64 hexadecimal digits"));
+        end if;
+        var path: Buffer[Nat8] := allocateEmpty();
+        appendEntryPath(cache, key, &!path);
+        case statusOf(wholeSpan(&path)) of
+            when FileMissing do
+                destroyFree(path);
+                return Miss();
+            when FileUnreadable do
+                skip;
+            when FileFound(status as ignored: FileStatus) do
+                skip;
+        end case;
+        var why: Buffer[Nat8] := allocateEmpty();
+        case checkOwned(wholeSpan(&path), kind_regular, mode_others_write, &!why) of
+            when Some(value as seen: FileStatus) do
+                case readChecked(wholeSpan(&path), seen, limitFromEnvironment(), &!why) of
+                    when Some(value as text: String) do
+                        let found: Lookup := checkedEntry(cache, key, wholeSpan(&path), asSpan(&text));
+                        destroyString(text);
+                        destroyFree(why);
+                        destroyFree(path);
+                        return found;
+                    when None do
+                        skip;
+                end case;
+            when None do
+                skip;
+        end case;
+        let refused: Lookup := refuse(wholeSpan(&path), wholeSpan(&why));
+        destroyFree(why);
+        destroyFree(path);
+        return refused;
+    end;
+
+    -- The entry read from path checked against its key and checksum.
+    generic [C: Region, K: Region, P: Region, T: Region]
+    function checkedEntry(cache: &[Cache, C], key: Span[Nat8, K], path: Span[Nat8, P], text: Span[Nat8, T]): Lookup is
+        var head: Buffer[Nat8] := allocateEmpty();
+        appendHeader(key, &!head);
+        let size: Index := bufferLength(&head);
+        var formed: Bool := spanLength(text) >= size + 65;
+        if formed then
+            formed := equal(spanPart(text, 0, size), wholeSpan(&head));
+        end if;
+        if formed then
+            formed := text[size + 64] = '\n';
+        end if;
+        if not formed then
+            destroyFree(head);
+            return refuse(path, "the entry does not have the form of an entry for this key");
+        end if;
+        let bytes: Span[Nat8, T] := spanPart(text, size + 65, spanLength(text) - size - 65);
+        var message: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!message, wholeSpan(&head));
+        appendSpan(&!message, bytes);
+        var mac: Buffer[Nat8] := allocateEmpty();
+        appendHmac(asSpan(&(cache->secret)), wholeSpan(&message), &!mac);
+        let matches: Bool := equalInConstantTime(spanPart(text, size, 64), wholeSpan(&mac));
+        destroyFree(head);
+        destroyFree(message);
+        destroyFree(mac);
+        if not matches then
+            return refuse(path, "the checksum of the entry does not match");
+        end if;
+        let touched: Bool := touchFile(path);
+        return Hit(bytes => fromSpan(bytes));
+    end;
+
+    generic [C: Region, K: Region, B: Region]
+    function storeEntry(cache: &[Cache, C], key: Span[Nat8, K], bytes: Span[Nat8, B]): Bool is
+        if not isHexKey(key) then
+            return false;
+        end if;
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendHeader(key, &!text);
+        var message: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!message, wholeSpan(&text));
+        appendSpan(&!message, bytes);
+        appendHmac(asSpan(&(cache->secret)), wholeSpan(&message), &!text);
+        destroyFree(message);
+        insertBack(&!text, '\n');
+        appendSpan(&!text, bytes);
+        var name: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!name, key);
+        appendSpan(&!name, ".bin");
+        let stored: Bool := writeNew(asSpan(&(cache->dir)), wholeSpan(&name), mode_private, wholeSpan(&text), true);
+        destroyFree(name);
+        destroyFree(text);
+        let removed: Index := cleanCache(cache, limitFromEnvironment());
+        return stored;
+    end;
+
+    ---
+    --- Cleaning
+    ---
+
+    -- Whether a name ends with an ending.
+    generic [N: Region, E: Region]
+    function endsWith(name: Span[Nat8, N], ending: Span[Nat8, E]): Bool is
+        if spanLength(name) < spanLength(ending) then
+            return false;
+        end if;
+        return equal(spanPart(name, spanLength(name) - spanLength(ending), spanLength(ending)), ending);
+    end;
+
+    -- Whether a name is that of an entry: a key and .bin.
+    generic [N: Region]
+    function isEntryName(name: Span[Nat8, N]): Bool is
+        if spanLength(name) /= 68 then
+            return false;
+        end if;
+        return endsWith(name, ".bin") and isHexKey(spanPart(name, 0, 64));
+    end;
+
+    -- Whether a is older than b, or as old with a name before b's.
+    function olderFirst(context: Unit, a: Seen, b: Seen): Bool is
+        if a.modified /= b.modified then
+            return a.modified < b.modified;
+        end if;
+        if a.key0 /= b.key0 then
+            return a.key0 < b.key0;
+        end if;
+        if a.key1 /= b.key1 then
+            return a.key1 < b.key1;
+        end if;
+        if a.key2 /= b.key2 then
+            return a.key2 < b.key2;
+        end if;
+        return a.key3 < b.key3;
+    end;
+
+    -- Removes the file name of the directory dir and counts it.
+    generic [D: Region, N: Region]
+    function removeIn(dir: Span[Nat8, D], name: Span[Nat8, N]): Index is
+        var path: Buffer[Nat8] := allocateEmpty();
+        appendJoined(dir, name, &!path);
+        let gone: Bool := removeFile(wholeSpan(&path));
+        destroyFree(path);
+        return 1;
+    end;
+
+    generic [C: Region]
+    function cleanCache(cache: &[Cache, C], limit: Index): Index is
+        let dir: Span[Nat8, C] := asSpan(&(cache->dir));
+        let now: Int64 := signedOf(wallNanos() / nanos_per_second);
+        var names: Buffer[String] := allocateEmpty();
+        var seen: Buffer[Seen] := allocateEmpty();
+        var removed: Index := 0;
+        var total: Index := 0;
+        case openDirectory(dir) of
+            when Some(value as opened: Directory) do
+                var directory: Directory := opened;
+                var more: Bool := true;
+                while more do
+                    case nextEntry(&!directory) of
+                        when Some(value as name: String) do
+                            var path: Buffer[Nat8] := allocateEmpty();
+                            appendJoined(dir, asSpan(&name), &!path);
+                            case statusOf(wholeSpan(&path)) of
+                                when FileFound(status as found: FileStatus) do
+                                    if endsWith(asSpan(&name), ".part") then
+                                        if (now - found.modified) > hour_seconds then
+                                            removed := removed + removeIn(dir, asSpan(&name));
+                                        end if;
+                                    else if isEntryName(asSpan(&name)) then
+                                        let size: Index := indexOfWide(found.size);
+                                        total := total + size;
+                                        insertBack(&!seen, Seen(modified => found.modified, size => size,
+                                            key0 => hexWord(asSpan(&name), 0), key1 => hexWord(asSpan(&name), 16),
+                                            key2 => hexWord(asSpan(&name), 32), key3 => hexWord(asSpan(&name), 48),
+                                            at => bufferLength(&names)));
+                                    end if;
+                                when FileMissing do
+                                    skip;
+                                when FileUnreadable do
+                                    skip;
+                            end case;
+                            destroyFree(path);
+                            insertBack(&!names, name);
+                        when None do
+                            more := false;
+                    end case;
+                end while;
+                let closed: Bool := closeDirectory(directory);
+            when None do
+                skip;
+        end case;
+        if total > limit then
+            let ordered: Buffer[Seen] := sortWith(seen, nil, olderFirst);
+            seen := ordered;
+            let target: Index := (limit / 4) * 3;
+            var left: Index := total;
+            var i: Index := 0;
+            while i < bufferLength(&seen) do
+                if left > target then
+                    let entry: Seen := nth(&seen, i);
+                    removed := removed + removeIn(dir, asSpan(nthRef(&names, entry.at)));
+                    left := left - entry.size;
+                end if;
+                i := i + 1;
+            end while;
+        end if;
+        destroyFree(seen);
+        while bufferLength(&names) > 0 do
+            destroyString(removeLast(&!names));
+        end while;
+        destroyEmpty(names);
+        return removed;
+    end;
+
+    ---
+    --- The trace
+    ---
+
+    generic [L: Region]
+    function trace(started: Nat64, line: Span[Nat8, L]): Unit is
+        case environmentValue("HILDE_CACHE_TRACE") of
+            when Some(value as switch: String) do
+                let on: Bool := equal(asSpan(&switch), "1");
+                destroyString(switch);
+                if not on then
+                    return nil;
+                end if;
+            when None do
+                return nil;
+        end case;
+        var now: Nat64 := started;
+        case monotonicNanos() of
+            when Some(value as found: Nat64) do
+                now := found;
+            when None do
+                skip;
+        end case;
+        var milliseconds: Nat64 := 0;
+        if now > started then
+            milliseconds := ((now - started) + (nanos_per_milli / 2)) / nanos_per_milli;
+        end if;
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "hilde cache: ");
+        appendDecimal(indexOfWide(milliseconds), &!text);
+        appendSpan(&!text, " ms: ");
+        appendSpan(&!text, line);
+        insertBack(&!text, '\n');
+        case standardStream(2) of
+            when Some(value as opened: FileDescriptor) do
+                var stream: FileDescriptor := opened;
+                let written: Bool := writeAll(&!stream, wholeSpan(&text));
+                let closed: Bool := closeFile(stream);
+            when None do
+                skip;
+        end case;
+        destroyFree(text);
+        return nil;
+    end;
+end module body.

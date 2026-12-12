@@ -1,0 +1,378 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Testing (
+    assertTrue,
+    assertFalse,
+    assertFailure
+);
+import Standard.String (
+    String,
+    destroyString,
+    length,
+    makeString,
+    asSpan,
+    nthByte,
+    storeNth
+);
+import Standard.Text (
+    equal,
+    substring
+);
+import Standard.Libcrypto (
+    sha256
+);
+import Standard.CompositeSig (
+    Composite,
+    MlDsa44Ed25519,
+    MlDsa65Ed25519,
+    MlDsa87Ed448,
+    CompositeKey,
+    publicKeyBytesOf,
+    signatureBytesOf,
+    secondSeedBytes,
+    labelOf,
+    keypairFromSeedsOf,
+    generateKeyPairOf,
+    compositeOf,
+    verifyOf,
+    publicKeyBytes,
+    signatureBytes,
+    openSshLabel,
+    keypairFromSeeds,
+    generateKeyPair,
+    publicKeyOf,
+    seedsOf,
+    sign,
+    signWithRandomness,
+    verify,
+    destroyCompositeKey
+);
+
+module body Standard.CompositeSig.Test is
+    function seeded(a: Nat8, b: Nat8): CompositeKey is
+        let first: String := makeString(32, a);
+        let second: String := makeString(32, b);
+        case keypairFromSeeds(asSpan(&first), asSpan(&second)) of
+            when Some(value as key: CompositeKey) do
+                destroyString(second);
+                destroyString(first);
+                return key;
+            when None do
+                destroyString(second);
+                destroyString(first);
+                abort("no key from the seeds");
+        end case;
+    end;
+
+    -- A copy of signature with byte at flipped.
+    generic [R: Region]
+    function flipped(signature: &[String, R], at: Index): String is
+        var copy: String := makeString(length(signature), 0);
+        var i: Index := 0;
+        while i < length(signature) do
+            storeNth(&!copy, i, nthByte(signature, i));
+            i := i + 1;
+        end while;
+        let old: Nat8 := nthByte(signature, at);
+        var new: Nat8 := 0;
+        if old /= 255 then
+            new := old + 1;
+        end if;
+        storeNth(&!copy, at, new);
+        return copy;
+    end;
+
+    -- A signature holds; it fails with either half changed, under another
+    -- label, with another context and for another message.
+    function testBothHalves(): Unit is
+        let key: CompositeKey := seeded(1, 2);
+        let public: String := publicKeyOf(&key);
+        assertTrue(length(&public) = publicKeyBytes(), "the public key is 1344 bytes");
+        case sign(&key, openSshLabel(), "the message", "ctx") of
+            when Some(value as signature: String) do
+                assertTrue(length(&signature) = signatureBytes(), "the signature is 2484 bytes");
+                assertTrue(verify(asSpan(&public), openSshLabel(), "the message", "ctx", asSpan(&signature)), "the signature holds");
+                assertFalse(verify(asSpan(&public), openSshLabel(), "the massage", "ctx", asSpan(&signature)), "not for another message");
+                assertFalse(verify(asSpan(&public), openSshLabel(), "the message", "", asSpan(&signature)), "not with another context");
+                assertFalse(verify(asSpan(&public), "COMPSIG-OTHER", "the message", "ctx", asSpan(&signature)), "not under another label");
+                let lattice: String := flipped(&signature, 100);
+                assertFalse(verify(asSpan(&public), openSshLabel(), "the message", "ctx", asSpan(&lattice)), "not with the ML-DSA half changed");
+                destroyString(lattice);
+                let ed: String := flipped(&signature, 2450);
+                assertFalse(verify(asSpan(&public), openSshLabel(), "the message", "ctx", asSpan(&ed)), "not with the Ed25519 half changed");
+                destroyString(ed);
+                assertFalse(verify(substring(asSpan(&public), 0, 1312), openSshLabel(), "the message", "ctx", asSpan(&signature)), "not for a key of the wrong length");
+                destroyString(signature);
+            when None do
+                assertFailure("nothing signed");
+        end case;
+        destroyString(public);
+        destroyCompositeKey(key);
+        return nil;
+    end;
+
+    -- The seeds give the key back, and fixed randomness the same signature.
+    function testSeeds(): Unit is
+        let key: CompositeKey := seeded(3, 4);
+        let seeds: String := seedsOf(&key);
+        assertTrue(length(&seeds) = 64, "two seeds of 32 bytes");
+        case keypairFromSeeds(substring(asSpan(&seeds), 0, 32), substring(asSpan(&seeds), 32, 64)) of
+            when Some(value as again: CompositeKey) do
+                let a: String := publicKeyOf(&key);
+                let b: String := publicKeyOf(&again);
+                assertTrue(equal(asSpan(&a), asSpan(&b)), "the same seeds, the same key");
+                destroyString(b);
+                destroyString(a);
+                destroyCompositeKey(again);
+            when None do
+                assertFailure("no key again");
+        end case;
+        destroyString(seeds);
+        let zero: String := makeString(32, 0);
+        case signWithRandomness(&key, openSshLabel(), "m", "", asSpan(&zero)) of
+            when Some(value as first: String) do
+                case signWithRandomness(&key, openSshLabel(), "m", "", asSpan(&zero)) of
+                    when Some(value as second: String) do
+                        assertTrue(equal(asSpan(&first), asSpan(&second)), "deterministic twice the same");
+                        destroyString(second);
+                    when None do
+                        assertFailure("no second signature");
+                end case;
+                destroyString(first);
+            when None do
+                assertFailure("no first signature");
+        end case;
+        destroyString(zero);
+        destroyCompositeKey(key);
+        case generateKeyPair() of
+            when Some(value as made: CompositeKey) do
+                destroyCompositeKey(made);
+            when None do
+                assertFailure("no generated key");
+        end case;
+        return nil;
+    end;
+
+    -- The value of one hexadecimal digit in lower case.
+    function nibble(c: Nat8): Nat8 is
+        if c >= 97 then
+            return c - 87;
+        end if;
+        return c - 48;
+    end;
+
+    -- Whether the SHA-256 of value has the bytes the hexadecimal text names.
+    generic [R: Region, H: Region]
+    function digestIs(value: &[String, R], hex: Span[Nat8, H]): Bool is
+        case sha256(asSpan(value)) of
+            when Some(value as digest: String) do
+                var same: Bool := spanLength(hex) = length(&digest) * 2;
+                var i: Index := 0;
+                while same and (i < length(&digest)) do
+                    let want: Nat8 := (nibble(hex[i * 2]) * 16) + nibble(hex[(i * 2) + 1]);
+                    same := nthByte(&digest, i) = want;
+                    i := i + 1;
+                end while;
+                destroyString(digest);
+                return same;
+            when None do
+                return false;
+        end case;
+    end;
+
+    function seededOf(composite: Composite, a: Nat8, b: Nat8): CompositeKey is
+        let first: String := makeString(32, a);
+        let second: String := makeString(secondSeedBytes(composite), b);
+        case keypairFromSeedsOf(composite, asSpan(&first), asSpan(&second)) of
+            when Some(value as key: CompositeKey) do
+                destroyString(second);
+                destroyString(first);
+                return key;
+            when None do
+                destroyString(second);
+                destroyString(first);
+                abort("no key from the seeds");
+        end case;
+    end;
+
+    -- The key of the seeds 7 and 8 and its signature of the message with
+    -- the context, signed deterministically, have the digests OpenSSL 3.5
+    -- gives when it makes both halves itself; the signature holds.
+    function knownAnswer(composite: Composite, public_hex: Span[Nat8, Static], signature_hex: Span[Nat8, Static]): Unit is
+        let key: CompositeKey := seededOf(composite, 7, 8);
+        let public: String := publicKeyOf(&key);
+        let zero: String := makeString(32, 0);
+        assertTrue(length(&public) = publicKeyBytesOf(composite), "the length of the public key");
+        assertTrue(digestIs(&public, public_hex), "the public key OpenSSL makes");
+        case signWithRandomness(&key, labelOf(composite), "Hilde known answer", "hilde", asSpan(&zero)) of
+            when Some(value as signature: String) do
+                assertTrue(length(&signature) = signatureBytesOf(composite), "the length of the signature");
+                assertTrue(digestIs(&signature, signature_hex), "the signature OpenSSL makes");
+                assertTrue(verifyOf(composite, asSpan(&public), labelOf(composite), "Hilde known answer", "hilde", asSpan(&signature)), "the known signature holds");
+                assertFalse(verifyOf(composite, asSpan(&public), labelOf(composite), "Hilde known answer", "other", asSpan(&signature)), "not with another context");
+                destroyString(signature);
+            when None do
+                assertFailure("nothing signed");
+        end case;
+        destroyString(zero);
+        destroyString(public);
+        destroyCompositeKey(key);
+        return nil;
+    end;
+
+    function testKnownAnswers(): Unit is
+        knownAnswer(MlDsa44Ed25519(), "198b22e566619a91100a6bfe816a02449149ef5df0a03613a1609cfcd470eb3f", "465f9292841c409c158873bf006d0735827bb700c8bd41360c619fa5e06f80be");
+        knownAnswer(MlDsa65Ed25519(), "b8e470e31bb58563dc267c60168e558d648e8c537f9a8eba2f9f169d2c78f7d2", "8dd8fb52fede2c522c04183887e5c3e5f0e6341dedc047c2b3e6fe54b972dbfd");
+        knownAnswer(MlDsa87Ed448(), "15993df4bd430aca7556e37bf655ca9594ce2095a308a193bc63564d52f2ee0d", "79896b6761c124a8e55eff08ac2fb5bf7819ef007ef1c2923eb45cb6d683c9a5");
+        return nil;
+    end;
+
+    -- A vector of ML-DSA-44 with Ed25519 under JOSE: the seeds are the
+    -- bytes 0 to 63, the message is the signing input of a token, the
+    -- context is empty and ML-DSA signs deterministically.
+    function testJoseVector(): Unit is
+        var seeds: String := makeString(64, 0);
+        var i: Index := 0;
+        var byte: Nat8 := 0;
+        while i < 64 do
+            storeNth(&!seeds, i, byte);
+            byte := byte + 1;
+            i := i + 1;
+        end while;
+        let input: Span[Nat8, Static] := "eyJhbGciOiJNTC1EU0EtNDQtRWQyNTUxOSIsImtpZCI6InBaTE93TDZHRUJCVGp1Q0pMZ09mbVR3U0s0RFhqdUFKMmprd0FLT0xJYTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhY2MxIiwiYXVkIjoid2ViIiwiaWF0IjoxNzYxMjIwODAwLCJleHAiOjE3NjEyMjE0MDB9";
+        case keypairFromSeeds(substring(asSpan(&seeds), 0, 32), substring(asSpan(&seeds), 32, 64)) of
+            when Some(value as key: CompositeKey) do
+                let public: String := publicKeyOf(&key);
+                assertTrue(digestIs(&public, "f4c55c8eac23bd5ac7f2f2a13f5266a1ee5cda6cce8bc9a31c1bdd575644559d"), "the public key of the vector");
+                let zero: String := makeString(32, 0);
+                case signWithRandomness(&key, openSshLabel(), input, "", asSpan(&zero)) of
+                    when Some(value as signature: String) do
+                        assertTrue(digestIs(&signature, "eb9eb2e4b6129cce0f207ed4f218ca27d77f4529c0ec0d7145a70f041ecefdb9"), "the signature of the vector");
+                        assertTrue(verify(asSpan(&public), openSshLabel(), input, "", asSpan(&signature)), "the signature of the vector holds");
+                        destroyString(signature);
+                    when None do
+                        assertFailure("nothing signed");
+                end case;
+                destroyString(zero);
+                destroyString(public);
+                destroyCompositeKey(key);
+            when None do
+                assertFailure("no key of the vector");
+        end case;
+        destroyString(seeds);
+        return nil;
+    end;
+
+    -- A key of each composite signs and verifies; a signature does not
+    -- hold under another composite or another label.
+    function signsOf(composite: Composite, other: Composite): Unit is
+        case generateKeyPairOf(composite) of
+            when Some(value as key: CompositeKey) do
+                let public: String := publicKeyOf(&key);
+                let seeds: String := seedsOf(&key);
+                assertTrue(length(&seeds) = 32 + secondSeedBytes(composite), "the two seeds");
+                case sign(&key, labelOf(composite), "m", "") of
+                    when Some(value as signature: String) do
+                        assertTrue(verifyOf(compositeOf(&key), asSpan(&public), labelOf(composite), "m", "", asSpan(&signature)), "the signature holds");
+                        assertFalse(verifyOf(other, asSpan(&public), labelOf(composite), "m", "", asSpan(&signature)), "not under another composite");
+                        assertFalse(verifyOf(composite, asSpan(&public), labelOf(other), "m", "", asSpan(&signature)), "not under another label");
+                        let changed: String := flipped(&signature, length(&signature) - 3);
+                        assertFalse(verifyOf(composite, asSpan(&public), labelOf(composite), "m", "", asSpan(&changed)), "not with the second half changed");
+                        destroyString(changed);
+                        destroyString(signature);
+                    when None do
+                        assertFailure("nothing signed");
+                end case;
+                destroyString(seeds);
+                destroyString(public);
+                destroyCompositeKey(key);
+            when None do
+                assertFailure("no generated key");
+        end case;
+        return nil;
+    end;
+
+    function testComposites(): Unit is
+        signsOf(MlDsa44Ed25519(), MlDsa65Ed25519());
+        signsOf(MlDsa65Ed25519(), MlDsa44Ed25519());
+        signsOf(MlDsa87Ed448(), MlDsa65Ed25519());
+        return nil;
+    end;
+
+    -- The bytes of line n of hexadecimal text, lines ending in a line feed.
+    function lineBytes(text: Span[Nat8, Static], n: Index): String is
+        var start: Index := 0;
+        var line: Index := 0;
+        while line < n do
+            while text[start] /= 10 do
+                start := start + 1;
+            end while;
+            start := start + 1;
+            line := line + 1;
+        end while;
+        var stop: Index := start;
+        while text[stop] /= 10 do
+            stop := stop + 1;
+        end while;
+        let size: Index := (stop - start) / 2;
+        var out: String := makeString(size, 0);
+        var i: Index := 0;
+        while i < size do
+            let at: Index := start + (i * 2);
+            storeNth(&!out, i, (nibble(text[at]) * 16) + nibble(text[at + 1]));
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    -- A vector of the draft for composite signatures: the public key, the
+    -- two seeds, the signature of the message and the one with the
+    -- context, a line each.  The seeds give the public key of the draft,
+    -- both signatures of the draft hold under it, and a signature of Hilde
+    -- holds under it as well.
+    function draftVector(composite: Composite, text: Span[Nat8, Static]): Unit is
+        let message: Span[Nat8, Static] := "The quick brown fox jumps over the lazy dog.";
+        let context: Span[Nat8, Static] := "The lethargic, colorless dog sat beneath the energetic, stationary fox.";
+        let public: String := lineBytes(text, 0);
+        let seeds: String := lineBytes(text, 1);
+        let plain: String := lineBytes(text, 2);
+        let with_context: String := lineBytes(text, 3);
+        assertTrue(length(&public) = publicKeyBytesOf(composite), "the length of the public key of the draft");
+        assertTrue(verifyOf(composite, asSpan(&public), labelOf(composite), message, "", asSpan(&plain)), "the signature of the draft holds");
+        assertTrue(verifyOf(composite, asSpan(&public), labelOf(composite), message, context, asSpan(&with_context)), "the signature of the draft with the context holds");
+        assertFalse(verifyOf(composite, asSpan(&public), labelOf(composite), message, "", asSpan(&with_context)), "the signature with the context does not hold without it");
+        case keypairFromSeedsOf(composite, substring(asSpan(&seeds), 0, 32), substring(asSpan(&seeds), 32, length(&seeds))) of
+            when Some(value as key: CompositeKey) do
+                let mine: String := publicKeyOf(&key);
+                assertTrue(equal(asSpan(&mine), asSpan(&public)), "the seeds of the draft give its public key");
+                case sign(&key, labelOf(composite), message, context) of
+                    when Some(value as signature: String) do
+                        assertTrue(verifyOf(composite, asSpan(&public), labelOf(composite), message, context, asSpan(&signature)), "a signature of Hilde holds under the key of the draft");
+                        destroyString(signature);
+                    when None do
+                        assertFailure("nothing signed");
+                end case;
+                destroyString(mine);
+                destroyCompositeKey(key);
+            when None do
+                assertFailure("no key from the seeds of the draft");
+        end case;
+        destroyString(with_context);
+        destroyString(plain);
+        destroyString(seeds);
+        destroyString(public);
+        return nil;
+    end;
+
+    function testDraftVectors(): Unit is
+        draftVector(MlDsa44Ed25519(), @bytes("testdata/compsig-mldsa44-ed25519.hex"));
+        draftVector(MlDsa65Ed25519(), @bytes("testdata/compsig-mldsa65-ed25519.hex"));
+        draftVector(MlDsa87Ed448(), @bytes("testdata/compsig-mldsa87-ed448.hex"));
+        return nil;
+    end;
+end module body.

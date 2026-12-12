@@ -1,0 +1,218 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The fields and the key are those Python's hashlib gives for the same
+-- bytes, and the checksum that of Python's hmac over hashlib.blake2b with
+-- a digest of 32 bytes, for a short secret and for one longer than a
+-- block.  A cache in a directory of the test hands back what was stored,
+-- misses a key it never saw, refuses an entry whose last byte changed,
+-- and is emptied by a cleaning to the limit 0.
+import Standard.Testing (
+    assertTrue
+);
+import Standard.Text (
+    equal
+);
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    appendSpan,
+    insertBack,
+    wholeSpan
+);
+import Standard.File (
+    FileDescriptor,
+    openOverwrite,
+    seekFile,
+    seek_from_start,
+    writeAll,
+    closeFile,
+    realPath,
+    removeFile,
+    removeDirectory
+);
+import Standard.SyntaxCache (
+    Cache,
+    Lookup,
+    Hit,
+    Miss,
+    Refused,
+    appendField,
+    beginKey,
+    appendKey,
+    appendHmac,
+    isHexKey,
+    openAt,
+    destroyCache,
+    lookupEntry,
+    storeEntry,
+    cleanCache
+);
+
+module body Standard.SyntaxCache.Test is
+    function testFieldsAndKey(): Unit is
+        var fields: Buffer[Nat8] := allocateEmpty();
+        beginKey("1.2.0 ab", "target=linux", &!fields);
+        assertTrue(equal(wholeSpan(&fields), "20:hilde-module-cache 18:1.2.0 ab12:target=linux"), "the fields");
+        var key: Buffer[Nat8] := allocateEmpty();
+        appendKey(wholeSpan(&fields), &!key);
+        assertTrue(equal(wholeSpan(&key), "5ba67f4c776b6138e603006b623a72c3be1ae2c0801426d33b963e03444e7291"), "the key");
+        assertTrue(isHexKey(wholeSpan(&key)), "a key has the form of a key");
+        assertTrue(not isHexKey("5ba67f4c"), "a short text has not");
+        assertTrue(not isHexKey("5BA67F4C776B6138E603006B623A72C3BE1AE2C0801426D33B963E03444E7291"), "nor capitals");
+        destroyFree(fields);
+        destroyFree(key);
+        return nil;
+    end;
+
+    function testHmac(): Unit is
+        var short: Buffer[Nat8] := allocateEmpty();
+        appendHmac("key", "The quick brown fox jumps over the lazy dog", &!short);
+        assertTrue(equal(wholeSpan(&short), "bb3e1cd6f38b5df1cb87983ec29d6116587c1b9bf6e5cd167ac7f2bc741d3817"), "a short secret");
+        var secret: Buffer[Nat8] := allocateEmpty();
+        var i: Index := 0;
+        while i < 200 do
+            insertBack(&!secret, 'k');
+            i := i + 1;
+        end while;
+        var long: Buffer[Nat8] := allocateEmpty();
+        appendHmac(wholeSpan(&secret), "abc", &!long);
+        assertTrue(equal(wholeSpan(&long), "7454558135e56cf55876d024f3592530673b954743a9f3e25b4caf80cfcc1228"), "a long secret");
+        destroyFree(short);
+        destroyFree(secret);
+        destroyFree(long);
+        return nil;
+    end;
+
+    -- Whether a lookup was a hit with the bytes given.
+    generic [C: Region, K: Region, B: Region]
+    function hits(cache: &[Cache, C], key: Span[Nat8, K], bytes: Span[Nat8, B]): Bool is
+        case lookupEntry(cache, key) of
+            when Hit(bytes as found: String) do
+                let same: Bool := equal(asSpan(&found), bytes);
+                destroyString(found);
+                return same;
+            when Miss do
+                return false;
+            when Refused(why as reason: String) do
+                destroyString(reason);
+                return false;
+        end case;
+    end;
+
+    -- Whether a lookup was a miss.
+    generic [C: Region, K: Region]
+    function misses(cache: &[Cache, C], key: Span[Nat8, K]): Bool is
+        case lookupEntry(cache, key) of
+            when Hit(bytes as found: String) do
+                destroyString(found);
+                return false;
+            when Miss do
+                return true;
+            when Refused(why as reason: String) do
+                destroyString(reason);
+                return false;
+        end case;
+    end;
+
+    -- Whether a lookup was refused.
+    generic [C: Region, K: Region]
+    function refuses(cache: &[Cache, C], key: Span[Nat8, K]): Bool is
+        case lookupEntry(cache, key) of
+            when Hit(bytes as found: String) do
+                destroyString(found);
+                return false;
+            when Miss do
+                return false;
+            when Refused(why as reason: String) do
+                destroyString(reason);
+                return true;
+        end case;
+    end;
+
+    -- Changes the last byte of the file at path.
+    generic [P: Region]
+    function spoilLast(path: Span[Nat8, P], size: Int64): Bool is
+        case openOverwrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                var placed: Bool := false;
+                case seekFile(&!file, size - 1, seek_from_start) of
+                    when Some(value as at: Int64) do
+                        placed := at = (size - 1);
+                    when None do
+                        skip;
+                end case;
+                let written: Bool := writeAll(&!file, "X");
+                let closed: Bool := closeFile(file);
+                return placed and written and closed;
+            when None do
+                return false;
+        end case;
+    end;
+
+    function testStoreLookupClean(): Unit is
+        case openAt("relative/dir") of
+            when Right(right as cache: Cache) do
+                destroyCache(cache);
+                assertTrue(false, "a relative directory is refused");
+            when Left(left as why: String) do
+                destroyString(why);
+        end case;
+        let here: Option[String] := realPath(".");
+        case here of
+            when Some(value as base: String) do
+                var dir: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!dir, asSpan(&base));
+                appendSpan(&!dir, "/syntax-cache-test.dir");
+                destroyString(base);
+                let key: Span[Nat8, Static] := "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+                let other: Span[Nat8, Static] := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+                var entry: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!entry, wholeSpan(&dir));
+                insertBack(&!entry, '/');
+                appendSpan(&!entry, key);
+                appendSpan(&!entry, ".bin");
+                var secret: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!secret, wholeSpan(&dir));
+                appendSpan(&!secret, "/key");
+                case openAt(wholeSpan(&dir)) of
+                    when Right(right as cache: Cache) do
+                        assertTrue(misses(&cache, key), "an empty cache misses");
+                        assertTrue(storeEntry(&cache, key, "an object"), "an entry is stored");
+                        assertTrue(hits(&cache, key, "an object"), "and handed back");
+                        assertTrue(misses(&cache, other), "another key misses");
+                        assertTrue(spoilLast(wholeSpan(&entry), 160), "the last byte of the entry is changed");
+                        assertTrue(refuses(&cache, key), "a changed entry is refused");
+                        assertTrue(misses(&cache, key), "and removed");
+                        assertTrue(storeEntry(&cache, key, "an object"), "stored again");
+                        assertTrue(cleanCache(&cache, 0) = 1, "a cleaning to 0 removes the entry");
+                        assertTrue(misses(&cache, key), "which is gone");
+                        destroyCache(cache);
+                    when Left(left as why: String) do
+                        destroyString(why);
+                        assertTrue(false, "the cache opens");
+                end case;
+                assertTrue(removeFile(wholeSpan(&secret)), "the secret was removed");
+                assertTrue(removeDirectory(wholeSpan(&dir)), "the directory was removed");
+                destroyFree(dir);
+                destroyFree(entry);
+                destroyFree(secret);
+            when None do
+                assertTrue(false, "the working directory is known");
+        end case;
+        return nil;
+    end;
+end module body.

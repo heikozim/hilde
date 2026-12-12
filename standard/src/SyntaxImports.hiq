@@ -1,0 +1,588 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A module has six entries in modules: its name, whether it is unsafe,
+-- whether it names targets, and where its names, its instances and its
+-- targets begin in their buffers.  They end where those of the next
+-- module begin.  A name has two entries, the name and its flags; an
+-- instance two, the module and the name of its type class.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insert,
+    insertBack
+);
+import Standard.Text (
+    startsWith
+);
+import Standard.SyntaxAst (
+    Ast,
+    AstImport,
+    AstSymbol,
+    AstWord,
+    AstImportedName,
+    AstImportedInstance,
+    sameAstKind,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    symbolOf,
+    nameText,
+    internName,
+    addNode,
+    setSymbol,
+    appendChild
+);
+import Standard.SyntaxAbstraction (
+    pervasiveCount,
+    pervasiveName
+);
+
+module body Standard.SyntaxImports is
+    record Scope: Linear is
+        modules: Buffer[Index];
+        names: Buffer[Index];
+        instances: Buffer[Index];
+        targets: Buffer[Index];
+        invariant (bufferLength(&modules) % 6) = 0;
+        invariant (bufferLength(&names) % 2) = 0;
+        invariant (bufferLength(&instances) % 2) = 0;
+    end;
+
+    -- The entries of a module.
+    constant entry_name: Index := 0;
+    constant entry_unsafe: Index := 1;
+    constant entry_targets_named: Index := 2;
+    constant entry_names: Index := 3;
+    constant entry_instances: Index := 4;
+    constant entry_targets: Index := 5;
+
+    generic [R: Region]
+    function modulesRead(scope: &[Scope, R]): &[Buffer[Index], R] is
+        return &(scope->modules);
+    end;
+
+    generic [R: Region]
+    function modulesMut(scope: &![Scope, R]): &![Buffer[Index], R] is
+        return &!(scope->modules);
+    end;
+
+    generic [R: Region]
+    function namesRead(scope: &[Scope, R]): &[Buffer[Index], R] is
+        return &(scope->names);
+    end;
+
+    generic [R: Region]
+    function namesMut(scope: &![Scope, R]): &![Buffer[Index], R] is
+        return &!(scope->names);
+    end;
+
+    generic [R: Region]
+    function instancesRead(scope: &[Scope, R]): &[Buffer[Index], R] is
+        return &(scope->instances);
+    end;
+
+    generic [R: Region]
+    function instancesMut(scope: &![Scope, R]): &![Buffer[Index], R] is
+        return &!(scope->instances);
+    end;
+
+    generic [R: Region]
+    function targetsRead(scope: &[Scope, R]): &[Buffer[Index], R] is
+        return &(scope->targets);
+    end;
+
+    generic [R: Region]
+    function targetsMut(scope: &![Scope, R]): &![Buffer[Index], R] is
+        return &!(scope->targets);
+    end;
+
+    function flag(value: Bool): Index is
+        if value then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    ---
+    --- Building
+    ---
+
+    function makeScope(): Scope is
+        let modules: Buffer[Index] := allocateEmpty();
+        let names: Buffer[Index] := allocateEmpty();
+        let instances: Buffer[Index] := allocateEmpty();
+        let targets: Buffer[Index] := allocateEmpty();
+        return Scope(modules => modules, names => names, instances => instances, targets => targets);
+    end;
+
+    function destroyScope(scope: Scope): Unit is
+        let { modules: Buffer[Index], names: Buffer[Index], instances: Buffer[Index], targets: Buffer[Index] } := scope;
+        destroyFree(modules);
+        destroyFree(names);
+        destroyFree(instances);
+        destroyFree(targets);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function moduleTotal(scope: &[Scope, R]): Index is
+        return bufferLength(modulesRead(scope)) / 6;
+    end;
+
+    generic [R: Region]
+    function addModule(scope: &![Scope, R], name: Index, unsafe_module: Bool): Index is
+        let made: Index := moduleTotal(&scope);
+        let names_first: Index := bufferLength(namesRead(&scope));
+        let instances_first: Index := bufferLength(instancesRead(&scope));
+        let targets_first: Index := bufferLength(targetsRead(&scope));
+        insertBack(modulesMut(&~scope), name);
+        insertBack(modulesMut(&~scope), flag(unsafe_module));
+        insertBack(modulesMut(&~scope), 0);
+        insertBack(modulesMut(&~scope), names_first);
+        insertBack(modulesMut(&~scope), instances_first);
+        insertBack(modulesMut(&~scope), targets_first);
+        return made;
+    end;
+
+    generic [R: Region]
+    function addName(scope: &![Scope, R], name: Index, importable: Bool, takes_site: Bool): Unit is
+        let flags: Index := flag(importable) + (flag(takes_site) * 2);
+        insertBack(namesMut(&~scope), name);
+        insertBack(namesMut(&~scope), flags);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function addInstance(scope: &![Scope, R], class_module: Index, class_name: Index): Unit is
+        insertBack(instancesMut(&~scope), class_module);
+        insertBack(instancesMut(&~scope), class_name);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function markTargets(scope: &![Scope, R]): Unit is
+        let last: Index := moduleTotal(&scope) - 1;
+        storeNth(modulesMut(&~scope), (last * 6) + entry_targets_named, 1);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function addTarget(scope: &![Scope, R], target: Index): Unit is
+        insertBack(targetsMut(&~scope), target);
+        markTargets(&~scope);
+        return nil;
+    end;
+
+    ---
+    --- Reading
+    ---
+
+    generic [R: Region]
+    function findModule(scope: &[Scope, R], name: Index): Index is
+        let total: Index := moduleTotal(scope);
+        var member: Index := 0;
+        while member < total do
+            if nth(modulesRead(scope), (member * 6) + entry_name) = name then
+                return member;
+            end if;
+            member := member + 1;
+        end while;
+        return total;
+    end;
+
+    generic [R: Region]
+    function moduleName(scope: &[Scope, R], member: Index): Index is
+        return nth(modulesRead(scope), (member * 6) + entry_name);
+    end;
+
+    generic [R: Region]
+    function isUnsafe(scope: &[Scope, R], member: Index): Bool is
+        return nth(modulesRead(scope), (member * 6) + entry_unsafe) = 1;
+    end;
+
+    -- Where the rows of a module begin in one of the three buffers.
+    generic [R: Region]
+    function rowsFirst(scope: &[Scope, R], member: Index, entry: Index): Index is
+        return nth(modulesRead(scope), (member * 6) + entry);
+    end;
+
+    -- Where they end: where those of the next module begin, or at the
+    -- end of the buffer, whose length is whole.
+    generic [R: Region]
+    function rowsAfter(scope: &[Scope, R], member: Index, entry: Index, whole: Index): Index is
+        if (member + 1) < moduleTotal(scope) then
+            return nth(modulesRead(scope), ((member + 1) * 6) + entry);
+        end if;
+        return whole;
+    end;
+
+    -- Where a name of a module stands in the names, or their length when
+    -- the module has none.  The name added last is found first.
+    generic [R: Region]
+    function findName(scope: &[Scope, R], member: Index, name: Index): Index is
+        let whole: Index := bufferLength(namesRead(scope));
+        let first: Index := rowsFirst(scope, member, entry_names);
+        var at: Index := rowsAfter(scope, member, entry_names, whole);
+        while at > first do
+            at := at - 2;
+            if nth(namesRead(scope), at) = name then
+                return at;
+            end if;
+        end while;
+        return whole;
+    end;
+
+    generic [R: Region]
+    function hasName(scope: &[Scope, R], member: Index, name: Index): Bool is
+        return findName(scope, member, name) < bufferLength(namesRead(scope));
+    end;
+
+    generic [R: Region]
+    function isImportable(scope: &[Scope, R], member: Index, name: Index): Bool is
+        let at: Index := findName(scope, member, name);
+        if at = bufferLength(namesRead(scope)) then
+            return false;
+        end if;
+        return (nth(namesRead(scope), at + 1) % 2) = 1;
+    end;
+
+    generic [R: Region]
+    function takesSite(scope: &[Scope, R], member: Index, name: Index): Bool is
+        let at: Index := findName(scope, member, name);
+        if at = bufferLength(namesRead(scope)) then
+            return false;
+        end if;
+        return nth(namesRead(scope), at + 1) >= 2;
+    end;
+
+    generic [R: Region]
+    function instanceTotal(scope: &[Scope, R], member: Index): Index is
+        let whole: Index := bufferLength(instancesRead(scope));
+        return (rowsAfter(scope, member, entry_instances, whole) - rowsFirst(scope, member, entry_instances)) / 2;
+    end;
+
+    -- Whether a module is there for a target.
+    generic [R: Region]
+    function moduleHasTarget(scope: &[Scope, R], member: Index, target: Index): Bool is
+        let whole: Index := bufferLength(targetsRead(scope));
+        let after: Index := rowsAfter(scope, member, entry_targets, whole);
+        var at: Index := rowsFirst(scope, member, entry_targets);
+        while at < after do
+            if nth(targetsRead(scope), at) = target then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    ---
+    --- The imports of a file
+    ---
+
+    -- Whether a module belongs to the standard library, by its name.
+    generic [R: Region]
+    function isLibrary(ast: &[Ast, R], name: Index): Bool is
+        let text: Span[Nat8, R] := nameText(ast, name);
+        return startsWith(text, "Standard.") or startsWith(text, "Bindings.");
+    end;
+
+    -- The fault of the targets of one module imported from: the file's
+    -- own module names a target the import is not there for, or names
+    -- none and the import is not there for the target built for.
+    generic [R: Region, S: Region]
+    function targetFault(scope: &[Scope, R], ast: &[Ast, S], source: Index, own_targets: Index, for_target: Bool, target: Index): Index is
+        let found: Index := findModule(scope, source);
+        if found = moduleTotal(scope) then
+            return 0;
+        end if;
+        if nth(modulesRead(scope), (found * 6) + entry_targets_named) = 0 then
+            return 0;
+        end if;
+        if own_targets /= 0 then
+            var word: Index := firstChildOf(ast, own_targets);
+            while word /= 0 do
+                if sameAstKind(kindOf(ast, word), AstWord()) then
+                    if not moduleHasTarget(scope, found, symbolOf(ast, word, 0)) then
+                        return 2072;
+                    end if;
+                end if;
+                word := nextSiblingOf(ast, word);
+            end while;
+            return 0;
+        end if;
+        if for_target and (not moduleHasTarget(scope, found, target)) then
+            return 2073;
+        end if;
+        return 0;
+    end;
+
+    -- Takes one name of an import into the rows, three entries a name:
+    -- the module, the name there and the name here.  The answer is 0 or
+    -- the number of the error.
+    generic [R: Region, P: Region]
+    function takeImport(scope: &[Scope, R], rows: &![Buffer[Index], P], source: Index, original: Index, local: Index,
+        memory_refused: Bool): Index is
+        let found: Index := findModule(scope, source);
+        if found = moduleTotal(scope) then
+            return 2017;
+        end if;
+        let at: Index := findName(scope, found, original);
+        if at = bufferLength(namesRead(scope)) then
+            return 2030;
+        end if;
+        if (nth(namesRead(scope), at + 1) % 2) = 0 then
+            return 2029;
+        end if;
+        let count: Index := bufferLength(&rows);
+        var taken: Index := 2;
+        while taken < count do
+            if nth(&rows, taken) = local then
+                return 2027;
+            end if;
+            taken := taken + 3;
+        end while;
+        if memory_refused then
+            return 2028;
+        end if;
+        insertBack(&~rows, source);
+        insertBack(&~rows, original);
+        insertBack(rows, local);
+        return 0;
+    end;
+
+    -- Takes the public instances of a module into the classes, the one
+    -- added last first, three entries each: the module, and the module
+    -- and the name of the type class.
+    generic [R: Region, P: Region]
+    function takeInstances(scope: &[Scope, R], classes: &![Buffer[Index], P], source: Index): Unit is
+        let found: Index := findModule(scope, source);
+        if found = moduleTotal(scope) then
+            return nil;
+        end if;
+        let whole: Index := bufferLength(instancesRead(scope));
+        let first: Index := rowsFirst(scope, found, entry_instances);
+        var at: Index := rowsAfter(scope, found, entry_instances, whole);
+        while at > first do
+            at := at - 2;
+            insertBack(&~classes, source);
+            insertBack(&~classes, nth(instancesRead(scope), at));
+            insertBack(&~classes, nth(instancesRead(scope), at + 1));
+        end while;
+        return nil;
+    end;
+
+    -- Reads the imports of a file in the order the compiler holds them
+    -- to the modules: first whether a module that binds C is imported,
+    -- then the targets, then name by name, then the instances.  fixed
+    -- holds the names of Hilde.Pervasive and Hilde.Memory and after them
+    -- the names every module imports.  blame takes the module and the
+    -- name of the import a fault is about.
+    generic [R: Region, S: Region, P: Region, Q: Region, T: Region, B: Region]
+    function gather(scope: &[Scope, R], ast: &[Ast, S], file_node: Index, unsafe_module: Bool, own_targets: Index,
+        for_target: Bool, target: Index, open_bindings: Bool, fixed: &[Buffer[Index], P], rows: &![Buffer[Index], Q],
+        classes: &![Buffer[Index], T], blame: &![Buffer[Index], B]): Index is
+        let importing: Index := symbolOf(ast, file_node, 0);
+        let pervasive_module: Index := nth(fixed, 0);
+        let memory_module: Index := nth(fixed, 1);
+        let with_pervasive: Bool := importing /= pervasive_module;
+        let library: Bool := isLibrary(ast, importing);
+        var list: Index := 0;
+        var fault: Index := 0;
+        if not (library or open_bindings) then
+            list := firstChildOf(ast, file_node);
+            while list /= 0 do
+                if sameAstKind(kindOf(ast, list), AstImport()) then
+                    if startsWith(nameText(ast, symbolOf(ast, list, 0)), "Bindings.") then
+                        insertBack(&~blame, symbolOf(ast, list, 0));
+                        insertBack(&~blame, 0);
+                        return 2045;
+                    end if;
+                end if;
+                list := nextSiblingOf(ast, list);
+            end while;
+        end if;
+        if (own_targets /= 0) and (not library) then
+            return 2070;
+        end if;
+        if with_pervasive then
+            fault := targetFault(scope, ast, pervasive_module, own_targets, for_target, target);
+            if fault /= 0 then
+                insertBack(&~blame, pervasive_module);
+                insertBack(&~blame, 0);
+                return fault;
+            end if;
+        end if;
+        list := firstChildOf(ast, file_node);
+        while list /= 0 do
+            if sameAstKind(kindOf(ast, list), AstImport()) then
+                fault := targetFault(scope, ast, symbolOf(ast, list, 0), own_targets, for_target, target);
+                if fault /= 0 then
+                    insertBack(&~blame, symbolOf(ast, list, 0));
+                    insertBack(&~blame, 0);
+                    return fault;
+                end if;
+            end if;
+            list := nextSiblingOf(ast, list);
+        end while;
+        if with_pervasive then
+            let fixed_count: Index := bufferLength(fixed);
+            var place: Index := 2;
+            while place < fixed_count do
+                let name: Index := nth(fixed, place);
+                fault := takeImport(scope, &~rows, pervasive_module, name, name, false);
+                if fault /= 0 then
+                    return fault;
+                end if;
+                place := place + 1;
+            end while;
+        end if;
+        list := firstChildOf(ast, file_node);
+        while list /= 0 do
+            if sameAstKind(kindOf(ast, list), AstImport()) then
+                let source: Index := symbolOf(ast, list, 0);
+                let memory_refused: Bool := (source = memory_module) and (not unsafe_module);
+                var symbol: Index := firstChildOf(ast, list);
+                while symbol /= 0 do
+                    if sameAstKind(kindOf(ast, symbol), AstSymbol()) then
+                        fault := takeImport(scope, &~rows, source, symbolOf(ast, symbol, 0), symbolOf(ast, symbol, 1), memory_refused);
+                        if fault /= 0 then
+                            insertBack(&~blame, source);
+                            insertBack(&~blame, symbolOf(ast, symbol, 0));
+                            return fault;
+                        end if;
+                    end if;
+                    symbol := nextSiblingOf(ast, symbol);
+                end while;
+            end if;
+            list := nextSiblingOf(ast, list);
+        end while;
+        if with_pervasive then
+            takeInstances(scope, &~classes, pervasive_module);
+        end if;
+        list := firstChildOf(ast, file_node);
+        while list /= 0 do
+            if sameAstKind(kindOf(ast, list), AstImport()) then
+                takeInstances(scope, &~classes, symbolOf(ast, list, 0));
+            end if;
+            list := nextSiblingOf(ast, list);
+        end while;
+        return 0;
+    end;
+
+    -- Whether one name stands before another in the order of their
+    -- bytes, a name before the names it begins.
+    generic [R: Region]
+    function textLess(ast: &[Ast, R], left: Index, right: Index): Bool is
+        let a: Span[Nat8, R] := nameText(ast, left);
+        let b: Span[Nat8, R] := nameText(ast, right);
+        let a_length: Index := spanLength(a);
+        let b_length: Index := spanLength(b);
+        var i: Index := 0;
+        while (i < a_length) and (i < b_length) do
+            if a[i] < b[i] then
+                return true;
+            end if;
+            if a[i] > b[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return a_length < b_length;
+    end;
+
+    -- Adds the names of the rows to the tree, in the order of the names
+    -- they have in the file.
+    generic [R: Region, P: Region]
+    function emitNames(ast: &![Ast, R], made: Index, rows: &[Buffer[Index], P]): Unit is
+        let count: Index := bufferLength(rows) / 3;
+        var order: Buffer[Index] := allocateEmpty();
+        var row: Index := 0;
+        while row < count do
+            let local: Index := nth(rows, (row * 3) + 2);
+            var low: Index := 0;
+            var high: Index := bufferLength(&order);
+            while low < high do
+                let middle: Index := (low + high) / 2;
+                let other: Index := nth(rows, (nth(&order, middle) * 3) + 2);
+                if textLess(&ast, local, other) then
+                    high := middle;
+                else
+                    low := middle + 1;
+                end if;
+            end while;
+            insert(&!order, low, row);
+            row := row + 1;
+        end while;
+        var next: Index := 0;
+        while next < count do
+            let at: Index := nth(&order, next) * 3;
+            let node: Index := addNode(&~ast, AstImportedName());
+            setSymbol(&~ast, node, 0, nth(rows, at));
+            setSymbol(&~ast, node, 1, nth(rows, at + 1));
+            setSymbol(&~ast, node, 2, nth(rows, at + 2));
+            appendChild(&~ast, made, node);
+            next := next + 1;
+        end while;
+        destroyFree(order);
+        return nil;
+    end;
+
+    -- Adds the instances of the classes to the tree, in their order.
+    generic [R: Region, P: Region]
+    function emitInstances(ast: &![Ast, R], made: Index, classes: &[Buffer[Index], P]): Unit is
+        let count: Index := bufferLength(classes);
+        var at: Index := 0;
+        while at < count do
+            let node: Index := addNode(&~ast, AstImportedInstance());
+            setSymbol(&~ast, node, 0, nth(classes, at));
+            setSymbol(&~ast, node, 1, nth(classes, at + 1));
+            setSymbol(&~ast, node, 2, nth(classes, at + 2));
+            appendChild(&~ast, made, node);
+            at := at + 3;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function resolveImports(scope: &[Scope, R], ast: &![Ast, S], file_node: Index, made: Index, unsafe_module: Bool,
+        own_targets: Index, for_target: Bool, target: Index, open_bindings: Bool): Index is
+        var fixed: Buffer[Index] := allocateEmpty();
+        insertBack(&!fixed, internName(&~ast, "Hilde.Pervasive"));
+        insertBack(&!fixed, internName(&~ast, "Hilde.Memory"));
+        let count: Index := pervasiveCount();
+        var place: Index := 0;
+        while place < count do
+            insertBack(&!fixed, internName(&~ast, pervasiveName(place)));
+            place := place + 1;
+        end while;
+        var rows: Buffer[Index] := allocateEmpty();
+        var classes: Buffer[Index] := allocateEmpty();
+        var blame: Buffer[Index] := allocateEmpty();
+        let fault: Index := gather(scope, &ast, file_node, unsafe_module, own_targets, for_target, target, open_bindings, &fixed,
+            &!rows, &!classes,
+            &!blame);
+        if fault = 0 then
+            emitNames(&~ast, made, &rows);
+            emitInstances(&~ast, made, &classes);
+        else if bufferLength(&blame) = 2 then
+            setSymbol(&~ast, made, 0, nth(&blame, 0));
+            setSymbol(&~ast, made, 1, nth(&blame, 1));
+        end if;
+        destroyFree(blame);
+        destroyFree(fixed);
+        destroyFree(rows);
+        destroyFree(classes);
+        return fault;
+    end;
+end module body.

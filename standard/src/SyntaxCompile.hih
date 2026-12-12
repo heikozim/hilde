@@ -1,0 +1,664 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+Compiles the modules of a programme one after the other and writes the programme as one file of C.
+
+- A module goes through every pass in turn, from its tree to its C, and the first fault of a pass ends the compilation with one line.
+- The C file is the runtime the programme needs, the headers its modules name, the code of every module, what follows the modules and the line that names the libraries to link.
+- A part of the runtime is taken when the code names one of its own names, and with it every part it needs.
+- Time grows with the size of the modules and of the C written.
+
+    var compilation: Compilation := makeCompilation("linux", header);
+    compilation := compileBuiltIn(compilation, pervasive_interface, pervasive_body);
+    compilation := compileFound(compilation, &search, 0);
+    compilation := compileEnd(compilation, "Example.Main", "main");
+    appendProgramme(&compilation, &runtime, &!out);
+    destroyCompilation(compilation);
+"""
+pragma Targets(Names => "linux openbsd freebsd darwin");
+
+import Standard.String (
+    String
+);
+import Standard.Buffer (
+    Buffer,
+    length
+);
+import Standard.Interner (
+    Interner
+);
+import Standard.SyntaxAst (
+    Ast
+);
+import Standard.SyntaxCommand (
+    Command,
+    Environment
+);
+import Standard.SyntaxFault (
+    Fault,
+    faultCode
+);
+import Standard.SyntaxExtract (
+    Extractor
+);
+import Standard.SyntaxMono (
+    Monomorphs
+);
+import Standard.SyntaxModules (
+    Search,
+    moduleTotal
+);
+
+module Standard.SyntaxCompile is
+    """
+    The search of the modules of a command: the modules it gives, a body
+    with the interface it names, and when beside is true a body named
+    alone with the interface beside it, as hilde check and hilde stage
+    take it, while hilde compile takes such a body on its own; the
+    directories it names or the library beside the compiler when it names
+    none, hilde query none at all, and the library it falls back on; with --forbid-unsafe-modules
+    a given module that is unsafe is refused.  host is the system the
+    libraries of a body are chosen for.  findModules of
+    Standard.SyntaxModules finds the modules then.
+    """
+    generic [R: Region, E: Region, H: Region]
+    function searchOfCommand(command: &[Command, R], environment: &[Environment, E], host: Span[Nat8, H], beside: Bool): Search
+        requires spanLength(host) > 0
+        ensures moduleTotal(&result) = 0;
+
+    """
+    The search of searchOfCommand with only some of the given modules:
+    a body of the command is given when the flag at its place in left is
+    true, and left out when it is false or left has no place for it.
+    """
+    generic [R: Region, E: Region, H: Region, L: Region]
+    function searchOfGiven(command: &[Command, R], environment: &[Environment, E], host: Span[Nat8, H], beside: Bool,
+        left: &[Buffer[Bool], L]): Search
+        requires spanLength(host) > 0
+        ensures moduleTotal(&result) = 0;
+
+    """
+    The texts of the runtime a programme is written with: the header
+    every programme opens with, the parts that follow it, each with the
+    names that pull it in and the parts it needs, and the C of ML-DSA.
+    Linear: destroyRuntime gives it back.
+    """
+    type Runtime: Linear;
+
+    """
+    A runtime with its header and the C of ML-DSA and no part yet.
+    """
+    generic [H: Region, M: Region]
+    function makeRuntime(header: Span[Nat8, H], mldsa: Span[Nat8, M]): Runtime
+        ensures partTotal(&result) = 0;
+
+    """
+    Gives a runtime back.
+    No contract: it only frees or closes what it is given.
+    """
+    function destroyRuntime(runtime: Runtime): Unit;
+
+    """
+    Adds the next part of the runtime.  row is its line of the table of
+    parts: its name, a tab, the names that pull it in, a tab and the
+    parts it needs, the names separated by a blank.  text is its C.
+    """
+    generic [R: Region, W: Region, T: Region]
+    function addPart(runtime: &![Runtime, R], row: Span[Nat8, W], text: Span[Nat8, T]): Unit
+        requires spanLength(row) > 0
+        ensures partTotal(&runtime) = old(partTotal(&runtime)) + 1;
+
+    """
+    How many parts a runtime has.
+    No contract: any count is a valid result.
+    """
+    generic [R: Region]
+    function partTotal(runtime: &[Runtime, R]): Index;
+
+    """
+    Adds the two halves of the next text of the runtime as a programme
+    built in parts carries it: shared, the text of the unit of the
+    runtime itself, and declarations, what every other unit begins with.
+    The first call is for internal.h, every later one for the next part.
+    """
+    generic [R: Region, S: Region, D: Region]
+    function addHalves(runtime: &![Runtime, R], shared: Span[Nat8, S], declarations: Span[Nat8, D]): Unit
+        ensures halvesTotal(&runtime) = old(halvesTotal(&runtime)) + 1;
+
+    """
+    How many texts addHalves has added.
+    No contract: any count is a valid result.
+    """
+    generic [R: Region]
+    function halvesTotal(runtime: &[Runtime, R]): Index;
+
+    """
+    A programme being compiled, its modules so far, its code and what
+    it needs to link.  Linear: destroyCompilation gives it back.
+    """
+    type Compilation: Linear;
+
+    """
+    A compilation for a target, linux, openbsd, freebsd, darwin or wasm,
+    of which no module is compiled.  header is the header of the runtime
+    the typing reads the names of the runtime from.
+    """
+    generic [T: Region, H: Region]
+    function makeCompilation(target: Span[Nat8, T], header: Span[Nat8, H]): Compilation
+        requires spanLength(target) > 0
+        ensures not compilationRefused(&result)
+        ensures compiledTotal(&result) = 0;
+
+    """
+    Gives a compilation back.
+    No contract: it only frees or closes what it is given.
+    """
+    function destroyCompilation(compilation: Compilation): Unit;
+
+    """
+    Compiles a module built into the compiler, given by the texts of its
+    interface and its body, which have no file.  After a fault nothing
+    is compiled.
+    """
+    generic [I: Region, B: Region]
+    function compileBuiltIn(compilation: Compilation, interface_text: Span[Nat8, I], body_text: Span[Nat8, B]): Compilation
+        ensures compiledTotal(&result) <= (old(compiledTotal(&compilation)) + 1)
+        ensures (not old(compilationRefused(&compilation))) or compilationRefused(&result);
+
+    """
+    Compiles the module a search found nth in its order, with the texts
+    the search read.  After a fault nothing is compiled.
+    """
+    generic [S: Region]
+    function compileFound(compilation: Compilation, search: &[Search, S], nth: Index): Compilation
+        requires nth < moduleTotal(search)
+        ensures compiledTotal(&result) <= (old(compiledTotal(&compilation)) + 1)
+        ensures (not old(compilationRefused(&compilation))) or compilationRefused(&result);
+
+    """
+    Compiles a module given by the text of its body, without an
+    interface and without a file, as the driver of a test programme;
+    body_path names it.  After a fault nothing is compiled.
+    """
+    generic [P: Region, B: Region]
+    function compileText(compilation: Compilation, body_path: Span[Nat8, P], body_text: Span[Nat8, B]): Compilation
+        ensures compiledTotal(&result) <= (old(compiledTotal(&compilation)) + 1)
+        ensures (not old(compilationRefused(&compilation))) or compilationRefused(&result);
+
+    """
+    The tests of the compiled module test_module in the order it declares
+    them: every function whose name is test and then a capital or a
+    figure, its name appended to names and its form to forms, 1 for no
+    parameter and 2 for the root capability lent to it.  A test of
+    another form or with a requires, or a module without a test, refuses
+    the compilation with the line of its error; test_path is the file of
+    the module, which the error of a module without a test names.
+    """
+    generic [M: Region, P: Region, N: Region, F: Region]
+    function findTestsOf(compilation: Compilation, test_module: Span[Nat8, M], test_path: Span[Nat8, P],
+        names: &![Buffer[String], N], forms: &![Buffer[Index], F]): Compilation
+        requires length(&forms) = 0;
+
+    """
+    Compiles what follows the modules: the slots, the exported
+    functions and, when entry_name is not empty, the function the system
+    starts the programme at, which calls the function of that name in
+    the module entry_module.  After a fault nothing is compiled.
+    """
+    generic [M: Region, N: Region]
+    function compileEnd(compilation: Compilation, entry_module: Span[Nat8, M], entry_name: Span[Nat8, N]): Compilation
+        ensures compiledTotal(&result) = old(compiledTotal(&compilation))
+        ensures (not old(compilationRefused(&compilation))) or compilationRefused(&result);
+
+    """
+    Sets the block of C that tells a programme of Standard.BuildInfo
+    about its build.  It is written only when the programme compiles
+    Bindings.BuildInfo.
+    """
+    generic [R: Region, B: Region]
+    function setBuildBlock(compilation: &![Compilation, R], block: Span[Nat8, B]): Unit
+        ensures compiledTotal(&compilation) = old(compiledTotal(&compilation));
+
+    """
+    Appends the block of C that tells a programme of Standard.BuildInfo
+    about its build: the commit git names for the working directory and
+    whether the work tree differs from it, unless the command says
+    --no-build-vcs, the time of the build, SOURCE_DATE_EPOCH when it is
+    set, the version of the compiler and the values of --build-value.
+    """
+    generic [R: Region, V: Region, O: Region]
+    function appendBuildBlock(command: &[Command, R], version: Span[Nat8, V], out: &![Buffer[Nat8], O]): Unit
+        ensures length(&out) > old(length(&out));
+
+    """
+    How many modules were compiled without a fault, those built in
+    included.
+    No contract: any count is a valid result.
+    """
+    generic [R: Region]
+    function compiledTotal(compilation: &[Compilation, R]): Index;
+
+    """
+    Turns the hints of hilde check --missing-contracts on or off for the
+    modules compiled after.
+    """
+    generic [R: Region]
+    function setHinting(compilation: &![Compilation, R], on: Bool): Unit
+        ensures compiledTotal(&compilation) = old(compiledTotal(&compilation));
+
+    """
+    Turns on or off the line directives of hilde compile --line-directives
+    in the C of the modules compiled after: before every function written
+    from a source file, its line and the path of its file.
+    """
+    generic [R: Region]
+    function setLineDirectives(compilation: &![Compilation, R], on: Bool): Unit
+        ensures compiledTotal(&compilation) = old(compiledTotal(&compilation));
+
+    """
+    Lets the modules compiled after import a module that binds C from
+    outside the standard library, or not, as on says: the driver of hilde
+    test --contracts calls the functions of such a module.
+    """
+    generic [R: Region]
+    function setOpenBindings(compilation: &![Compilation, R], on: Bool): Unit
+        ensures compiledTotal(&compilation) = old(compiledTotal(&compilation));
+
+    """
+    Adds a file whose functions get hints; with none added, every
+    function compiled does.
+    """
+    generic [R: Region, P: Region]
+    function addHintFile(compilation: &![Compilation, R], path: Span[Nat8, P]): Unit
+        requires spanLength(path) > 0
+        ensures compiledTotal(&compilation) = old(compiledTotal(&compilation));
+
+    """
+    Appends the contract hints of the functions defined in one of the
+    files, in the order of the source, each in the form of the option
+    error-format as appendFaultForm writes a fault: 0 plain, 1 json as
+    rustc writes it, 2 hilde-json, each object ended by a line feed, 3
+    json-lines.  A function whose docstring, declaration or definition
+    says No contract, or for a slot the comment above its group, gets
+    none.  The plain form ends
+    with a line that counts the hints by code.
+    """
+    generic [R: Region, F: Region, O: Region]
+    function appendHints(compilation: &[Compilation, R], files: &[Buffer[String], F], form: Index,
+        out: &![Buffer[Nat8], O]): Unit
+        requires form <= 3
+        ensures length(&out) >= old(length(&out));
+
+    """
+    Whether a fault ended the compilation.
+    No contract: the answer is a Bool, nothing cheaper holds.
+    """
+    generic [R: Region]
+    function compilationRefused(compilation: &[Compilation, R]): Bool;
+
+    """
+    Appends the report of the clauses the compilation did not prove and
+    the programme checks while it runs: a line "contract: " and the
+    clause for each, then a line with their count. The answer is the
+    count of clauses.
+    """
+    generic [R: Region, O: Region]
+    function appendContractReport(compilation: &[Compilation, R], out: &![Buffer[Nat8], O]): Index
+        ensures length(&out) > (old(length(&out)) + (result * 11));
+
+    """
+    The fault that ended the compilation, decoded from what the
+    compilation keeps; a fault of number 0 when there was none.
+    """
+    generic [R: Region]
+    function refusalFault(compilation: &[Compilation, R]): Fault
+        ensures compilationRefused(compilation) or (faultCode(&result) = 0);
+
+    """
+    The findings of every module compiled, a line each as
+    appendFindingRows of Standard.SyntaxChecks writes them, in the order
+    the modules were compiled in.
+    No contract: a programme without findings has none.
+    """
+    generic [R: Region]
+    function warningRows(compilation: &[Compilation, R]): Span[Nat8, R];
+
+    """
+    Appends the findings that stand in one of the files, in the order
+    of warningRows: form 0 writes a line path:line:column: warning:
+    words, any other form one object of JSON a line with level, code,
+    message, file, line and column.
+    No contract: the findings are read through a span, and a condition that reads it reaches C.
+    """
+    generic [R: Region, F: Region, O: Region]
+    function appendWarnings(compilation: &[Compilation, R], files: &[Buffer[String], F], form: Index,
+        out: &![Buffer[Nat8], O]): Unit;
+
+    """
+    Whether the programme compiles Bindings.BuildInfo, so that it needs
+    the block setBuildBlock sets.
+    No contract: the answer is a Bool, nothing cheaper holds.
+    """
+    generic [R: Region]
+    function needsBuildBlock(compilation: &[Compilation, R]): Bool;
+
+    """
+    Appends the line of the fault that ended the compilation, as the
+    stages print it: the word of a refusal, the number of the error and its place
+    where it has one.  Nothing when there was no fault.
+    """
+    generic [R: Region, O: Region]
+    function appendRefusalLine(compilation: &[Compilation, R], out: &![Buffer[Nat8], O]): Unit
+        ensures length(&out) >= old(length(&out));
+
+    """
+    Appends the fault that ended the compilation in one of the forms of
+    the option error-format: 0 plain, 1 json as rustc writes it, 2 hilde-json,
+    3 json-lines.  The plain form shows the lines of the source around
+    the place, read again from its file.
+    """
+    generic [R: Region, O: Region]
+    function appendRefusalIn(compilation: &[Compilation, R], form: Index, out: &![Buffer[Nat8], O]): Unit
+        requires form <= 3
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends a fault in one of the forms of the option error-format, as
+    appendRefusalIn does: 0 plain, 1 json as rustc writes it, 2
+    hilde-json, 3 json-lines.
+    """
+    generic [R: Region, O: Region]
+    function appendFaultForm(fault: &[Fault, R], form: Index, out: &![Buffer[Nat8], O]): Unit
+        requires form <= 3
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends the abstract tree of one source as hilde ast prints it, a line
+    a node, or the one line of a source that is refused, as
+    appendRefusal of Standard.SyntaxAbstraction writes it.  The source is
+    read as an interface when its path ends in .hih, and the files it
+    embeds, the templates it writes and its migrations are read beside
+    it.  The answer is whether it was a tree.
+    """
+    generic [P: Region, S: Region, O: Region]
+    function appendAstText(path: Span[Nat8, P], source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Bool
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends the error the compiler gives one source read alone, as plain
+    text without the lines of the source, as hilde cst and hilde ast
+    report it: with reading true only an error of the tokens, the
+    grammar or the pragmas, otherwise any error of the abstract tree.
+    The answer is false when there is no such error; then nothing is
+    appended.
+    """
+    generic [P: Region, S: Region, O: Region]
+    function appendSourceFault(path: Span[Nat8, P], source: Span[Nat8, S], reading: Bool, out: &![Buffer[Nat8], O]): Bool
+        ensures result or (length(&out) = old(length(&out)))
+        ensures (not result) or (length(&out) > old(length(&out)));
+
+    """
+    Appends the error appendSourceFault appends, in the form of the
+    errors form names as appendFaultForm takes it: 0 plain, 1 the JSON of
+    rustc, 2 the JSON of Hilde, 3 a JSON object a line; still without the
+    lines of the source. False, with nothing appended, when there is no
+    such error.
+    """
+    generic [P: Region, S: Region, O: Region]
+    function appendSourceFaultIn(path: Span[Nat8, P], source: Span[Nat8, S], reading: Bool, form: Index,
+        out: &![Buffer[Nat8], O]): Bool
+        requires form <= 3
+        ensures result or (length(&out) = old(length(&out)))
+        ensures (not result) or (length(&out) > old(length(&out)));
+
+    """
+    Appends what a compiled module declares, as JSON on one line, as
+    appendQuery of Standard.SyntaxQuery writes it.  False, with nothing
+    appended, when no module of that name was compiled.
+    """
+    generic [R: Region, M: Region, O: Region]
+    function appendModuleQuery(compilation: &[Compilation, R], module_name: Span[Nat8, M], out: &![Buffer[Nat8], O]): Bool
+        requires spanLength(module_name) > 0
+        ensures length(&out) >= old(length(&out));
+
+    """
+    The tree the compilation was made in, of every module compiled so
+    far and every node the passes made.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationAst(compilation: &[Compilation, R]): &[Ast, R];
+
+    """
+    The declarations of the modules compiled so far.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationExtractor(compilation: &[Compilation, R]): &[Extractor, R];
+
+    """
+    What was written out so far, from module to module.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationMonomorphs(compilation: &[Compilation, R]): &[Monomorphs, R];
+
+    """
+    The C libraries the modules compiled so far named, each once, in the
+    order they were first named.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationLibraries(compilation: &[Compilation, R]): &[Interner, R];
+
+    """
+    The C headers the modules compiled so far named, each once, in the
+    order they were first named.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationHeaders(compilation: &[Compilation, R]): &[Interner, R];
+
+    """
+    The node of the module written out for each module compiled, a node
+    of the kind AstMono, in the order the modules were compiled in.
+    No contract: a borrow into the compilation; its only cheap property
+    is its type.
+    """
+    generic [R: Region]
+    function compilationModules(compilation: &[Compilation, R]): &[Buffer[Index], R];
+
+    """
+    Appends the programme as one file of C, as hilde compile writes it
+    with --target-type=c: the header of the runtime and the parts the
+    code needs, the block of the headers the modules name, the block of
+    the build, the C of ML-DSA when the programme compiles
+    Bindings.MlDsa, the code, and the line that names the libraries.
+    """
+    generic [R: Region, Q: Region, O: Region]
+    function appendProgramme(compilation: &[Compilation, R], runtime: &[Runtime, Q], out: &![Buffer[Nat8], O]): Unit
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends the C of a programme as appendProgramme does, without the line
+    that names the libraries: what cc is given when the compiler builds
+    the programme itself.
+    """
+    generic [R: Region, Q: Region, O: Region]
+    function appendCode(compilation: &[Compilation, R], runtime: &[Runtime, Q], out: &![Buffer[Nat8], O]): Unit
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends the C of a library as hilde compile builds it with
+    --target-type=static, shared or wasm: HILDE_LIBRARY defined in the
+    first line, which turns the runtime to its library behaviour, and the
+    C of appendCode with the part of the runtime a library has.
+    """
+    generic [R: Region, Q: Region, O: Region]
+    function appendLibraryCode(compilation: &[Compilation, R], runtime: &[Runtime, Q], out: &![Buffer[Nat8], O]): Unit
+        ensures length(&out) > old(length(&out));
+
+    """
+    Appends the header of a library, file_name the name of its file
+    without a directory: a comment that says how to call the library and
+    which libraries a static archive needs as well, the guard made of the
+    name, the standard headers the types need, and the handles, the
+    functions of the runtime and the heads of the exported functions.
+    """
+    generic [R: Region, N: Region, O: Region]
+    function appendLibraryHeader(compilation: &[Compilation, R], file_name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit
+        requires spanLength(file_name) > 0
+        ensures length(&out) > old(length(&out)) + spanLength(file_name);
+
+    """
+    Appends the names of the exported functions in the order of the
+    header: what a module for wasm exports beside the runtime.
+    """
+    generic [R: Region, W: Region]
+    function appendExportNames(compilation: &[Compilation, R], names: &![Buffer[String], W]): Unit
+        ensures length(&names) >= old(length(&names));
+
+    """
+    Appends the names of the libraries the programme links, pthread first
+    and then those its modules named, each once, in the order they came.
+    """
+    generic [R: Region, W: Region]
+    function appendLibraries(compilation: &[Compilation, R], names: &![Buffer[String], W]): Unit
+        ensures length(&names) > old(length(&names));
+
+    """
+    Whether the programme can be built in parts: it was compiled to its
+    end without a fault and compiles neither Bindings.BuildInfo nor
+    Bindings.MlDsa, whose C stands between the headers and the modules.
+    """
+    generic [R: Region]
+    function unitsAvailable(compilation: &[Compilation, R]): Bool
+        ensures (not result) or (not compilationRefused(compilation));
+
+    """
+    How many translation units a programme built in parts has: the
+    runtime, one for each module and the end of the programme.
+    """
+    generic [R: Region]
+    function unitCount(compilation: &[Compilation, R]): Index
+        ensures result >= 2;
+
+    """
+    Appends the name of unit k: Hilde.Prelude for the first,
+    Hilde.Programme for the last, the name of the module for the others.
+    """
+    generic [R: Region, O: Region]
+    function appendUnitName(compilation: &[Compilation, R], k: Index, out: &![Buffer[Nat8], O]): Unit
+        requires k < unitCount(compilation)
+        ensures length(&out) > old(length(&out));
+
+    """
+    How many source files unit k comes from: none for the first and the
+    last, two for a module with an interface, one for a body alone.
+    """
+    generic [R: Region]
+    function unitSourceCount(compilation: &[Compilation, R], k: Index): Index
+        requires k < unitCount(compilation)
+        ensures result <= 2;
+
+    """
+    The path of source s of unit k, the interface before the body.  s
+    must be below unitSourceCount; a built-in module has empty paths.
+    """
+    generic [R: Region]
+    function unitSourceName(compilation: &[Compilation, R], k: Index, s: Index): Span[Nat8, R]
+        requires k < unitCount(compilation);
+
+    """
+    The text of source s of unit k, as unitSourceName counts them.
+    """
+    generic [R: Region]
+    function unitSourceText(compilation: &[Compilation, R], k: Index, s: Index): Span[Nat8, R]
+        requires k < unitCount(compilation);
+
+    """
+    Appends the libraries of unit k: pthread for the first, those the
+    modules up to and with its own named for a module, all for the last.
+    """
+    generic [R: Region, W: Region]
+    function appendUnitLibraries(compilation: &[Compilation, R], k: Index, names: &![Buffer[String], W]): Unit
+        requires k < unitCount(compilation)
+        ensures length(&names) > old(length(&names));
+
+    """
+    Appends the C of unit k as cc compiles it alone.  The first is the
+    runtime with its variables that can change.  A module unit is the
+    declarations of the runtime, the block of the headers named so far,
+    the declarations of the modules before it and its own code.  The last
+    is the same with every module and the end of the programme.
+    """
+    generic [R: Region, Q: Region, O: Region]
+    function appendUnitText(compilation: &[Compilation, R], runtime: &[Runtime, Q], k: Index, out: &![Buffer[Nat8], O]): Unit
+        requires k < unitCount(compilation)
+        ensures length(&out) > old(length(&out));
+
+    """
+    The stages hilde stage writes a module at, for setStage: its heads,
+    the whole module combined, its bodies rewritten, its declarations
+    extracted, typed, checked, written out without generics, and its C.
+    """
+    constant stage_heads: Index;
+    constant stage_combined: Index;
+    constant stage_desugared: Index;
+    constant stage_extracted: Index;
+    constant stage_typed: Index;
+    constant stage_checked: Index;
+    constant stage_mono: Index;
+    constant stage_c: Index;
+
+    """
+    Makes a compilation one of hilde stage at a stage, before its first
+    module: every module wantStaged named is written at that stage, with a
+    line == and its name before it, the passes after the stage are left
+    out for every module, and the C of the stage c is kept beside the
+    code.
+    """
+    generic [R: Region]
+    function setStage(compilation: &![Compilation, R], stage: Index): Unit
+        requires (stage >= stage_heads) and (stage <= stage_c);
+
+    """
+    Names a module hilde stage writes.
+    """
+    generic [R: Region, N: Region]
+    function wantStaged(compilation: &![Compilation, R], name: Span[Nat8, N]): Unit
+        requires spanLength(name) > 0;
+
+    """
+    What the modules wanted wrote at the stage so far.
+    No contract: a span of text, whose length is the only cheap property.
+    """
+    generic [R: Region]
+    function stagedText(compilation: &[Compilation, R]): Span[Nat8, R];
+
+    """
+    The pass the fault of a refused compilation came from: 1 the
+    combining, 2 the rewriting of the bodies, 3 a later one; 0 before a
+    fault.
+    """
+    generic [R: Region]
+    function stagedStop(compilation: &[Compilation, R]): Index
+        ensures result <= 3;
+
+    """
+    The C compileEnd appended after the units of the modules.
+    No contract: a span of text, whose length is the only cheap property.
+    """
+    generic [R: Region]
+    function tailCode(compilation: &[Compilation, R]): Span[Nat8, R];
+end module.

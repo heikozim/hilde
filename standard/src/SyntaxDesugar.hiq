@@ -1,0 +1,961 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The statements of a function are rewritten in three walks, one after
+-- the other.  The first works values out into temporaries, the second
+-- makes paths into chains of accessors, the third takes the borrows out
+-- of the expressions.  A walk over statements answers the statement that
+-- stands in the place of the one it was given, and the node above puts
+-- it there; a walk over expressions changes a node where it is.  The
+-- temporaries and the borrows are numbered in the order the compiler
+-- numbers them in, which is why the first walk visits the later
+-- statement of a block before the earlier one.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length as bufferLength,
+    nth,
+    insertBack,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.SyntaxAst (
+    Ast,
+    AstKind,
+    AstArgument,
+    AstNamedType,
+    AstSpanWriteType,
+    AstSkip,
+    AstLet,
+    AstAssign,
+    AstInitialAssign,
+    AstIf,
+    AstWhen,
+    AstCase,
+    AstWhenCase,
+    AstPatternCase,
+    AstPatternWhen,
+    AstWhile,
+    AstFor,
+    AstBorrow,
+    AstBlock,
+    AstRaise,
+    AstLetTmp,
+    AstNil,
+    AstInt,
+    AstFloat,
+    AstVariable,
+    AstArithNegation,
+    AstPath,
+    AstRefPath,
+    AstDeref,
+    AstTypecast,
+    AstBorrowExpr,
+    AstReborrow,
+    AstQuestion,
+    AstSlotAccessor,
+    AstPointerSlotAccessor,
+    AstArrayIndex,
+    AstDesugared,
+    AstConstant,
+    AstFunction,
+    AstInstance,
+    AstMethodDefinition,
+    AstTemporary,
+    AstAssignVar,
+    AstAssignTmp,
+    AstRefTransform,
+    astKindNumber,
+    internName,
+    nameText,
+    addNode,
+    appendChild,
+    remakeNode,
+    setSymbol,
+    setPlace,
+    setNoPlace,
+    setLinePlace,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    hasSymbol,
+    symbolOf,
+    hasPlace,
+    isWritten,
+    isLined,
+    placeLine,
+    placeColumn,
+    placeName,
+    placeFirst,
+    placeAfter,
+    currentFile,
+    selectFile,
+    fileOf,
+    takeChildren,
+    setKind,
+    clearSymbol,
+    copyTree
+);
+
+module body Standard.SyntaxDesugar is
+    -- What the rewriting counts.  rows has three entries for a borrow
+    -- that was taken out of an expression and waits for its statement:
+    -- the name that is borrowed, the name of the reference and the way
+    -- of the borrow.  The last row is the borrow found last.
+    record Work: Linear is
+        temporaries: Index;
+        borrows: Index;
+        regions: Index;
+        rows: Buffer[Index];
+    end;
+
+    generic [W: Region]
+    function rowsMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->rows);
+    end;
+
+    generic [W: Region]
+    function rowsOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->rows);
+    end;
+
+    -- The names the rewriting writes, each by its number in the tree,
+    -- and the kinds it asks for, each by its place in the order of the
+    -- kinds.
+    record Tools: Free is
+        write: Index;
+        reborrow: Index;
+        path: Index;
+        pervasive: Index;
+        index: Index;
+        argument_no: Index;
+        named_type_no: Index;
+        span_write_no: Index;
+        skip_no: Index;
+        let_no: Index;
+        assign_no: Index;
+        initial_no: Index;
+        if_no: Index;
+        when_no: Index;
+        case_no: Index;
+        when_case_no: Index;
+        pattern_case_no: Index;
+        pattern_when_no: Index;
+        while_no: Index;
+        for_no: Index;
+        borrow_no: Index;
+        block_no: Index;
+        raise_no: Index;
+        let_tmp_no: Index;
+        nil_no: Index;
+        int_no: Index;
+        float_no: Index;
+        arith_negation_no: Index;
+        path_no: Index;
+        ref_path_no: Index;
+        typecast_no: Index;
+        borrow_expr_no: Index;
+        reborrow_no: Index;
+        question_no: Index;
+        pointer_slot_no: Index;
+        array_index_no: Index;
+        constant_no: Index;
+        function_no: Index;
+        instance_no: Index;
+        method_no: Index;
+        temporary_no: Index;
+        assign_var_no: Index;
+        assign_tmp_no: Index;
+        ref_transform_no: Index;
+    end;
+
+    generic [R: Region]
+    function makeTools(ast: &![Ast, R]): Tools is
+        let write: Index := internName(&~ast, "write");
+        let reborrow: Index := internName(&~ast, "reborrow");
+        let path: Index := internName(&~ast, "path");
+        let pervasive: Index := internName(&~ast, "Hilde.Pervasive");
+        let index: Index := internName(&~ast, "Index");
+        return Tools(write => write, reborrow => reborrow, path => path, pervasive => pervasive, index => index,
+            argument_no => astKindNumber(AstArgument()), named_type_no => astKindNumber(AstNamedType()),
+            span_write_no => astKindNumber(AstSpanWriteType()), skip_no => astKindNumber(AstSkip()),
+            let_no => astKindNumber(AstLet()), assign_no => astKindNumber(AstAssign()),
+            initial_no => astKindNumber(AstInitialAssign()), if_no => astKindNumber(AstIf()),
+            when_no => astKindNumber(AstWhen()), case_no => astKindNumber(AstCase()),
+            when_case_no => astKindNumber(AstWhenCase()), pattern_case_no => astKindNumber(AstPatternCase()),
+            pattern_when_no => astKindNumber(AstPatternWhen()), while_no => astKindNumber(AstWhile()),
+            for_no => astKindNumber(AstFor()), borrow_no => astKindNumber(AstBorrow()),
+            block_no => astKindNumber(AstBlock()), raise_no => astKindNumber(AstRaise()),
+            let_tmp_no => astKindNumber(AstLetTmp()), nil_no => astKindNumber(AstNil()), int_no => astKindNumber(AstInt()),
+            float_no => astKindNumber(AstFloat()), arith_negation_no => astKindNumber(AstArithNegation()),
+            path_no => astKindNumber(AstPath()), ref_path_no => astKindNumber(AstRefPath()),
+            typecast_no => astKindNumber(AstTypecast()), borrow_expr_no => astKindNumber(AstBorrowExpr()),
+            reborrow_no => astKindNumber(AstReborrow()), question_no => astKindNumber(AstQuestion()),
+            pointer_slot_no => astKindNumber(AstPointerSlotAccessor()), array_index_no => astKindNumber(AstArrayIndex()),
+            constant_no => astKindNumber(AstConstant()), function_no => astKindNumber(AstFunction()),
+            instance_no => astKindNumber(AstInstance()), method_no => astKindNumber(AstMethodDefinition()),
+            temporary_no => astKindNumber(AstTemporary()), assign_var_no => astKindNumber(AstAssignVar()),
+            assign_tmp_no => astKindNumber(AstAssignTmp()), ref_transform_no => astKindNumber(AstRefTransform()));
+    end;
+
+    ---
+    --- Reading the tree
+    ---
+
+    -- The place of the kind of a node in the order of the kinds.
+    generic [R: Region]
+    function numberAt(a: &[Ast, R], node: Index): Index is
+        return astKindNumber(kindOf(a, node));
+    end;
+
+    -- Whether a kind is one of a statement.  The arm of a case stands
+    -- among the statements in the order of the kinds and is none.
+    function isStatementNo(t: Tools, k: Index): Bool is
+        if (k = t.when_case_no) or (k = t.pattern_when_no) then
+            return false;
+        end if;
+        return ((k >= t.skip_no) and (k <= t.let_tmp_no)) or (k = t.assign_var_no) or (k = t.assign_tmp_no);
+    end;
+
+    function isArmNo(t: Tools, k: Index): Bool is
+        return (k = t.when_case_no) or (k = t.pattern_when_no);
+    end;
+
+    function isExpressionNo(t: Tools, k: Index): Bool is
+        return ((k >= t.nil_no) and (k <= t.array_index_no)) or (k = t.temporary_no) or (k = t.ref_transform_no);
+    end;
+
+    generic [R: Region]
+    function lastChildOf(a: &[Ast, R], node: Index): Index is
+        var last: Index := 0;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            last := child;
+            child := nextSiblingOf(a, child);
+        end while;
+        return last;
+    end;
+
+    -- How many children a node has, counted up to three.
+    generic [R: Region]
+    function childrenUpToThree(a: &[Ast, R], node: Index): Index is
+        var count: Index := 0;
+        var child: Index := firstChildOf(a, node);
+        while (child /= 0) and (count < 3) do
+            count := count + 1;
+            child := nextSiblingOf(a, child);
+        end while;
+        return count;
+    end;
+
+    -- Whether a value is a number as it is written, or one with a minus
+    -- before it.
+    generic [R: Region]
+    function isLiteral(a: &[Ast, R], t: Tools, node: Index): Bool is
+        var at: Index := node;
+        while (at /= 0) and (numberAt(a, at) = t.arith_negation_no) do
+            at := firstChildOf(a, at);
+        end while;
+        if at = 0 then
+            return false;
+        end if;
+        let k: Index := numberAt(a, at);
+        return (k = t.int_no) or (k = t.float_no);
+    end;
+
+    ---
+    --- Making nodes
+    ---
+
+    generic [P: Region]
+    function appendNumber(out: &![Buffer[Nat8], P], number: Index): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var digits: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := number;
+        if rest = 0 then
+            insertBack(&!digits, '0');
+        end if;
+        while rest > 0 do
+            insertBack(&!digits, figures[rest % 10]);
+            rest := rest / 10;
+        end while;
+        var digit: Index := bufferLength(&digits);
+        while digit > 0 do
+            digit := digit - 1;
+            insertBack(&~out, nth(&digits, digit));
+        end while;
+        destroyFree(digits);
+        return nil;
+    end;
+
+    -- Gives a node the place of another, in the file of that one or in the
+    -- text beside the source the other stands in, or no place when the
+    -- other stands nowhere.
+    generic [R: Region]
+    function samePlace(ast: &![Ast, R], node: Index, like: Index): Unit is
+        if isLined(&ast, like) then
+            let name: Index := placeName(&ast, like);
+            let line: Index := placeLine(&ast, like);
+            let column: Index := placeColumn(&ast, like);
+            setLinePlace(&~ast, node, name, line, column);
+            return nil;
+        end if;
+        if not isWritten(&ast, like) then
+            if hasPlace(&ast, like) then
+                setNoPlace(&~ast, node);
+            end if;
+            return nil;
+        end if;
+        let before: Index := currentFile(&ast);
+        let first: Index := placeFirst(&ast, like);
+        var after: Index := placeAfter(&ast, like);
+        if after < first then
+            after := first;
+        end if;
+        let file: Index := fileOf(&ast, like);
+        selectFile(&~ast, file);
+        setPlace(&~ast, node, first, after);
+        selectFile(&~ast, before);
+        return nil;
+    end;
+
+    -- The name of a new temporary.
+    generic [R: Region, W: Region]
+    function freshTemporary(ast: &![Ast, R], work: &![Work, W]): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "_t");
+        appendNumber(&!text, work->temporaries);
+        work->temporaries := work->temporaries + 1;
+        let made: Index := internName(&~ast, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    -- The name of a new region for a borrow statement.
+    generic [R: Region, W: Region]
+    function freshRegion(ast: &![Ast, R], work: &![Work, W]): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "_tmp_region_");
+        appendNumber(&!text, work->regions);
+        work->regions := work->regions + 1;
+        let made: Index := internName(&~ast, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    -- A name with the mark of a reference and a number after it.
+    generic [R: Region]
+    function referenceName(ast: &![Ast, R], name: Index, number: Index): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, nameText(&ast, name));
+        appendSpan(&!text, "_tmp_ref");
+        appendNumber(&!text, number);
+        let made: Index := internName(&~ast, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    -- The value of a temporary.
+    generic [R: Region]
+    function temporaryNode(ast: &![Ast, R], name: Index): Index is
+        let made: Index := addNode(&~ast, AstTemporary());
+        setSymbol(&~ast, made, 0, name);
+        return made;
+    end;
+
+    -- The statement that gives a temporary its value.
+    generic [R: Region]
+    function letTmp(ast: &![Ast, R], name: Index, value: Index): Index is
+        let made: Index := addNode(&~ast, AstLetTmp());
+        setSymbol(&~ast, made, 0, name);
+        appendChild(&~ast, made, value);
+        return made;
+    end;
+
+    -- Two statements one after the other, with the place of a statement.
+    generic [R: Region]
+    function blockLike(ast: &![Ast, R], like: Index, first: Index, second: Index): Index is
+        let made: Index := addNode(&~ast, AstBlock());
+        samePlace(&~ast, made, like);
+        appendChild(&~ast, made, first);
+        appendChild(&~ast, made, second);
+        return made;
+    end;
+
+    -- A value held to the type of an index.
+    generic [R: Region]
+    function indexCast(ast: &![Ast, R], t: Tools, value: Index): Index is
+        let made: Index := addNode(&~ast, AstTypecast());
+        appendChild(&~ast, made, value);
+        let target: Index := addNode(&~ast, AstNamedType());
+        setSymbol(&~ast, target, 0, t.pervasive);
+        setSymbol(&~ast, target, 1, t.index);
+        setSymbol(&~ast, target, 2, t.index);
+        appendChild(&~ast, made, target);
+        return made;
+    end;
+
+    -- Gives a node the module and the two names another node has.
+    generic [R: Region]
+    function sameName(ast: &![Ast, R], node: Index, like: Index): Unit is
+        var slot: Index := 0;
+        while slot < 3 do
+            if hasSymbol(&ast, like, slot) then
+                let name: Index := symbolOf(&ast, like, slot);
+                setSymbol(&~ast, node, slot, name);
+            end if;
+            slot := slot + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Puts a node in the place of the first child of another.  The
+    -- answer is the child that stood there, 0 when there was none.
+    generic [R: Region]
+    function replaceFirst(ast: &![Ast, R], node: Index, made: Index): Index is
+        let old: Index := takeChildren(&~ast, node);
+        var child: Index := 0;
+        if old /= 0 then
+            child := nextSiblingOf(&ast, old);
+        end if;
+        appendChild(&~ast, node, made);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            appendChild(&~ast, node, child);
+            child := next;
+        end while;
+        return old;
+    end;
+
+    ---
+    --- The first walk: values into temporaries
+    ---
+
+    -- Rewrites the statements below a node that is no statement with
+    -- two ways, in their order, and those of the arms of a case.
+    generic [R: Region, W: Region]
+    function liftBelow(ast: &![Ast, R], work: &![Work, W], t: Tools, node: Index): Unit is
+        var child: Index := takeChildren(&~ast, node);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            let k: Index := numberAt(&ast, child);
+            var made: Index := child;
+            if isStatementNo(t, k) then
+                made := lift(&~ast, &~work, t, child);
+            else if isArmNo(t, k) then
+                liftBelow(&~ast, &~work, t, child);
+            end if;
+            appendChild(&~ast, node, made);
+            child := next;
+        end while;
+        return nil;
+    end;
+
+    -- A statement with its condition or value worked out before it:
+    -- the temporary takes the value that stood first below the
+    -- statement, and the statement reads the temporary.
+    generic [R: Region]
+    function valueBefore(ast: &![Ast, R], node: Index, name: Index): Index is
+        let read: Index := temporaryNode(&~ast, name);
+        let value: Index := replaceFirst(&~ast, node, read);
+        if value = 0 then
+            return node;
+        end if;
+        let first: Index := letTmp(&~ast, name, value);
+        return blockLike(&~ast, node, first, node);
+    end;
+
+    generic [R: Region, W: Region]
+    function lift(ast: &![Ast, R], work: &![Work, W], t: Tools, node: Index): Index is
+        let k: Index := numberAt(&ast, node);
+        let count: Index := childrenUpToThree(&ast, node);
+        if k = t.assign_no then
+            if count /= 2 then
+                return node;
+            end if;
+            let target: Index := firstChildOf(&ast, node);
+            let value: Index := nextSiblingOf(&ast, target);
+            if isLiteral(&ast, t, value) then
+                return node;
+            end if;
+            let name: Index := freshTemporary(&~ast, &~work);
+            ignore(takeChildren(&~ast, node));
+            appendChild(&~ast, node, target);
+            let read: Index := temporaryNode(&~ast, name);
+            appendChild(&~ast, node, read);
+            let first: Index := letTmp(&~ast, name, value);
+            return blockLike(&~ast, node, first, node);
+        else if k = t.if_no then
+            if count /= 3 then
+                return node;
+            end if;
+            let name: Index := freshTemporary(&~ast, &~work);
+            let condition: Index := takeChildren(&~ast, node);
+            let yes: Index := nextSiblingOf(&ast, condition);
+            let no: Index := nextSiblingOf(&ast, yes);
+            let no_made: Index := lift(&~ast, &~work, t, no);
+            let yes_made: Index := lift(&~ast, &~work, t, yes);
+            let read: Index := temporaryNode(&~ast, name);
+            appendChild(&~ast, node, read);
+            appendChild(&~ast, node, yes_made);
+            appendChild(&~ast, node, no_made);
+            let first: Index := letTmp(&~ast, name, condition);
+            return blockLike(&~ast, node, first, node);
+        else if (k = t.when_no) or (k = t.case_no) or (k = t.pattern_case_no) then
+            if count = 0 then
+                return node;
+            end if;
+            let name: Index := freshTemporary(&~ast, &~work);
+            liftBelow(&~ast, &~work, t, node);
+            return valueBefore(&~ast, node, name);
+        else if k = t.while_no then
+            if count /= 2 then
+                return node;
+            end if;
+            let name: Index := freshTemporary(&~ast, &~work);
+            liftBelow(&~ast, &~work, t, node);
+            let read: Index := takeChildren(&~ast, node);
+            let inner: Index := nextSiblingOf(&ast, read);
+            let again: Index := addNode(&~ast, AstAssignTmp());
+            setSymbol(&~ast, again, 0, name);
+            let copied: Index := copyTree(&~ast, read);
+            appendChild(&~ast, again, copied);
+            let turn: Index := addNode(&~ast, AstBlock());
+            setNoPlace(&~ast, turn);
+            appendChild(&~ast, turn, inner);
+            appendChild(&~ast, turn, again);
+            let held: Index := temporaryNode(&~ast, name);
+            appendChild(&~ast, node, held);
+            appendChild(&~ast, node, turn);
+            let first: Index := letTmp(&~ast, name, read);
+            return blockLike(&~ast, node, first, node);
+        else if k = t.for_no then
+            if count /= 3 then
+                return node;
+            end if;
+            let from_name: Index := freshTemporary(&~ast, &~work);
+            let to_name: Index := freshTemporary(&~ast, &~work);
+            liftBelow(&~ast, &~work, t, node);
+            let low: Index := takeChildren(&~ast, node);
+            let high: Index := nextSiblingOf(&ast, low);
+            let inner: Index := nextSiblingOf(&ast, high);
+            let from_read: Index := temporaryNode(&~ast, from_name);
+            appendChild(&~ast, node, from_read);
+            let to_read: Index := temporaryNode(&~ast, to_name);
+            appendChild(&~ast, node, to_read);
+            appendChild(&~ast, node, inner);
+            let to_cast: Index := indexCast(&~ast, t, high);
+            let to_first: Index := letTmp(&~ast, to_name, to_cast);
+            let second: Index := blockLike(&~ast, node, to_first, node);
+            let from_cast: Index := indexCast(&~ast, t, low);
+            let from_first: Index := letTmp(&~ast, from_name, from_cast);
+            return blockLike(&~ast, node, from_first, second);
+        else if k = t.block_no then
+            if count /= 2 then
+                liftBelow(&~ast, &~work, t, node);
+                return node;
+            end if;
+            let earlier: Index := takeChildren(&~ast, node);
+            let later: Index := nextSiblingOf(&ast, earlier);
+            let later_made: Index := lift(&~ast, &~work, t, later);
+            let earlier_made: Index := lift(&~ast, &~work, t, earlier);
+            appendChild(&~ast, node, earlier_made);
+            appendChild(&~ast, node, later_made);
+            return node;
+        end if;
+        liftBelow(&~ast, &~work, t, node);
+        return node;
+    end;
+
+    ---
+    --- The second walk: paths into chains
+    ---
+
+    -- The chain of the elements of a path over what the path begins
+    -- with: each element takes what stands before it as its first
+    -- child.  plain says that an accessor through a reference becomes
+    -- one of a value.  The answer is the last element, or the beginning
+    -- when there is no element.
+    generic [R: Region]
+    function chainOf(ast: &![Ast, R], t: Tools, first: Index, base: Index, plain: Bool): Index is
+        var below: Index := base;
+        var element: Index := first;
+        while element /= 0 do
+            let next: Index := nextSiblingOf(&ast, element);
+            let k: Index := numberAt(&ast, element);
+            if k = t.array_index_no then
+                let index: Index := takeChildren(&~ast, element);
+                appendChild(&~ast, element, below);
+                if index /= 0 then
+                    appendChild(&~ast, element, index);
+                end if;
+            else
+                if plain and (k = t.pointer_slot_no) then
+                    setKind(&~ast, element, AstSlotAccessor());
+                end if;
+                appendChild(&~ast, element, below);
+            end if;
+            below := element;
+            element := next;
+        end while;
+        return below;
+    end;
+
+    -- The borrow a path begins with: of the name of the path, in a way.
+    generic [R: Region]
+    function borrowOf(ast: &![Ast, R], path: Index, way: Index): Index is
+        let made: Index := addNode(&~ast, AstBorrowExpr());
+        sameName(&~ast, made, path);
+        setSymbol(&~ast, made, 3, way);
+        return made;
+    end;
+
+    generic [R: Region]
+    function pathsBelow(ast: &![Ast, R], t: Tools, node: Index): Unit is
+        var child: Index := firstChildOf(&ast, node);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            paths(&~ast, t, child);
+            child := next;
+        end while;
+        return nil;
+    end;
+
+    -- An assignment whose target is a path: to a variable when the path
+    -- has no element, else to the chain over a borrow for writing.
+    generic [R: Region]
+    function assignPaths(ast: &![Ast, R], t: Tools, node: Index, target: Index): Unit is
+        let value: Index := nextSiblingOf(&ast, target);
+        pathsBelow(&~ast, t, target);
+        if value /= 0 then
+            paths(&~ast, t, value);
+        end if;
+        ignore(takeChildren(&~ast, node));
+        let first: Index := takeChildren(&~ast, target);
+        if first = 0 then
+            setKind(&~ast, node, AstAssignVar());
+            sameName(&~ast, node, target);
+        else
+            let base: Index := borrowOf(&~ast, target, t.write);
+            let top: Index := chainOf(&~ast, t, first, base, false);
+            appendChild(&~ast, node, top);
+        end if;
+        if value /= 0 then
+            appendChild(&~ast, node, value);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function paths(ast: &![Ast, R], t: Tools, node: Index): Unit is
+        let k: Index := numberAt(&ast, node);
+        if (k >= t.named_type_no) and (k <= t.span_write_no) then
+            return nil;
+        end if;
+        if k = t.assign_no then
+            let target: Index := firstChildOf(&ast, node);
+            if target /= 0 then
+                if numberAt(&ast, target) = t.path_no then
+                    assignPaths(&~ast, t, node, target);
+                    return nil;
+                end if;
+            end if;
+        end if;
+        pathsBelow(&~ast, t, node);
+        if k = t.path_no then
+            let base: Index := borrowOf(&~ast, node, t.path);
+            let first: Index := takeChildren(&~ast, node);
+            let top: Index := chainOf(&~ast, t, first, base, false);
+            remakeNode(&~ast, node, AstDeref());
+            appendChild(&~ast, node, top);
+        else if k = t.ref_path_no then
+            let base: Index := addNode(&~ast, AstVariable());
+            sameName(&~ast, base, node);
+            var way: Index := t.path;
+            let has_way: Bool := hasSymbol(&ast, node, 3);
+            if has_way then
+                way := symbolOf(&ast, node, 3);
+            end if;
+            let first: Index := takeChildren(&~ast, node);
+            let top: Index := chainOf(&~ast, t, first, base, true);
+            remakeNode(&~ast, node, AstRefTransform());
+            if has_way then
+                setSymbol(&~ast, node, 0, way);
+            end if;
+            appendChild(&~ast, node, top);
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- The third walk: borrows out of expressions
+    ---
+
+    -- Takes the borrows out of a value: each becomes the name of a
+    -- reference, and a row says what a statement has to borrow for it.
+    generic [R: Region, W: Region]
+    function takeBorrows(ast: &![Ast, R], work: &![Work, W], t: Tools, node: Index): Unit is
+        let k: Index := numberAt(&ast, node);
+        if (k = t.borrow_expr_no) or (k = t.reborrow_no) then
+            let original: Index := symbolOf(&ast, node, 1);
+            let local: Index := symbolOf(&ast, node, 2);
+            var way: Index := t.reborrow;
+            if k = t.borrow_expr_no then
+                way := symbolOf(&ast, node, 3);
+                clearSymbol(&~ast, node, 3);
+            end if;
+            let number: Index := work->borrows;
+            work->borrows := number + 1;
+            let renamed: Index := referenceName(&~ast, original, number);
+            var renamed_local: Index := renamed;
+            if local /= original then
+                renamed_local := referenceName(&~ast, local, number);
+            end if;
+            setKind(&~ast, node, AstVariable());
+            setSymbol(&~ast, node, 1, renamed);
+            setSymbol(&~ast, node, 2, renamed_local);
+            insertBack(rowsMut(&~work), original);
+            insertBack(rowsMut(&~work), renamed);
+            insertBack(rowsMut(&~work), way);
+            return nil;
+        end if;
+        if not (isExpressionNo(t, k) or (k = t.argument_no)) then
+            return nil;
+        end if;
+        var child: Index := firstChildOf(&ast, node);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            takeBorrows(&~ast, &~work, t, child);
+            child := next;
+        end while;
+        return nil;
+    end;
+
+    -- Puts a statement into a borrow statement for every row after the
+    -- first mark of them, the last row innermost.
+    generic [R: Region, W: Region]
+    function wrap(ast: &![Ast, R], work: &![Work, W], node: Index, mark: Index): Index is
+        var made: Index := node;
+        while bufferLength(rowsOf(&work)) > mark do
+            let way: Index := removeLast(rowsMut(&~work));
+            let renamed: Index := removeLast(rowsMut(&~work));
+            let original: Index := removeLast(rowsMut(&~work));
+            let region: Index := freshRegion(&~ast, &~work);
+            let lent: Index := addNode(&~ast, AstBorrow());
+            setNoPlace(&~ast, lent);
+            setSymbol(&~ast, lent, 0, original);
+            setSymbol(&~ast, lent, 1, renamed);
+            setSymbol(&~ast, lent, 2, region);
+            setSymbol(&~ast, lent, 3, way);
+            appendChild(&~ast, lent, made);
+            made := lent;
+        end while;
+        return made;
+    end;
+
+    -- Rewrites the statements below a node, in their order, and those
+    -- of the arms of a case.
+    generic [R: Region, W: Region]
+    function borrowsBelow(ast: &![Ast, R], work: &![Work, W], t: Tools, node: Index): Unit is
+        var child: Index := takeChildren(&~ast, node);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            let k: Index := numberAt(&ast, child);
+            var made: Index := child;
+            if isStatementNo(t, k) then
+                made := borrowsOut(&~ast, &~work, t, child);
+            else if isArmNo(t, k) then
+                borrowsBelow(&~ast, &~work, t, child);
+            end if;
+            appendChild(&~ast, node, made);
+            child := next;
+        end while;
+        return nil;
+    end;
+
+    -- The question mark a let ends its value with, through the casts
+    -- around it; 0 when the value of the let is of another form.
+    generic [R: Region]
+    function questionOf(a: &[Ast, R], t: Tools, node: Index): Index is
+        let inner: Index := lastChildOf(a, node);
+        if inner = 0 then
+            return 0;
+        end if;
+        if numberAt(a, inner) /= t.block_no then
+            return 0;
+        end if;
+        let initial: Index := firstChildOf(a, inner);
+        if initial = 0 then
+            return 0;
+        end if;
+        if (numberAt(a, initial) /= t.initial_no) or (nextSiblingOf(a, initial) = 0) then
+            return 0;
+        end if;
+        var value: Index := lastChildOf(a, initial);
+        while value /= 0 do
+            let k: Index := numberAt(a, value);
+            if k = t.question_no then
+                return value;
+            end if;
+            if k /= t.typecast_no then
+                return 0;
+            end if;
+            value := firstChildOf(a, value);
+        end while;
+        return 0;
+    end;
+
+    generic [R: Region, W: Region]
+    function borrowsOut(ast: &![Ast, R], work: &![Work, W], t: Tools, node: Index): Index is
+        let k: Index := numberAt(&ast, node);
+        if (k = t.skip_no) or (k = t.raise_no) then
+            return node;
+        end if;
+        if (k = t.block_no) or (k = t.borrow_no) then
+            borrowsBelow(&~ast, &~work, t, node);
+            return node;
+        end if;
+        let mark: Index := bufferLength(rowsOf(&work));
+        if k = t.let_no then
+            -- A let whose value ends with a question mark over a value
+            -- that borrows: the value is worked out into a temporary
+            -- under the borrow, and the let asks the temporary.  The
+            -- typing then finds the question mark where it looks for it.
+            let question: Index := questionOf(&ast, t, node);
+            if question /= 0 then
+                let operand: Index := firstChildOf(&ast, question);
+                if operand /= 0 then
+                    takeBorrows(&~ast, &~work, t, operand);
+                    if bufferLength(rowsOf(&work)) > mark then
+                        let name: Index := freshTemporary(&~ast, &~work);
+                        ignore(takeChildren(&~ast, question));
+                        let first: Index := letTmp(&~ast, name, operand);
+                        let before: Index := wrap(&~ast, &~work, first, mark);
+                        let read: Index := temporaryNode(&~ast, name);
+                        appendChild(&~ast, question, read);
+                        let inner: Index := lastChildOf(&ast, node);
+                        let initial: Index := takeChildren(&~ast, inner);
+                        let rest: Index := nextSiblingOf(&ast, initial);
+                        let rest_made: Index := borrowsOut(&~ast, &~work, t, rest);
+                        appendChild(&~ast, inner, initial);
+                        appendChild(&~ast, inner, rest_made);
+                        return blockLike(&~ast, node, before, node);
+                    end if;
+                end if;
+            end if;
+            borrowsBelow(&~ast, &~work, t, node);
+            return node;
+        end if;
+        var child: Index := firstChildOf(&ast, node);
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            if isExpressionNo(t, numberAt(&ast, child)) then
+                takeBorrows(&~ast, &~work, t, child);
+            end if;
+            child := next;
+        end while;
+        borrowsBelow(&~ast, &~work, t, node);
+        return wrap(&~ast, &~work, node, mark);
+    end;
+
+    ---
+    --- The module
+    ---
+
+    -- Rewrites the statements of a function or a method, which are its
+    -- last child when it has any.
+    generic [R: Region, W: Region]
+    function rewriteStatements(ast: &![Ast, R], work: &![Work, W], t: Tools, holder: Index): Unit is
+        let last: Index := lastChildOf(&ast, holder);
+        if last = 0 then
+            return nil;
+        end if;
+        if not isStatementNo(t, numberAt(&ast, last)) then
+            return nil;
+        end if;
+        var child: Index := takeChildren(&~ast, holder);
+        while (child /= 0) and (child /= last) do
+            let next: Index := nextSiblingOf(&ast, child);
+            appendChild(&~ast, holder, child);
+            child := next;
+        end while;
+        let lifted: Index := lift(&~ast, &~work, t, last);
+        paths(&~ast, t, lifted);
+        let made: Index := borrowsOut(&~ast, &~work, t, lifted);
+        appendChild(&~ast, holder, made);
+        return nil;
+    end;
+
+    -- Rewrites the value of a constant.  The answer is false when the
+    -- value borrows, which a constant may not.
+    generic [R: Region, W: Region]
+    function rewriteValue(ast: &![Ast, R], work: &![Work, W], t: Tools, constant_node: Index): Bool is
+        let value: Index := lastChildOf(&ast, constant_node);
+        if value = 0 then
+            return true;
+        end if;
+        if not isExpressionNo(t, numberAt(&ast, value)) then
+            return true;
+        end if;
+        paths(&~ast, t, value);
+        let mark: Index := bufferLength(rowsOf(&work));
+        takeBorrows(&~ast, &~work, t, value);
+        if bufferLength(rowsOf(&work)) > mark then
+            while bufferLength(rowsOf(&work)) > mark do
+                ignore(removeLast(rowsMut(&~work)));
+            end while;
+            return false;
+        end if;
+        return true;
+    end;
+
+    generic [R: Region]
+    function rewriteBodies(ast: &![Ast, R], combined: Index, temporaries: Index, borrows: Index): Rewriting is
+        let t: Tools := makeTools(&~ast);
+        let rows: Buffer[Index] := allocateEmpty();
+        var work: Work := Work(temporaries => temporaries, borrows => borrows, regions => borrows, rows => rows);
+        var refused: Bool := false;
+        var node: Index := firstChildOf(&ast, combined);
+        while (node /= 0) and (not refused) do
+            let next: Index := nextSiblingOf(&ast, node);
+            let k: Index := numberAt(&ast, node);
+            if k = t.constant_no then
+                if not rewriteValue(&~ast, &!work, t, node) then
+                    refused := true;
+                end if;
+            else if k = t.function_no then
+                rewriteStatements(&~ast, &!work, t, node);
+            else if k = t.instance_no then
+                var part: Index := firstChildOf(&ast, node);
+                while part /= 0 do
+                    let after: Index := nextSiblingOf(&ast, part);
+                    if numberAt(&ast, part) = t.method_no then
+                        rewriteStatements(&~ast, &!work, t, part);
+                    end if;
+                    part := after;
+                end while;
+            end if;
+            node := next;
+        end while;
+        setKind(&~ast, combined, AstDesugared());
+        let { temporaries as temporaries_end: Index, borrows as borrows_end: Index, regions as regions_end: Index,
+            rows as rows_end: Buffer[Index] } := work;
+        destroyFree(rows_end);
+        var code: Index := 0;
+        if refused then
+            code := 6013;
+        end if;
+        var reached: Index := borrows_end;
+        if regions_end > reached then
+            reached := regions_end;
+        end if;
+        return Rewriting(refused => refused, code => code, temporaries => temporaries_end, borrows => reached);
+    end;
+end module body.

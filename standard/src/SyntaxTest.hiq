@@ -1,0 +1,517 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    destroyString,
+    fromSpan,
+    asSpan,
+    length as stringLength
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    initialize,
+    length,
+    nth,
+    nthRef,
+    insertBack,
+    appendSpan,
+    removeFirst,
+    removeLast,
+    storeNth,
+    swapNth,
+    wholeSpan
+);
+import Standard.Text (
+    equal
+);
+import Standard.Platform (
+    systemName
+);
+import Standard.Time (
+    monotonicNanos
+);
+import Standard.File (
+    FileDescriptor,
+    WaitFailure,
+    WaitTimedOut,
+    WaitFailed,
+    closeFile,
+    Command as ChildCommand,
+    Process as Child,
+    ProcessStatus,
+    Running,
+    makeCommand,
+    addArgument,
+    spawnProcess,
+    killProcess,
+    waitProcess,
+    exitedNormally,
+    exitCode,
+    endedBySignal,
+    signalNumber,
+    makeNonblocking,
+    readWithin
+);
+import Standard.SyntaxBuild (
+    programOnPath
+);
+
+module body Standard.SyntaxTest is
+    ---
+    --- Numbers
+    ---
+
+    -- A count as a signed number; 0 for one too large, which no count is.
+    function int64Of(value: Index): Int64 is
+        case toInt64(value) of
+            when Some(value as wide: Int64) do
+                return wide;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function int64OfInt32(value: Int32): Int64 is
+        case toInt64(value) of
+            when Some(value as wide: Int64) do
+                return wide;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- A number from 0 up as a count; 0 for one below.
+    function indexOf(value: Int64): Index is
+        case toIndex(value) of
+            when Some(value as narrow: Index) do
+                return narrow;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function nat64Of(value: Index): Nat64 is
+        case toNat64(value) of
+            when Some(value as wide: Nat64) do
+                return wide;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    ---
+    --- The driver
+    ---
+
+    generic [M: Region, N: Region, F: Region, O: Region]
+    function appendDriver(test_module: Span[Nat8, M], names: &[Buffer[String], N], forms: &[Buffer[Index], F],
+        out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "import ");
+        appendSpan(&~out, test_module);
+        appendSpan(&~out, " (");
+        var i: Index := 0;
+        while i < length(names) do
+            if i > 0 then
+                appendSpan(&~out, ", ");
+            end if;
+            appendSpan(&~out, asSpan(nthRef(names, i)));
+            i := i + 1;
+        end while;
+        appendSpan(&~out, ");\n\nmodule body Hilde.Test.Driver is\n");
+        appendSpan(&~out, "    function nameIs(given: Span[Nat8, Static], name: Span[Nat8, Static]): Bool is\n");
+        appendSpan(&~out, "        let length: Index := spanLength(name);\n");
+        appendSpan(&~out, "        if spanLength(given) /= length then\n");
+        appendSpan(&~out, "            return false;\n        end if;\n");
+        appendSpan(&~out, "        var i: Index := 0;\n        while i < length do\n");
+        appendSpan(&~out, "            if given[i] /= name[i] then\n                return false;\n            end if;\n");
+        appendSpan(&~out, "            i := i + 1;\n        end while;\n        return true;\n    end;\n\n");
+        appendSpan(&~out, "    function main(root: RootCapability): ExitCode is\n");
+        appendSpan(&~out, "        var capability: RootCapability := root;\n");
+        appendSpan(&~out, "        var ran: Bool := false;\n");
+        appendSpan(&~out, "        if argumentCount() = 2 then\n");
+        appendSpan(&~out, "            let given: Span[Nat8, Static] := nthArgument(1);\n");
+        i := 0;
+        while i < length(names) do
+            appendSpan(&~out, "            if nameIs(given, \"");
+            appendSpan(&~out, asSpan(nthRef(names, i)));
+            appendSpan(&~out, "\") then\n                ");
+            appendSpan(&~out, asSpan(nthRef(names, i)));
+            if nth(forms, i) = 2 then
+                appendSpan(&~out, "(&!capability);\n");
+            else
+                appendSpan(&~out, "();\n");
+            end if;
+            appendSpan(&~out, "                ran := true;\n            end if;\n");
+            i := i + 1;
+        end while;
+        appendSpan(&~out, "        end if;\n        surrenderRoot(capability);\n");
+        appendSpan(&~out, "        if ran then\n            return ExitSuccess();\n        end if;\n");
+        appendSpan(&~out, "        return ExitFailure();\n    end;\nend module body.\n");
+        return nil;
+    end;
+
+    ---
+    --- The tests in processes of their own
+    ---
+
+    function verdictKilled(): Int64 is
+        return -1000;
+    end;
+
+    -- A test that runs: its place among the tests, its process, its two
+    -- pipes with whether each is still open, what came out of them, and
+    -- the time it is killed at.
+    record Job: Linear is
+        place: Index;
+        child: Child;
+        output: FileDescriptor;
+        errors: FileDescriptor;
+        output_open: Bool;
+        errors_open: Bool;
+        output_text: Buffer[Nat8];
+        errors_text: Buffer[Nat8];
+        deadline: Nat64;
+    end;
+
+    -- What a finished test left: its place, its verdict and its two texts.
+    record Ended: Linear is
+        place: Index;
+        verdict: Int64;
+        output_text: Buffer[Nat8];
+        errors_text: Buffer[Nat8];
+    end;
+
+    -- The time now in nanoseconds of the monotonic clock, 0 when it
+    -- cannot be read.
+    function nowNanos(): Nat64 is
+        case monotonicNanos() of
+            when Some(value as now: Nat64) do
+                return now;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The command of the words from first_word up to stop, the programme
+    -- of the first found on the path when it has no slash; None when
+    -- there is no word or the programme is not on the path.
+    generic [W: Region]
+    function testCommand(words: &[Buffer[String], W], first_word: Index, stop: Index): Option[ChildCommand] is
+        if first_word >= stop then
+            return None();
+        end if;
+        let first: Span[Nat8, W] := asSpan(nthRef(words, first_word));
+        var slash: Bool := false;
+        var i: Index := 0;
+        while i < spanLength(first) do
+            if first[i] = '/' then
+                slash := true;
+            end if;
+            i := i + 1;
+        end while;
+        var program: String := fromSpan(first);
+        if not slash then
+            destroyString(program);
+            program := programOnPath(first);
+        end if;
+        if stringLength(&program) = 0 then
+            destroyString(program);
+            return None();
+        end if;
+        var command: ChildCommand := makeCommand(asSpan(&program));
+        destroyString(program);
+        var nth_word: Index := first_word + 1;
+        while nth_word < stop do
+            command := addArgument(command, asSpan(nthRef(words, nth_word)));
+            nth_word := nth_word + 1;
+        end while;
+        return Some(value => command);
+    end;
+
+    -- Starts a test; Left with what it left when it could not be started.
+    generic [W: Region]
+    function startTest(words: &[Buffer[String], W], first_word: Index, stop: Index, place: Index,
+        seconds: Index): Either[Ended, Job] is
+        case testCommand(words, first_word, stop) of
+            when Some(value as command: ChildCommand) do
+                case spawnProcess(command) of
+                    when Some(value as running: Running) do
+                        let { process as child: Child, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } :=
+                            running;
+                        let closed_input: Bool := closeFile(input);
+                        var reading: FileDescriptor := output;
+                        var draining: FileDescriptor := errors;
+                        let output_waits: Bool := makeNonblocking(&!reading);
+                        let errors_wait: Bool := makeNonblocking(&!draining);
+                        let span: Nat64 := nat64Of(seconds) * 1000000000;
+                        return Right(right => Job(place => place, child => child, output => reading, errors => draining,
+                            output_open => true, errors_open => true, output_text => allocateEmpty(),
+                            errors_text => allocateEmpty(), deadline => nowNanos() + span));
+                    when None do
+                        skip;
+                end case;
+            when None do
+                skip;
+        end case;
+        return Left(left => Ended(place => place, verdict => 127, output_text => allocateEmpty(),
+            errors_text => allocateEmpty()));
+    end;
+
+    -- Reads what a pipe has within a short wait and appends it; false at
+    -- its end or when the kernel refused, true when more may come.
+    generic [F: Region, O: Region]
+    function readSome(file: &![FileDescriptor, F], out: &![Buffer[Nat8], O]): Bool is
+        case readWithin(&~file, 65536, 5) of
+            when Right(right as text: String) do
+                let more: Bool := stringLength(&text) > 0;
+                appendSpan(&~out, asSpan(&text));
+                destroyString(text);
+                return more;
+            when Left(left as failure: WaitFailure) do
+                case failure of
+                    when WaitTimedOut do
+                        return true;
+                    when WaitFailed do
+                        return false;
+                end case;
+        end case;
+    end;
+
+    -- The verdict of a status: the exit status, or minus the number of the
+    -- signal that ended the process.
+    function verdictOf(status: ProcessStatus): Int64 is
+        if exitedNormally(status) then
+            return int64OfInt32(exitCode(status));
+        end if;
+        if endedBySignal(status) then
+            return -int64OfInt32(signalNumber(status));
+        end if;
+        return 127;
+    end;
+
+    -- Reads what the pipes of a test have.  Left with what it left when
+    -- both pipes are at their end, or its time ran out and it was killed;
+    -- Right with the test when it runs on.
+    function pollTest(job: Job, killed: Int64): Either[Ended, Job] is
+        let { place: Index, child: Child, output: FileDescriptor, errors: FileDescriptor, output_open: Bool,
+            errors_open: Bool, output_text: Buffer[Nat8], errors_text: Buffer[Nat8], deadline: Nat64 } := job;
+        var reading: FileDescriptor := output;
+        var draining: FileDescriptor := errors;
+        var out_text: Buffer[Nat8] := output_text;
+        var err_text: Buffer[Nat8] := errors_text;
+        var still_output: Bool := output_open;
+        var still_errors: Bool := errors_open;
+        if still_output then
+            still_output := readSome(&!reading, &!out_text);
+        end if;
+        if still_errors then
+            still_errors := readSome(&!draining, &!err_text);
+        end if;
+        let late: Bool := nowNanos() > deadline;
+        if (still_output or still_errors) and not late then
+            return Right(right => Job(place => place, child => child, output => reading, errors => draining,
+                output_open => still_output, errors_open => still_errors, output_text => out_text,
+                errors_text => err_text, deadline => deadline));
+        end if;
+        var verdict: Int64 := killed;
+        if still_output or still_errors then
+            let sent: Bool := killProcess(&child);
+            let closed_output: Bool := closeFile(reading);
+            let closed_errors: Bool := closeFile(draining);
+            let status: ProcessStatus := waitProcess(child);
+        else
+            let closed_output: Bool := closeFile(reading);
+            let closed_errors: Bool := closeFile(draining);
+            verdict := verdictOf(waitProcess(child));
+        end if;
+        return Left(left => Ended(place => place, verdict => verdict, output_text => out_text, errors_text => err_text));
+    end;
+
+    -- Puts what a test left at its place among the verdicts and the texts.
+    generic [V: Region, T: Region]
+    function keepEnded(ended: Ended, base: Index, text_base: Index, verdicts: &![Buffer[Int64], V],
+        texts: &![Buffer[String], T]): Unit is
+        let { place: Index, verdict: Int64, output_text: Buffer[Nat8], errors_text: Buffer[Nat8] } := ended;
+        storeNth(&~verdicts, base + place, verdict);
+        let old_output: String := swapNth(&~texts, text_base + (place * 2), fromSpan(wholeSpan(&output_text)));
+        let old_errors: String := swapNth(&~texts, text_base + (place * 2) + 1, fromSpan(wholeSpan(&errors_text)));
+        destroyString(old_output);
+        destroyString(old_errors);
+        destroyFree(output_text);
+        destroyFree(errors_text);
+        return nil;
+    end;
+
+    generic [W: Region, M: Region, V: Region, T: Region]
+    function runTests(words: &[Buffer[String], W], marks: &[Buffer[Index], M], width: Index, seconds: Index,
+        verdicts: &![Buffer[Int64], V], texts: &![Buffer[String], T]): Unit is
+        let count: Index := length(marks) / 2;
+        let base: Index := length(&~verdicts);
+        let text_base: Index := length(&~texts);
+        var k: Index := 0;
+        while k < count do
+            insertBack(&~verdicts, 0);
+            insertBack(&~texts, fromSpan(""));
+            insertBack(&~texts, fromSpan(""));
+            k := k + 1;
+        end while;
+        var running: Buffer[Job] := allocateEmpty();
+        var next: Index := 0;
+        while (next < count) or (length(&running) > 0) do
+            while (next < count) and (length(&running) < width) do
+                case startTest(words, nth(marks, next * 2), nth(marks, (next * 2) + 1), next, seconds) of
+                    when Right(right as job: Job) do
+                        insertBack(&!running, job);
+                    when Left(left as ended: Ended) do
+                        keepEnded(ended, base, text_base, &~verdicts, &~texts);
+                end case;
+                next := next + 1;
+            end while;
+            if length(&running) > 0 then
+                case pollTest(removeFirst(&!running), verdictKilled()) of
+                    when Left(left as ended: Ended) do
+                        keepEnded(ended, base, text_base, &~verdicts, &~texts);
+                    when Right(right as job: Job) do
+                        insertBack(&!running, job);
+                end case;
+            end if;
+        end while;
+        destroyEmpty(running);
+        return nil;
+    end;
+
+    ---
+    --- The lines of the report
+    ---
+
+    -- Appends the figures of a count.
+    generic [O: Region]
+    function appendFigures(count: Int64, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var value: Int64 := count;
+        if value < 0 then
+            insertBack(&~out, '-');
+            value := -value;
+        end if;
+        var reversed: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!reversed, figures[indexOf(value % 10)]);
+        value := value / 10;
+        while value > 0 do
+            insertBack(&!reversed, figures[indexOf(value % 10)]);
+            value := value / 10;
+        end while;
+        while length(&reversed) > 0 do
+            insertBack(&~out, removeLast(&!reversed));
+        end while;
+        destroyEmpty(reversed);
+        return nil;
+    end;
+
+    -- The name a report gives a signal by its number on this system.
+    function signalName(signal: Int64): Span[Nat8, Static] is
+        var bus: Int64 := 10;
+        if equal(systemName(), "linux") then
+            bus := 7;
+        end if;
+        if signal = 6 then
+            return "SIGABRT";
+        end if;
+        if signal = 11 then
+            return "SIGSEGV";
+        end if;
+        if signal = bus then
+            return "SIGBUS";
+        end if;
+        if signal = 8 then
+            return "SIGFPE";
+        end if;
+        if signal = 4 then
+            return "SIGILL";
+        end if;
+        if signal = 9 then
+            return "SIGKILL";
+        end if;
+        if signal = 15 then
+            return "SIGTERM";
+        end if;
+        if signal = 5 then
+            return "SIGTRAP";
+        end if;
+        return "";
+    end;
+
+    generic [O: Region]
+    function appendVerdict(verdict: Int64, seconds: Index, out: &![Buffer[Nat8], O]): Unit is
+        if verdict = verdictKilled() then
+            appendSpan(&~out, "still running after ");
+            appendFigures(int64Of(seconds), &~out);
+            appendSpan(&~out, " seconds, killed");
+        else if verdict >= 0 then
+            appendSpan(&~out, "exit ");
+            appendFigures(verdict, &~out);
+        else
+            appendSpan(&~out, "ended by ");
+            let name: Span[Nat8, Static] := signalName(-verdict);
+            if spanLength(name) > 0 then
+                appendSpan(&~out, name);
+            else
+                appendSpan(&~out, "signal ");
+                appendFigures(-verdict, &~out);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    -- Whether a byte is one that a trim takes off.
+    function isTrimmed(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = 10) or (byte = 13) or (byte = 9) or (byte = 12);
+    end;
+
+    generic [T: Region, O: Region]
+    function appendIndented(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        var first: Index := 0;
+        var stop: Index := spanLength(text);
+        while (first < stop) and isTrimmed(text[first]) do
+            first := first + 1;
+        end while;
+        while (stop > first) and isTrimmed(text[stop - 1]) do
+            stop := stop - 1;
+        end while;
+        if first = stop then
+            return nil;
+        end if;
+        var start: Index := first;
+        var i: Index := first;
+        while i <= stop do
+            if (i = stop) or (text[i] = 10) then
+                if i > start then
+                    appendSpan(&~out, "        ");
+                    appendSpan(&~out, spanPart(text, start, i - start));
+                end if;
+                insertBack(&~out, 10);
+                start := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [N: Region, O: Region]
+    function appendCountOf(count: Index, noun: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit is
+        appendFigures(int64Of(count), &~out);
+        insertBack(&~out, ' ');
+        appendSpan(&~out, noun);
+        if count /= 1 then
+            insertBack(&~out, 's');
+        end if;
+        return nil;
+    end;
+end module body.

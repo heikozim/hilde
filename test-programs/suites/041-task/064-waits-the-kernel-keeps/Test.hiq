@@ -1,0 +1,203 @@
+pragma Unsafe_Module;
+
+import Standard.Task (
+    Scope,
+    openScope,
+    closeScope,
+    Task,
+    spawn,
+    join,
+    sleepFor
+);
+
+module body Test is
+    pragma Foreign_Import(External_Name => "hilde_socket_wait");
+    function cSocketWait(number: Int32, writing: Int32, milliseconds: Int32): Int32 is
+    end;
+
+    -- A descriptor, 1 to wait until it can be written, and the time limit.
+    record Wait: Free is
+        number: Int32;
+        writing: Int32;
+        limit: Int32;
+    end;
+
+    -- 1 when the descriptor was ready, 0 when the time ran out.
+    function waitFor(wait: Wait): Int32 is
+        return cSocketWait(wait.number, wait.writing, wait.limit);
+    end;
+
+    -- The reading end of a new pipe; the other end is in the high half.
+    function newPipe(): Int64 is
+        return @embed(Int64, "__extension__ ({ int p[2]; (pipe(p) == 0) ? (((int64_t) p[1] << 32) | p[0]) : (int64_t) -1; })");
+    end;
+
+    -- The two ends of a new pair of sockets, as for newPipe.  A read or a
+    -- write of them does not wait.
+    function newSockets(): Int64 is
+        return @embed(Int64, "__extension__ ({ int p[2]; (socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0 && fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(p[1], F_SETFL, O_NONBLOCK) == 0) ? (((int64_t) p[1] << 32) | p[0]) : (int64_t) -1; })");
+    end;
+
+    function firstOf(ends: Int64): Int32 is
+        return @embed(Int32, "(int32_t) ($1 & 0x7fffffff)", ends);
+    end;
+
+    function secondOf(ends: Int64): Int32 is
+        return @embed(Int32, "(int32_t) ($1 >> 32)", ends);
+    end;
+
+    function sendByte(number: Int32): Unit is
+        if @embed(Int32, "(int32_t) write($1, (const uint8_t[]) { 120 }, 1)", number) /= 1 then
+            abort("a byte was not written");
+        end if;
+        return nil;
+    end;
+
+    -- Writes until the socket takes no more; at least one byte goes.
+    function fill(number: Int32): Unit is
+        var moved: Int64 := 0;
+        var step: Int64 := writeBlock(number);
+        while step > 0 do
+            moved := moved + step;
+            step := writeBlock(number);
+        end while;
+        if moved = 0 then
+            abort("nothing was written");
+        end if;
+        return nil;
+    end;
+
+    -- One write of 4096 bytes; what write gave back.
+    function writeBlock(number: Int32): Int64 is
+        return @embed(Int64, "(int64_t) write($1, (const uint8_t[4096]) { 0 }, 4096)", number);
+    end;
+
+    -- Reads until the socket has no more; at least one byte comes.
+    function drain(number: Int32): Unit is
+        var moved: Int64 := 0;
+        var step: Int64 := readBlock(number);
+        while step > 0 do
+            moved := moved + step;
+            step := readBlock(number);
+        end while;
+        if moved = 0 then
+            abort("nothing was read");
+        end if;
+        return nil;
+    end;
+
+    -- One read of at most 4096 bytes; what read gave back.
+    function readBlock(number: Int32): Int64 is
+        return @embed(Int64, "(int64_t) read($1, (uint8_t[4096]) { 0 }, 4096)", number);
+    end;
+
+    function copyOf(number: Int32): Int32 is
+        return @embed(Int32, "(int32_t) dup($1)", number);
+    end;
+
+    -- The number target stands for what source stands for from now on.
+    function putInPlace(source: Int32, target: Int32): Unit is
+        if @embed(Int32, "(int32_t) dup2($1, $2)", source, target) /= target then
+            abort("the number was not taken");
+        end if;
+        return nil;
+    end;
+
+    function openSource(): Int32 is
+        return @embed(Int32, "(int32_t) open(\"/etc/passwd\", O_RDONLY)");
+    end;
+
+    generic [R: Region]
+    function start(scope: &![Scope, R], number: Int32, writing: Int32, limit: Int32): Task[Int32] is
+        let work: Fn[Wait, Int32] := waitFor;
+        case spawn(scope, work, Wait(number => number, writing => writing, limit => limit)) of
+            when Right(right as task: Task[Int32]) do
+                return task;
+            when Left(left as back: Wait) do
+                abort("a task did not start");
+        end case;
+    end;
+
+    -- One byte wakes both, as neither takes it.
+    generic [R: Region]
+    function twoReaders(scope: &![Scope, R]): Unit is
+        let ends: Int64 := newPipe();
+        let first: Task[Int32] := start(&~scope, firstOf(ends), 0, 20000);
+        let second: Task[Int32] := start(&~scope, firstOf(ends), 0, 20000);
+        sleepFor(100);
+        sendByte(secondOf(ends));
+        print("two readers of one pipe: ");
+        printLn(join(first) + join(second));
+        return nil;
+    end;
+
+    -- Both wait for one socket: it can be written once the other end has
+    -- read, and read once the other end has sent the byte.
+    generic [R: Region]
+    function readerAndWriter(scope: &![Scope, R]): Unit is
+        let ends: Int64 := newSockets();
+        fill(firstOf(ends));
+        let reader: Task[Int32] := start(&~scope, firstOf(ends), 0, 5000);
+        let writer: Task[Int32] := start(&~scope, firstOf(ends), 1, 5000);
+        sleepFor(100);
+        drain(secondOf(ends));
+        print("the writer: ");
+        printLn(join(writer));
+        sendByte(secondOf(ends));
+        print("the reader after it: ");
+        printLn(join(reader));
+        return nil;
+    end;
+
+    -- The first wait runs out and leaves its pipe known to the kernel, and
+    -- a copy keeps that pipe open when its number goes to another one.  A
+    -- byte in the old pipe is no answer for who waits for the new one.
+    generic [R: Region]
+    function numberUsedAgain(scope: &![Scope, R]): Unit is
+        let old_ends: Int64 := newPipe();
+        let number: Int32 := firstOf(old_ends);
+        let before: Task[Int32] := start(&~scope, number, 0, 50);
+        if join(before) /= 0 then
+            printLn("an empty pipe was ready");
+        end if;
+        if copyOf(number) < 0 then
+            abort("no copy");
+        end if;
+        let new_ends: Int64 := newPipe();
+        putInPlace(firstOf(new_ends), number);
+        let in_vain: Task[Int32] := start(&~scope, number, 0, 400);
+        sleepFor(100);
+        sendByte(secondOf(old_ends));
+        print("an old registration: ");
+        printLn(join(in_vain));
+        let again: Task[Int32] := start(&~scope, number, 0, 20000);
+        sleepFor(50);
+        sendByte(secondOf(new_ends));
+        print("the new pipe: ");
+        printLn(join(again));
+        return nil;
+    end;
+
+    generic [R: Region]
+    function aFile(scope: &![Scope, R]): Unit is
+        let task: Task[Int32] := start(scope, openSource(), 0, 20000);
+        print("a file: ");
+        printLn(join(task));
+        return nil;
+    end;
+
+    function main(): ExitCode is
+        case openScope() of
+            when Some(value as opened: Scope) do
+                var scope: Scope := opened;
+                twoReaders(&!scope);
+                readerAndWriter(&!scope);
+                numberUsedAgain(&!scope);
+                aFile(&!scope);
+                closeScope(scope);
+            when None do
+                printLn("no scope");
+        end case;
+        return ExitSuccess();
+    end;
+end module body.

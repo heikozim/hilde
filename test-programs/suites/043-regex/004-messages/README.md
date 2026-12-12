@@ -1,0 +1,1 @@
+Every pattern of 001, 002 and a list of edges, among them every property name, and whether Standard.Regex compile takes it or with which message; the compiler checks a literal pattern by calling that compile itself (checkPattern in standard/src/SyntaxTyping.hiq), so its message is the one listed here.

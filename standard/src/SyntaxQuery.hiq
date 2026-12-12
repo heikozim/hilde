@@ -1,0 +1,538 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The types come from the nodes the extractor made, every type resolved;
+-- the places, the docstrings, what a function raises and the name it is
+-- imported under come from the node a declaration is written at.  The
+-- cases of a union and the methods of a type class follow it among the
+-- declarations, so they are read from there, last first.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    length
+);
+import Standard.Text (
+    equal
+);
+import Standard.SyntaxAst (
+    Ast,
+    appendTypeNode,
+    AstKind,
+    AstDoc,
+    AstPragma,
+    AstQuoted,
+    AstRaises,
+    AstTypeParameter,
+    AstParameter,
+    AstSlot,
+    AstTyUnit,
+    AstTyNever,
+    AstTyBool,
+    AstTyInteger,
+    AstTyFloat32,
+    AstTyFloat64,
+    AstTyNamed,
+    AstTyRegion,
+    AstTyReadRef,
+    AstTyWriteRef,
+    AstTySpan,
+    AstTySpanWrite,
+    AstTyVariable,
+    AstTyAddress,
+    AstTyPointer,
+    AstTyFn,
+    astKindNumber,
+    sameAstKind,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    symbolOf,
+    nameText,
+    textOf,
+    placeFirst,
+    placeAfter,
+    fileOf,
+    filePath,
+    lineIn,
+    columnIn
+);
+import Standard.SyntaxExtract (
+    Extractor,
+    extractedTotal,
+    moduleName,
+    declarationsBefore,
+    declarationTotal,
+    declarationEntry
+);
+
+module body Standard.SyntaxQuery is
+    -- What a declaration is, as the extractor numbers it.
+    constant is_constant: Index := 1;
+    constant is_record: Index := 2;
+    constant is_union: Index := 3;
+    constant is_function: Index := 5;
+    constant is_typeclass: Index := 6;
+    constant is_instance: Index := 8;
+
+    -- The entries of a declaration that are read here.
+    constant row_kind: Index := 0;
+    constant row_module: Index := 1;
+    constant row_name: Index := 2;
+    constant row_node: Index := 3;
+    constant row_count: Index := 7;
+    constant row_source: Index := 8;
+
+    generic [A: Region]
+    function isKind(ast: &[Ast, A], node: Index, kind: AstKind): Bool is
+        return sameAstKind(kindOf(ast, node), kind);
+    end;
+
+    -- The first child of a node of a kind; 0 when there is none.
+    generic [A: Region]
+    function childOfKind(ast: &[Ast, A], node: Index, kind: AstKind): Index is
+        var child: Index := firstChildOf(ast, node);
+        while child /= 0 do
+            if isKind(ast, child, kind) then
+                return child;
+            end if;
+            child := nextSiblingOf(ast, child);
+        end while;
+        return 0;
+    end;
+
+    -- The next sibling of a node that is of a kind; 0 when there is none.
+    generic [A: Region]
+    function nextOfKind(ast: &[Ast, A], node: Index, kind: AstKind): Index is
+        var sibling: Index := nextSiblingOf(ast, node);
+        while sibling /= 0 do
+            if isKind(ast, sibling, kind) then
+                return sibling;
+            end if;
+            sibling := nextSiblingOf(ast, sibling);
+        end while;
+        return 0;
+    end;
+
+    -- Whether a node is a resolved type.
+    generic [A: Region]
+    function isType(ast: &[Ast, A], node: Index): Bool is
+        let number: Index := astKindNumber(kindOf(ast, node));
+        return (number >= astKindNumber(AstTyUnit())) and (number <= astKindNumber(AstTyFn()));
+    end;
+
+    -- The last child of a node that is a resolved type; 0 when there is
+    -- none.
+    generic [A: Region]
+    function lastType(ast: &[Ast, A], node: Index): Index is
+        var found: Index := 0;
+        var child: Index := firstChildOf(ast, node);
+        while child /= 0 do
+            if isType(ast, child) then
+                found := child;
+            end if;
+            child := nextSiblingOf(ast, child);
+        end while;
+        return found;
+    end;
+
+    generic [O: Region]
+    function appendNumber(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        if value >= 10 then
+            appendNumber(value / 10, &~out);
+        end if;
+        appendSpan(&~out, spanPart("0123456789", value % 10, 1));
+        return nil;
+    end;
+
+    generic [O: Region]
+    function hexDigit(value: Nat8, out: &![Buffer[Nat8], O]): Unit is
+        if value < 10 then
+            insertBack(&~out, '0' + value);
+        else
+            insertBack(&~out, 'a' + (value - 10));
+        end if;
+        return nil;
+    end;
+
+    -- A string of JSON: a quote and a backslash after a backslash, a
+    -- control byte as a backslash, a u and four hexadecimal digits.
+    generic [S: Region, O: Region]
+    function appendString(text: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '"');
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if (byte = '"') or (byte = '\\') then
+                insertBack(&~out, '\\');
+                insertBack(&~out, byte);
+            else if byte < 32 then
+                appendSpan(&~out, "\\u00");
+                hexDigit(byte / 16, &~out);
+                hexDigit(byte % 16, &~out);
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        insertBack(&~out, '"');
+        return nil;
+    end;
+
+    -- A member of an object up to its value: a comma before it unless
+    -- it is the first, its name and a colon.
+    generic [O: Region]
+    function appendKey(first: Bool, key: Span[Nat8, Static], out: &![Buffer[Nat8], O]): Unit is
+        if not first then
+            insertBack(&~out, ',');
+        end if;
+        appendString(key, &~out);
+        insertBack(&~out, ':');
+        return nil;
+    end;
+
+    -- The name a slot of a node holds, as a string.
+    generic [A: Region, O: Region]
+    function appendSymbol(ast: &[Ast, A], node: Index, slot: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendString(nameText(ast, symbolOf(ast, node, slot)), &~out);
+        return nil;
+    end;
+
+    ---
+    --- Types
+    ---
+
+    -- A type as a string of JSON.
+    generic [A: Region, O: Region]
+    function appendType(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendTypeNode(ast, node, &!text);
+        appendString(wholeSpan(&text), &~out);
+        destroyFree(text);
+        return nil;
+    end;
+
+    ---
+    --- The parts of a declaration
+    ---
+
+    -- The type parameters below a node: their names and universes.
+    generic [A: Region, O: Region]
+    function appendTypeParameters(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var parameter: Index := childOfKind(ast, node, AstTypeParameter());
+        var first: Bool := true;
+        while parameter /= 0 do
+            if not first then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendKey(true, "name", &~out);
+            appendSymbol(ast, parameter, 0, &~out);
+            appendKey(false, "universe", &~out);
+            appendSymbol(ast, parameter, 1, &~out);
+            insertBack(&~out, '}');
+            first := false;
+            parameter := nextOfKind(ast, parameter, AstTypeParameter());
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- The children of a node of a kind that each have a name and a type:
+    -- the parameters of a function or the slots of a record.
+    generic [A: Region, O: Region]
+    function appendTyped(ast: &[Ast, A], node: Index, kind: AstKind, out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var child: Index := childOfKind(ast, node, kind);
+        var first: Bool := true;
+        while child /= 0 do
+            if not first then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendKey(true, "name", &~out);
+            appendSymbol(ast, child, 0, &~out);
+            appendKey(false, "type", &~out);
+            appendType(ast, lastType(ast, child), &~out);
+            insertBack(&~out, '}');
+            first := false;
+            child := nextOfKind(ast, child, kind);
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- Whether a byte is one of the blanks OCaml trims a docstring of.
+    function isBlank(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t') or (byte = '\n') or (byte = '\r') or (byte = 12);
+    end;
+
+    -- The docstring of a node without the blanks around it, or null.
+    generic [A: Region, O: Region]
+    function appendDocstring(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        let doc: Index := childOfKind(ast, node, AstDoc());
+        if doc = 0 then
+            appendSpan(&~out, "null");
+            return nil;
+        end if;
+        let text: Span[Nat8, A] := textOf(ast, doc);
+        var low: Index := 0;
+        var high: Index := spanLength(text);
+        while (low < high) and isBlank(text[low]) do
+            low := low + 1;
+        end while;
+        while (high > low) and isBlank(text[high - 1]) do
+            high := high - 1;
+        end while;
+        if low = high then
+            appendSpan(&~out, "null");
+        else
+            appendString(spanPart(text, low, high - low), &~out);
+        end if;
+        return nil;
+    end;
+
+    -- A line and a column of an offset of a file.
+    generic [A: Region, O: Region]
+    function appendPosition(ast: &[Ast, A], file: Index, offset: Index, out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '{');
+        appendKey(true, "line", &~out);
+        appendNumber(lineIn(ast, file, offset), &~out);
+        appendKey(false, "column", &~out);
+        appendNumber(columnIn(ast, file, offset), &~out);
+        insertBack(&~out, '}');
+        return nil;
+    end;
+
+    -- Where a node is written: its file, its beginning and its end.
+    generic [A: Region, O: Region]
+    function appendSpanOf(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        let file: Index := fileOf(ast, node);
+        insertBack(&~out, '{');
+        appendKey(true, "filename", &~out);
+        appendString(filePath(ast, file), &~out);
+        appendKey(false, "startp", &~out);
+        appendPosition(ast, file, placeFirst(ast, node), &~out);
+        appendKey(false, "end", &~out);
+        appendPosition(ast, file, placeAfter(ast, node), &~out);
+        insertBack(&~out, '}');
+        return nil;
+    end;
+
+    -- What a function raises, by the names of its raises clauses.
+    generic [A: Region, O: Region]
+    function appendRaises(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        let raised: Index := childOfKind(ast, node, AstRaises());
+        if raised /= 0 then
+            var word: Index := firstChildOf(ast, raised);
+            var first: Bool := true;
+            while word /= 0 do
+                if not first then
+                    insertBack(&~out, ',');
+                end if;
+                appendSymbol(ast, word, 0, &~out);
+                first := false;
+                word := nextSiblingOf(ast, word);
+            end while;
+        end if;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- The name a function is imported from C under: the one pragma of
+    -- the function when it is a Foreign_Import, or null.
+    generic [A: Region, O: Region]
+    function appendForeignName(ast: &[Ast, A], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        let pragma_node: Index := childOfKind(ast, node, AstPragma());
+        if (pragma_node = 0) or (nextOfKind(ast, pragma_node, AstPragma()) /= 0) then
+            appendSpan(&~out, "null");
+            return nil;
+        end if;
+        if not equal(nameText(ast, symbolOf(ast, pragma_node, 0)), "Foreign_Import") then
+            appendSpan(&~out, "null");
+            return nil;
+        end if;
+        let quoted: Index := childOfKind(ast, pragma_node, AstQuoted());
+        if quoted = 0 then
+            appendSpan(&~out, "null");
+            return nil;
+        end if;
+        appendString(textOf(ast, quoted), &~out);
+        return nil;
+    end;
+
+    ---
+    --- Declarations
+    ---
+
+    -- The members every declaration begins with.
+    generic [A: Region, O: Region]
+    function appendHead(ast: &[Ast, A], name: Index, kind: Span[Nat8, Static], visibility: Index,
+        out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '{');
+        appendKey(true, "name", &~out);
+        appendString(nameText(ast, name), &~out);
+        appendKey(false, "kind", &~out);
+        appendString(kind, &~out);
+        appendKey(false, "visibility", &~out);
+        appendString(nameText(ast, visibility), &~out);
+        return nil;
+    end;
+
+    -- The members every declaration ends with.
+    generic [A: Region, O: Region]
+    function appendTail(ast: &[Ast, A], source: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendKey(false, "docstring", &~out);
+        appendDocstring(ast, source, &~out);
+        appendKey(false, "span", &~out);
+        appendSpanOf(ast, source, &~out);
+        insertBack(&~out, '}');
+        return nil;
+    end;
+
+    -- The cases of a union, or the methods of a type class, that follow
+    -- the declaration among the declarations, last first.
+    generic [A: Region, X: Region, O: Region]
+    function appendMembers(ast: &[Ast, A], extractor: &[Extractor, X], declaration: Index, methods: Bool,
+        out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var k: Index := declarationEntry(extractor, declaration, row_count);
+        var first: Bool := true;
+        while k > 0 do
+            let member: Index := declaration + k;
+            let node: Index := declarationEntry(extractor, member, row_node);
+            if not first then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendKey(true, "name", &~out);
+            appendString(nameText(ast, declarationEntry(extractor, member, row_name)), &~out);
+            if methods then
+                appendKey(false, "type_parameters", &~out);
+                appendTypeParameters(ast, declarationEntry(extractor, member, row_source), &~out);
+                appendKey(false, "parameters", &~out);
+                appendTyped(ast, node, AstParameter(), &~out);
+                appendKey(false, "returns", &~out);
+                appendType(ast, lastType(ast, node), &~out);
+            else
+                appendKey(false, "slots", &~out);
+                appendTyped(ast, node, AstSlot(), &~out);
+            end if;
+            insertBack(&~out, '}');
+            first := false;
+            k := k - 1;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- One declaration of the module, of a kind the query lists.
+    generic [A: Region, X: Region, O: Region]
+    function appendDeclaration(ast: &[Ast, A], extractor: &[Extractor, X], declaration: Index,
+        out: &![Buffer[Nat8], O]): Unit is
+        let what: Index := declarationEntry(extractor, declaration, row_kind);
+        let name: Index := declarationEntry(extractor, declaration, row_name);
+        let node: Index := declarationEntry(extractor, declaration, row_node);
+        let source: Index := declarationEntry(extractor, declaration, row_source);
+        if what = is_constant then
+            appendHead(ast, name, "constant", symbolOf(ast, node, 1), &~out);
+            appendKey(false, "type", &~out);
+            appendType(ast, lastType(ast, node), &~out);
+        else if what = is_record then
+            appendHead(ast, name, "record", symbolOf(ast, node, 1), &~out);
+            appendKey(false, "universe", &~out);
+            appendSymbol(ast, node, 2, &~out);
+            appendKey(false, "type_parameters", &~out);
+            appendTypeParameters(ast, node, &~out);
+            appendKey(false, "slots", &~out);
+            appendTyped(ast, node, AstSlot(), &~out);
+        else if what = is_union then
+            appendHead(ast, name, "union", symbolOf(ast, node, 1), &~out);
+            appendKey(false, "universe", &~out);
+            appendSymbol(ast, node, 2, &~out);
+            appendKey(false, "type_parameters", &~out);
+            appendTypeParameters(ast, node, &~out);
+            appendKey(false, "cases", &~out);
+            appendMembers(ast, extractor, declaration, false, &~out);
+        else if what = is_function then
+            appendHead(ast, name, "function", symbolOf(ast, node, 1), &~out);
+            appendKey(false, "type_parameters", &~out);
+            appendTypeParameters(ast, node, &~out);
+            appendKey(false, "parameters", &~out);
+            appendTyped(ast, node, AstParameter(), &~out);
+            appendKey(false, "returns", &~out);
+            appendType(ast, lastType(ast, node), &~out);
+            appendKey(false, "raises", &~out);
+            appendRaises(ast, source, &~out);
+            appendKey(false, "foreign_name", &~out);
+            appendForeignName(ast, source, &~out);
+        else if what = is_typeclass then
+            appendHead(ast, name, "typeclass", symbolOf(ast, node, 1), &~out);
+            appendKey(false, "parameter", &~out);
+            appendSymbol(ast, childOfKind(ast, node, AstTypeParameter()), 0, &~out);
+            appendKey(false, "methods", &~out);
+            appendMembers(ast, extractor, declaration, true, &~out);
+        else
+            appendHead(ast, symbolOf(ast, node, 1), "instance", symbolOf(ast, node, 3), &~out);
+            appendKey(false, "typeclass", &~out);
+            var qualified: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!qualified, nameText(ast, symbolOf(ast, node, 0)));
+            insertBack(&!qualified, '.');
+            appendSpan(&!qualified, nameText(ast, symbolOf(ast, node, 1)));
+            appendString(wholeSpan(&qualified), &~out);
+            destroyFree(qualified);
+            appendKey(false, "type_parameters", &~out);
+            appendTypeParameters(ast, node, &~out);
+            appendKey(false, "argument", &~out);
+            appendType(ast, lastType(ast, node), &~out);
+        end if;
+        appendTail(ast, source, &~out);
+        return nil;
+    end;
+
+    -- Whether a declaration is one the query lists: not a case of a
+    -- union and not a method of a type class.
+    function isListed(what: Index): Bool is
+        return (what = is_constant) or (what = is_record) or (what = is_union) or (what = is_function)
+            or (what = is_typeclass) or (what = is_instance);
+    end;
+
+    generic [A: Region, X: Region, N: Region, O: Region]
+    function appendQuery(ast: &[Ast, A], extractor: &[Extractor, X], name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Bool is
+        var member: Index := 0;
+        while (member < extractedTotal(extractor)) and (not equal(nameText(ast, moduleName(extractor, member)), name)) do
+            member := member + 1;
+        end while;
+        if member = extractedTotal(extractor) then
+            return false;
+        end if;
+        appendSpan(&~out, "{\"version\":1,\"module\":");
+        appendString(name, &~out);
+        appendSpan(&~out, ",\"declarations\":[");
+        var declaration: Index := declarationsBefore(extractor, member) + 1;
+        var first: Bool := true;
+        while (declaration <= declarationTotal(extractor))
+            and (declarationEntry(extractor, declaration, row_module) = member) do
+            if isListed(declarationEntry(extractor, declaration, row_kind)) then
+                if not first then
+                    insertBack(&~out, ',');
+                end if;
+                appendDeclaration(ast, extractor, declaration, &~out);
+                first := false;
+            end if;
+            declaration := declaration + 1;
+        end while;
+        appendSpan(&~out, "]}");
+        return true;
+    end;
+end module body.

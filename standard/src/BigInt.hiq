@@ -1,0 +1,681 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A number is a sign and its size.  The size is a buffer of limbs, each
+-- below one thousand million, the lowest first, and without a zero limb at
+-- the top; zero has no limb and is never negative.  Nine decimal digits a
+-- limb make reading and writing decimal text a matter of single limbs, and
+-- the product of two limbs with a carry stays inside a Nat64.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    initialize,
+    destroyFree as destroyFreeBuffer,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insertBack,
+    removeLast
+);
+import Standard.String (
+    String
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeByte,
+    finalize
+);
+
+module body Standard.BigInt is
+    record BigInt: Linear is
+        negative: Bool;
+        limbs: Buffer[Nat64];
+        invariant (bufferLength(&limbs) > 0) or (not negative);
+    end;
+
+    -- The quotient and what is left, both sizes without a sign.
+    record Division: Linear is
+        quotient: Buffer[Nat64];
+        rest: Buffer[Nat64];
+    end;
+
+    constant base: Nat64 := 1000000000;
+    constant limb_digits: Index := 9;
+    constant largest_nat: Nat64 := 18446744073709551615;
+    constant largest_int: Nat64 := 9223372036854775807;
+
+    ---
+    --- Sizes: buffers of limbs without a sign
+    ---
+
+    generic [R: Region]
+    function sizeOf(value: &[BigInt, R]): &[Buffer[Nat64], R] is
+        return &(value->limbs);
+    end;
+
+    -- The limbs without the zero limbs at the top.
+    function trimmed(limbs: Buffer[Nat64]): Buffer[Nat64] is
+        var kept: Buffer[Nat64] := limbs;
+        var looking: Bool := true;
+        while looking do
+            let count: Index := bufferLength(&kept);
+            if count = 0 then
+                looking := false;
+            else
+                let top: Nat64 := nth(&kept, count - 1);
+                if top = 0 then
+                    ignore(removeLast(&!kept));
+                else
+                    looking := false;
+                end if;
+            end if;
+        end while;
+        return kept;
+    end;
+
+    -- The number of a sign and limbs; zero limbs at the top go, and zero
+    -- loses its sign.
+    function made(negative: Bool, limbs: Buffer[Nat64]): BigInt is
+        let kept: Buffer[Nat64] := trimmed(limbs);
+        let count: Index := bufferLength(&kept);
+        return BigInt(negative => negative and (count > 0), limbs => kept);
+    end;
+
+    generic [R: Region]
+    function copied(limbs: &[Buffer[Nat64], R]): Buffer[Nat64] is
+        var copy: Buffer[Nat64] := allocateEmpty();
+        let count: Index := bufferLength(limbs);
+        var i: Index := 0;
+        while i < count do
+            let limb: Nat64 := nth(limbs, i);
+            insertBack(&!copy, limb);
+            i := i + 1;
+        end while;
+        return copy;
+    end;
+
+    generic [R: Region, S: Region]
+    function compareSizes(a: &[Buffer[Nat64], R], b: &[Buffer[Nat64], S]): Int32 is
+        let count_a: Index := bufferLength(a);
+        let count_b: Index := bufferLength(b);
+        if count_a < count_b then
+            return -1;
+        end if;
+        if count_a > count_b then
+            return 1;
+        end if;
+        var i: Index := count_a;
+        while i > 0 do
+            i := i - 1;
+            let x: Nat64 := nth(a, i);
+            let y: Nat64 := nth(b, i);
+            if x < y then
+                return -1;
+            end if;
+            if x > y then
+                return 1;
+            end if;
+        end while;
+        return 0;
+    end;
+
+    generic [R: Region, S: Region]
+    function addSizes(a: &[Buffer[Nat64], R], b: &[Buffer[Nat64], S]): Buffer[Nat64] is
+        var sum: Buffer[Nat64] := allocateEmpty();
+        let count_a: Index := bufferLength(a);
+        let count_b: Index := bufferLength(b);
+        var carry: Nat64 := 0;
+        var i: Index := 0;
+        while (i < count_a) or (i < count_b) do
+            var limb: Nat64 := carry;
+            if i < count_a then
+                limb := limb + nth(a, i);
+            end if;
+            if i < count_b then
+                limb := limb + nth(b, i);
+            end if;
+            if limb >= base then
+                insertBack(&!sum, limb - base);
+                carry := 1;
+            else
+                insertBack(&!sum, limb);
+                carry := 0;
+            end if;
+            i := i + 1;
+        end while;
+        if carry > 0 then
+            insertBack(&!sum, carry);
+        end if;
+        return sum;
+    end;
+
+    -- a - b, for a not smaller than b.  The result may have zero limbs at
+    -- the top.
+    generic [R: Region, S: Region]
+    function subtractSizes(a: &[Buffer[Nat64], R], b: &[Buffer[Nat64], S]): Buffer[Nat64] is
+        var difference: Buffer[Nat64] := allocateEmpty();
+        let count_a: Index := bufferLength(a);
+        let count_b: Index := bufferLength(b);
+        var owed: Nat64 := 0;
+        var i: Index := 0;
+        while i < count_a do
+            var taken: Nat64 := owed;
+            if i < count_b then
+                taken := taken + nth(b, i);
+            end if;
+            let have: Nat64 := nth(a, i);
+            if have >= taken then
+                insertBack(&!difference, have - taken);
+                owed := 0;
+            else
+                insertBack(&!difference, (have + base) - taken);
+                owed := 1;
+            end if;
+            i := i + 1;
+        end while;
+        return difference;
+    end;
+
+    -- Each limb of a meets each limb of b; a row adds into the result at
+    -- the place of its limb of a.
+    generic [R: Region, S: Region]
+    function multiplySizes(a: &[Buffer[Nat64], R], b: &[Buffer[Nat64], S]): Buffer[Nat64] is
+        let count_a: Index := bufferLength(a);
+        let count_b: Index := bufferLength(b);
+        let zero: Nat64 := 0;
+        var product: Buffer[Nat64] := initialize(count_a + count_b, zero);
+        var i: Index := 0;
+        while i < count_a do
+            let x: Nat64 := nth(a, i);
+            var carry: Nat64 := 0;
+            var j: Index := 0;
+            while j < count_b do
+                let y: Nat64 := nth(b, j);
+                let before: Nat64 := nth(&product, i + j);
+                let total: Nat64 := (before + (x * y)) + carry;
+                storeNth(&!product, i + j, total % base);
+                carry := total / base;
+                j := j + 1;
+            end while;
+            storeNth(&!product, i + count_b, carry);
+            i := i + 1;
+        end while;
+        return product;
+    end;
+
+    -- a times a factor below the base.  With room the result has one limb
+    -- more than a, which may be zero.
+    generic [R: Region]
+    function scaled(a: &[Buffer[Nat64], R], factor: Nat64, room: Bool): Buffer[Nat64] is
+        var result: Buffer[Nat64] := allocateEmpty();
+        let count: Index := bufferLength(a);
+        var carry: Nat64 := 0;
+        var i: Index := 0;
+        while i < count do
+            let x: Nat64 := nth(a, i);
+            let total: Nat64 := (x * factor) + carry;
+            insertBack(&!result, total % base);
+            carry := total / base;
+            i := i + 1;
+        end while;
+        if room or (carry > 0) then
+            insertBack(&!result, carry);
+        end if;
+        return result;
+    end;
+
+    -- The first count limbs of a divided by a divisor that is not zero and
+    -- not above the base.
+    generic [R: Region]
+    function shortQuotient(a: &[Buffer[Nat64], R], count: Index, divisor: Nat64): Buffer[Nat64] is
+        let zero: Nat64 := 0;
+        var quotient: Buffer[Nat64] := initialize(count, zero);
+        var left: Nat64 := 0;
+        var i: Index := count;
+        while i > 0 do
+            i := i - 1;
+            let x: Nat64 := nth(a, i);
+            let current: Nat64 := (left * base) + x;
+            storeNth(&!quotient, i, current / divisor);
+            left := current % divisor;
+        end while;
+        return quotient;
+    end;
+
+    -- What the division of shortQuotient leaves.
+    generic [R: Region]
+    function shortRest(a: &[Buffer[Nat64], R], count: Index, divisor: Nat64): Nat64 is
+        var left: Nat64 := 0;
+        var i: Index := count;
+        while i > 0 do
+            i := i - 1;
+            let x: Nat64 := nth(a, i);
+            let current: Nat64 := (left * base) + x;
+            left := current % divisor;
+        end while;
+        return left;
+    end;
+
+    -- One limb of the quotient of long division.  u holds what is still to
+    -- divide and v the divisor of count limbs, at least two, its top limb
+    -- at least half the base.  The limb is guessed from the two top limbs
+    -- of this place and corrected with the third; the guess times v is
+    -- taken from u, and in the rare case that it was one too large, v is
+    -- added back.
+    generic [R: Region, S: Region]
+    function quotientLimb(u: &![Buffer[Nat64], R], v: &[Buffer[Nat64], S], count: Index, place: Index): Nat64 is
+        let v_top: Nat64 := nth(v, count - 1);
+        let v_next: Nat64 := nth(v, count - 2);
+        let u_top: Nat64 := nth(&u, place + count);
+        let u_mid: Nat64 := nth(&u, (place + count) - 1);
+        let u_low: Nat64 := nth(&u, (place + count) - 2);
+        let front: Nat64 := (u_top * base) + u_mid;
+        var guess: Nat64 := front / v_top;
+        var left: Nat64 := front % v_top;
+        var testing: Bool := true;
+        while testing do
+            var high: Bool := guess >= base;
+            if not high then
+                high := (guess * v_next) > ((left * base) + u_low);
+            end if;
+            if high then
+                guess := guess - 1;
+                left := left + v_top;
+                if left >= base then
+                    testing := false;
+                end if;
+            else
+                testing := false;
+            end if;
+        end while;
+        var carry: Nat64 := 0;
+        var owed: Nat64 := 0;
+        var i: Index := 0;
+        while i < count do
+            let y: Nat64 := nth(v, i);
+            let part: Nat64 := (guess * y) + carry;
+            carry := part / base;
+            let taken: Nat64 := (part % base) + owed;
+            let have: Nat64 := nth(&u, place + i);
+            if have >= taken then
+                storeNth(&~u, place + i, have - taken);
+                owed := 0;
+            else
+                storeNth(&~u, place + i, (have + base) - taken);
+                owed := 1;
+            end if;
+            i := i + 1;
+        end while;
+        let needed: Nat64 := carry + owed;
+        let have_top: Nat64 := nth(&u, place + count);
+        if have_top >= needed then
+            storeNth(&~u, place + count, have_top - needed);
+            return guess;
+        end if;
+        storeNth(&~u, place + count, (have_top + base) - needed);
+        var over: Nat64 := 0;
+        var k: Index := 0;
+        while k < count do
+            let mine: Nat64 := nth(&u, place + k);
+            let theirs: Nat64 := nth(v, k);
+            let both: Nat64 := (mine + theirs) + over;
+            if both >= base then
+                storeNth(&~u, place + k, both - base);
+                over := 1;
+            else
+                storeNth(&~u, place + k, both);
+                over := 0;
+            end if;
+            k := k + 1;
+        end while;
+        let last: Nat64 := nth(&u, place + count) + over;
+        if last >= base then
+            storeNth(&~u, place + count, last - base);
+        else
+            storeNth(&~u, place + count, last);
+        end if;
+        return guess - 1;
+    end;
+
+    -- a divided by b, which has a limb.  Both are scaled first so that the
+    -- top limb of the divisor is at least half the base; that keeps the
+    -- guess of a limb within two of the truth.  What is left is scaled
+    -- back at the end.
+    generic [R: Region, S: Region]
+    function divideSizes(a: &[Buffer[Nat64], R], b: &[Buffer[Nat64], S]): Division is
+        let count_a: Index := bufferLength(a);
+        let count_b: Index := bufferLength(b);
+        if compareSizes(a, b) < 0 then
+            let nothing: Buffer[Nat64] := allocateEmpty();
+            return Division(quotient => nothing, rest => copied(a));
+        end if;
+        if count_b = 1 then
+            let divisor: Nat64 := nth(b, 0);
+            var single: Buffer[Nat64] := allocateEmpty();
+            insertBack(&!single, shortRest(a, count_a, divisor));
+            return Division(quotient => shortQuotient(a, count_a, divisor), rest => single);
+        end if;
+        let b_top: Nat64 := nth(b, count_b - 1);
+        let factor: Nat64 := base / (b_top + 1);
+        var u: Buffer[Nat64] := scaled(a, factor, true);
+        let v: Buffer[Nat64] := scaled(b, factor, false);
+        let zero: Nat64 := 0;
+        var quotient: Buffer[Nat64] := initialize((count_a - count_b) + 1, zero);
+        var place: Index := (count_a - count_b) + 1;
+        while place > 0 do
+            place := place - 1;
+            let limb: Nat64 := quotientLimb(&!u, &v, count_b, place);
+            storeNth(&!quotient, place, limb);
+        end while;
+        let rest: Buffer[Nat64] := shortQuotient(&u, count_b, factor);
+        destroyFreeBuffer(u);
+        destroyFreeBuffer(v);
+        return Division(quotient => quotient, rest => rest);
+    end;
+
+    ---
+    --- Making and ending
+    ---
+
+    function fromNat64(value: Nat64): BigInt is
+        var limbs: Buffer[Nat64] := allocateEmpty();
+        var left: Nat64 := value;
+        while left > 0 do
+            insertBack(&!limbs, left % base);
+            left := left / base;
+        end while;
+        return BigInt(negative => false, limbs => limbs);
+    end;
+
+    -- A value that is not below zero, as a Nat64.
+    function natOf(value: Int64): Nat64 is
+        case toNat64(value) of
+            when Some(value as wide: Nat64) do
+                return wide;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function fromInt64(value: Int64): BigInt is
+        if value >= 0 then
+            return fromNat64(natOf(value));
+        end if;
+        -- The size of the lowest Int64 is one above the largest, so one is
+        -- added before the sign is turned and after it again.
+        let near: Int64 := 0 - (value + 1);
+        let positive: BigInt := fromNat64(natOf(near) + 1);
+        let { negative: Bool, limbs: Buffer[Nat64] } := positive;
+        return BigInt(negative => true, limbs => limbs);
+    end;
+
+    -- The worth of a byte that is a decimal digit.
+    function digitOf(byte: Nat8): Nat64 is
+        case toNat64(byte - 48) of
+            when Some(value as wide: Nat64) do
+                return wide;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    generic [R: Region]
+    function parseDecimal(text: Span[Nat8, R]): Option[BigInt] is
+        let count: Index := spanLength(text);
+        var first: Index := 0;
+        var negative: Bool := false;
+        if count > 0 then
+            let sign: Nat8 := text[0];
+            if sign = 45 then
+                negative := true;
+                first := 1;
+            else if sign = 43 then
+                first := 1;
+            end if;
+        end if;
+        var well: Bool := count > first;
+        var i: Index := first;
+        while i < count do
+            let byte: Nat8 := text[i];
+            if (byte < 48) or (byte > 57) then
+                well := false;
+            end if;
+            i := i + 1;
+        end while;
+        if not well then
+            let none: Option[BigInt] := None();
+            return none;
+        end if;
+        -- The digits are taken from the end, nine to a limb.
+        var limbs: Buffer[Nat64] := allocateEmpty();
+        var after: Index := count;
+        while after > first do
+            var start: Index := first;
+            if (after - first) > limb_digits then
+                start := after - limb_digits;
+            end if;
+            var limb: Nat64 := 0;
+            var k: Index := start;
+            while k < after do
+                let digit: Nat8 := text[k];
+                limb := (limb * 10) + digitOf(digit);
+                k := k + 1;
+            end while;
+            insertBack(&!limbs, limb);
+            after := start;
+        end while;
+        return Some(value => made(negative, limbs));
+    end;
+
+    generic [R: Region]
+    function copyOf(value: &[BigInt, R]): BigInt is
+        return BigInt(negative => value->negative, limbs => copied(sizeOf(value)));
+    end;
+
+    function destroyBigInt(value: BigInt): Unit is
+        let { negative: Bool, limbs: Buffer[Nat64] } := value;
+        destroyFreeBuffer(limbs);
+        return nil;
+    end;
+
+    ---
+    --- Asking
+    ---
+
+    generic [R: Region]
+    function isZero(value: &[BigInt, R]): Bool is
+        return bufferLength(sizeOf(value)) = 0;
+    end;
+
+    generic [R: Region]
+    function isNegative(value: &[BigInt, R]): Bool is
+        return value->negative;
+    end;
+
+    generic [R: Region, S: Region]
+    function compare(left: &[BigInt, R], right: &[BigInt, S]): Int32 is
+        let left_negative: Bool := left->negative;
+        let right_negative: Bool := right->negative;
+        if left_negative and (not right_negative) then
+            return -1;
+        end if;
+        if right_negative and (not left_negative) then
+            return 1;
+        end if;
+        let sizes: Int32 := compareSizes(sizeOf(left), sizeOf(right));
+        if left_negative then
+            return 0 - sizes;
+        end if;
+        return sizes;
+    end;
+
+    ---
+    --- Arithmetic
+    ---
+
+    -- left plus right, right taken with the sign given for it.
+    generic [R: Region, S: Region]
+    function sumOf(left: &[BigInt, R], right: &[BigInt, S], right_negative: Bool): BigInt is
+        let left_negative: Bool := left->negative;
+        let a: &[Buffer[Nat64], R] := sizeOf(left);
+        let b: &[Buffer[Nat64], S] := sizeOf(right);
+        if (left_negative and right_negative) or ((not left_negative) and (not right_negative)) then
+            return made(left_negative, addSizes(a, b));
+        end if;
+        if compareSizes(a, b) >= 0 then
+            return made(left_negative, subtractSizes(a, b));
+        end if;
+        return made(right_negative, subtractSizes(b, a));
+    end;
+
+    generic [R: Region, S: Region]
+    function add(left: &[BigInt, R], right: &[BigInt, S]): BigInt is
+        return sumOf(left, right, right->negative);
+    end;
+
+    generic [R: Region, S: Region]
+    function subtract(left: &[BigInt, R], right: &[BigInt, S]): BigInt is
+        return sumOf(left, right, not right->negative);
+    end;
+
+    -- Whether exactly one of the two is below zero.
+    generic [R: Region, S: Region]
+    function signsDiffer(left: &[BigInt, R], right: &[BigInt, S]): Bool is
+        let left_negative: Bool := left->negative;
+        let right_negative: Bool := right->negative;
+        return (left_negative and (not right_negative)) or (right_negative and (not left_negative));
+    end;
+
+    generic [R: Region, S: Region]
+    function multiply(left: &[BigInt, R], right: &[BigInt, S]): BigInt is
+        return made(signsDiffer(left, right), multiplySizes(sizeOf(left), sizeOf(right)));
+    end;
+
+    generic [R: Region, S: Region]
+    function divide(left: &[BigInt, R], right: &[BigInt, S]): BigInt is
+        let division: Division := divideSizes(sizeOf(left), sizeOf(right));
+        let { quotient: Buffer[Nat64], rest: Buffer[Nat64] } := division;
+        destroyFreeBuffer(rest);
+        return made(signsDiffer(left, right), quotient);
+    end;
+
+    generic [R: Region, S: Region]
+    function remainder(left: &[BigInt, R], right: &[BigInt, S]): BigInt is
+        let division: Division := divideSizes(sizeOf(left), sizeOf(right));
+        let { quotient: Buffer[Nat64], rest: Buffer[Nat64] } := division;
+        destroyFreeBuffer(quotient);
+        return made(left->negative, rest);
+    end;
+
+    generic [R: Region]
+    function negate(value: &[BigInt, R]): BigInt is
+        return made(not value->negative, copied(sizeOf(value)));
+    end;
+
+    ---
+    --- Out of the type
+    ---
+
+    -- The decimal digits of a limb; all nine when padded, else from the
+    -- first that is not zero.
+    generic [R: Region]
+    function writeLimb(builder: &![StringBuilder, R], limb: Nat64, padded: Bool): Unit is
+        var divisor: Nat64 := 100000000;
+        var started: Bool := padded;
+        while divisor > 0 do
+            let digit: Nat64 := (limb / divisor) % 10;
+            if digit > 0 then
+                started := true;
+            end if;
+            if started then
+                case toNat8(digit + 48) of
+                    when Some(value as byte: Nat8) do
+                        writeByte(&~builder, byte);
+                    when None do
+                        skip;
+                end case;
+            end if;
+            divisor := divisor / 10;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function toDecimal(value: &[BigInt, R]): String is
+        var builder: StringBuilder := makeStringBuilder();
+        let limbs: &[Buffer[Nat64], R] := sizeOf(value);
+        let count: Index := bufferLength(limbs);
+        if count = 0 then
+            writeByte(&!builder, 48);
+            return finalize(builder);
+        end if;
+        if value->negative then
+            writeByte(&!builder, 45);
+        end if;
+        var i: Index := count;
+        while i > 0 do
+            i := i - 1;
+            let limb: Nat64 := nth(limbs, i);
+            writeLimb(&!builder, limb, (i + 1) < count);
+        end while;
+        return finalize(builder);
+    end;
+
+    -- The size as a Nat64, None when it is above the largest.
+    generic [R: Region]
+    function sizeAsNat(limbs: &[Buffer[Nat64], R]): Option[Nat64] is
+        var total: Nat64 := 0;
+        var i: Index := bufferLength(limbs);
+        while i > 0 do
+            i := i - 1;
+            let limb: Nat64 := nth(limbs, i);
+            if total > ((largest_nat - limb) / base) then
+                let none: Option[Nat64] := None();
+                return none;
+            end if;
+            total := (total * base) + limb;
+        end while;
+        return Some(value => total);
+    end;
+
+    generic [R: Region]
+    function asNat64(value: &[BigInt, R]): Option[Nat64] is
+        if value->negative then
+            let none: Option[Nat64] := None();
+            return none;
+        end if;
+        return sizeAsNat(sizeOf(value));
+    end;
+
+    generic [R: Region]
+    function asInt64(value: &[BigInt, R]): Option[Int64] is
+        let none: Option[Int64] := None();
+        case sizeAsNat(sizeOf(value)) of
+            when Some(value as size: Nat64) do
+                if not value->negative then
+                    return toInt64(size);
+                end if;
+                if size > (largest_int + 1) then
+                    return none;
+                end if;
+                if size = (largest_int + 1) then
+                    let lowest: Int64 := (0 - 9223372036854775807) - 1;
+                    return Some(value => lowest);
+                end if;
+                case toInt64(size) of
+                    when Some(value as narrow: Int64) do
+                        return Some(value => 0 - narrow);
+                    when None do
+                        return none;
+                end case;
+            when None do
+                return none;
+        end case;
+    end;
+end module body.

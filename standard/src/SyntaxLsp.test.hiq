@@ -1,0 +1,888 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Testing (
+    assertTrue
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    insertBack,
+    appendSpan,
+    removeLast,
+    wholeSpan
+);
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    asSpan
+);
+import Standard.Text (
+    equal,
+    countOf,
+    substring
+);
+import Standard.File (
+    FileDescriptor,
+    openWrite,
+    writeAll,
+    closeFile,
+    createDirectory,
+    removeDirectory,
+    removeFile
+);
+import Standard.Json (
+    Json,
+    JsonError,
+    readJson,
+    destroyJson,
+    stringAt,
+    integerAt,
+    countAt
+);
+import Standard.SyntaxLsp (
+    pathOfUri,
+    appendUri,
+    wordAt,
+    appendWholeRange,
+    offsetAt,
+    changedText,
+    documentSymbols,
+    rangeFormatting,
+    signatureHelp,
+    references,
+    referencesIn,
+    prepareRename,
+    renameRefusal,
+    renameIn,
+    reservedWords
+);
+import Standard.SyntaxLexer (
+    TokenList,
+    lexSource,
+    tokenCount,
+    tokenAt,
+    destroyTokens
+);
+import Standard.SyntaxToken (
+    Token,
+    tokenKind,
+    sameKind as sameTokenKind,
+    Identifier
+);
+
+module body Standard.SyntaxLsp.Test is
+    -- Writes a text into a file; false when it cannot be written.
+    function writeText(path: Span[Nat8, Static], text: Span[Nat8, Static]): Bool is
+        case openWrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let written: Bool := writeAll(&!file, text);
+                let closed: Bool := closeFile(file);
+                return written and closed;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether the path of a URI is the one expected.
+    function pathIs(uri: Span[Nat8, Static], expected: Span[Nat8, Static]): Bool is
+        let path: String := pathOfUri(uri);
+        let same: Bool := equal(asSpan(&path), expected);
+        destroyString(path);
+        return same;
+    end;
+
+    -- Whether the URI of a path, against the working directory given, is
+    -- the one expected.
+    function uriIs(path: Span[Nat8, Static], working: Span[Nat8, Static], expected: Span[Nat8, Static]): Bool is
+        var out: Buffer[Nat8] := allocateEmpty();
+        appendUri(path, working, &!out);
+        let same: Bool := equal(wholeSpan(&out), expected);
+        destroyFree(out);
+        return same;
+    end;
+
+    -- Whether the range of a whole text is the JSON expected.
+    function rangeIs(text: Span[Nat8, Static], expected: Span[Nat8, Static]): Bool is
+        var out: Buffer[Nat8] := allocateEmpty();
+        appendWholeRange(text, &!out);
+        let same: Bool := equal(wholeSpan(&out), expected);
+        destroyFree(out);
+        return same;
+    end;
+
+    function testPathOfUriUndoesPercents(): Unit is
+        assertTrue(pathIs("file:///a%20b/c.hiq", "/a b/c.hiq"), "space");
+        assertTrue(pathIs("file:///a%41", "/aA"), "percent at the end");
+        assertTrue(pathIs("file:///a%4", "/a%4"), "percent cut short");
+        assertTrue(pathIs("file:///a%2fb%2Fc", "/a/b/c"), "small and capital figures");
+        return nil;
+    end;
+
+    function testPathOfUriKeepsOtherText(): Unit is
+        assertTrue(pathIs("/plain/path", "/plain/path"), "a bare path");
+        assertTrue(pathIs("file://", "file://"), "the scheme alone");
+        assertTrue(pathIs("", ""), "empty");
+        return nil;
+    end;
+
+    function testAppendUriEscapes(): Unit is
+        assertTrue(uriIs("/a b", "/w", "file:///a%20b"), "space");
+        assertTrue(uriIs("/a-b_c.d~e/F9", "/w", "file:///a-b_c.d~e/F9"), "kept bytes");
+        assertTrue(uriIs("/x?y", "/w", "file:///x%3Fy"), "capital figures");
+        return nil;
+    end;
+
+    function testAppendUriMakesAbsolute(): Unit is
+        assertTrue(uriIs("x.hiq", "/w", "file:///w/x.hiq"), "relative");
+        assertTrue(uriIs("x.hiq", "/w/", "file:///w/x.hiq"), "directory ending in a slash");
+        return nil;
+    end;
+
+    function testWordAt(): Unit is
+        let text: Span[Nat8, Static] := "let ab_1 := c;\nfoo";
+        assertTrue(equal(wordAt(text, 0, 5), "ab_1"), "inside");
+        assertTrue(equal(wordAt(text, 0, 8), "ab_1"), "just after");
+        assertTrue(spanLength(wordAt(text, 0, 9)) = 0, "on a sign");
+        assertTrue(equal(wordAt(text, 1, 100), "foo"), "past the end of the line");
+        assertTrue(spanLength(wordAt(text, 5, 0)) = 0, "past the last line");
+        return nil;
+    end;
+
+    function testAppendWholeRange(): Unit is
+        assertTrue(rangeIs("a\nbc", "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":2}}"),
+            "two lines");
+        assertTrue(rangeIs("a\n", "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":0}}"),
+            "a final line feed");
+        assertTrue(rangeIs("", "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"),
+            "empty");
+        return nil;
+    end;
+
+    -- Whether a change of a range gives the text expected.
+    function changedIs(text: Span[Nat8, Static], start_line: Index, start_character: Index, end_line: Index,
+        end_character: Index, change: Span[Nat8, Static], expected: Span[Nat8, Static]): Bool is
+        let changed: String := changedText(text, start_line, start_character, end_line, end_character, change);
+        let same: Bool := equal(asSpan(&changed), expected);
+        destroyString(changed);
+        return same;
+    end;
+
+    function testOffsetAt(): Unit is
+        let text: Span[Nat8, Static] := "ab\ncd\n";
+        assertTrue(offsetAt(text, 0, 0) = 0, "the start");
+        assertTrue(offsetAt(text, 1, 1) = 4, "inside the second line");
+        assertTrue(offsetAt(text, 0, 9) = 2, "past the end of a line");
+        assertTrue(offsetAt(text, 2, 0) = 6, "the line after the last line feed");
+        assertTrue(offsetAt(text, 7, 3) = 6, "past the last line");
+        return nil;
+    end;
+
+    function testOffsetAtCountsUtf16(): Unit is
+        -- A u with two dots takes two bytes and one code unit, a sign
+        -- outside the basic plane four bytes and two code units.
+        let text: Span[Nat8, Static] := "\u{fc}x\u{1f600}y";
+        assertTrue(offsetAt(text, 0, 1) = 2, "after the two bytes");
+        assertTrue(offsetAt(text, 0, 2) = 3, "after the x");
+        assertTrue(offsetAt(text, 0, 4) = 7, "after the pair");
+        assertTrue(offsetAt(text, 0, 5) = 8, "the end");
+        return nil;
+    end;
+
+    -- Whether a word is read by the lexer as one token that is no name.
+    generic [R: Region]
+    function isReserved(word: Span[Nat8, R]): Bool is
+        let tokens: TokenList[R] := lexSource(word);
+        var reserved: Bool := false;
+        if tokenCount(&tokens) >= 1 then
+            let first: Token[R] := tokenAt(&tokens, 0);
+            reserved := not sameTokenKind(tokenKind(first), Identifier());
+        end if;
+        destroyTokens(tokens);
+        return reserved;
+    end;
+
+    function testReservedWords(): Unit is
+        let words: Span[Nat8, Static] := reservedWords();
+        var start: Index := 0;
+        var at: Index := 0;
+        var count: Index := 0;
+        while at < spanLength(words) do
+            if words[at] = 32 then
+                let word: Span[Nat8, Static] := substring(words, start, at);
+                assertTrue(isReserved(word), "a reserved word");
+                count := count + 1;
+                start := at + 1;
+            end if;
+            at := at + 1;
+        end while;
+        assertTrue(count = 49, "forty-nine words");
+        assertTrue(start = spanLength(words), "a blank after the last");
+        assertTrue(not isReserved("count"), "a name is no reserved word");
+        return nil;
+    end;
+
+    function testChangedText(): Unit is
+        assertTrue(changedIs("ab\ncd\n", 0, 1, 1, 1, "X", "aXd\n"), "across a line feed");
+        assertTrue(changedIs("ab\ncd\n", 1, 0, 1, 0, "new\n", "ab\nnew\ncd\n"), "put in, nothing taken");
+        assertTrue(changedIs("ab\ncd\n", 0, 0, 9, 0, "", ""), "the whole text taken out");
+        assertTrue(changedIs("ab", 0, 2, 0, 1, "c", "abc"), "an end before the start");
+        assertTrue(changedIs("", 0, 0, 0, 0, "x", "x"), "an empty text");
+        return nil;
+    end;
+
+    -- Whether the symbols of a module of a text are the JSON expected.
+    generic [R: Region, E: Region]
+    function symbolsAre(text: Span[Nat8, R], expected: Span[Nat8, E]): Bool is
+        let symbols: String := documentSymbols(text, false, "linux");
+        let same: Bool := equal(asSpan(&symbols), expected);
+        destroyString(symbols);
+        return same;
+    end;
+
+    function testDocumentSymbols(): Unit is
+        let source: Span[Nat8, Static] := "module body Shapes is\n    record Pair: Free is\n        left: Index;\n    end;\n\n    union Shape: Free is\n        case Dot;\n    end;\n\n    generic [R: Region]\n    function total(items: &[Index, R]): Index is\n        return 1;\n    end;\nend module body.\n";
+        let module_range: Span[Nat8, Static] := "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":14,\"character\":0}}";
+        let pair_range: Span[Nat8, Static] := "{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":3,\"character\":8}}";
+        let left_range: Span[Nat8, Static] := "{\"start\":{\"line\":2,\"character\":8},\"end\":{\"line\":2,\"character\":20}}";
+        let shape_range: Span[Nat8, Static] := "{\"start\":{\"line\":5,\"character\":4},\"end\":{\"line\":7,\"character\":8}}";
+        let dot_range: Span[Nat8, Static] := "{\"start\":{\"line\":6,\"character\":8},\"end\":{\"line\":6,\"character\":17}}";
+        let total_range: Span[Nat8, Static] := "{\"start\":{\"line\":9,\"character\":4},\"end\":{\"line\":12,\"character\":8}}";
+        var expected: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!expected, "[{\"name\":\"Shapes\",\"kind\":2,\"range\":");
+        appendSpan(&!expected, module_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":0,\"character\":12},\"end\":{\"line\":0,\"character\":18}},\"children\":[");
+        appendSpan(&!expected, "{\"name\":\"Pair\",\"kind\":23,\"range\":");
+        appendSpan(&!expected, pair_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":15}},\"children\":[");
+        appendSpan(&!expected, "{\"name\":\"left\",\"kind\":8,\"range\":");
+        appendSpan(&!expected, left_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":2,\"character\":8},\"end\":{\"line\":2,\"character\":12}}}]},");
+        appendSpan(&!expected, "{\"name\":\"Shape\",\"kind\":10,\"range\":");
+        appendSpan(&!expected, shape_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":5,\"character\":10},\"end\":{\"line\":5,\"character\":15}},\"children\":[");
+        appendSpan(&!expected, "{\"name\":\"Dot\",\"kind\":22,\"range\":");
+        appendSpan(&!expected, dot_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":6,\"character\":13},\"end\":{\"line\":6,\"character\":16}}}]},");
+        appendSpan(&!expected, "{\"name\":\"total\",\"kind\":12,\"range\":");
+        appendSpan(&!expected, total_range);
+        appendSpan(&!expected, ",\"selectionRange\":{\"start\":{\"line\":10,\"character\":13},\"end\":{\"line\":10,\"character\":18}}}]}]");
+        let same: Bool := symbolsAre(source, wholeSpan(&expected));
+        destroyFree(expected);
+        assertTrue(same, "the module, a record with a field, a union with a case and a generic function");
+        return nil;
+    end;
+
+    ---
+    --- The formatting of a range
+    ---
+
+    -- The text a document has after the one edit a request for the format
+    -- of a range answers, or the text as it stands when there is no edit.
+    -- The edit replaces the bytes its range names, lines and characters
+    -- counted from 0, by its new text.
+    generic [R: Region]
+    function formattedRange(text: Span[Nat8, R], start_line: Index, end_line: Index,
+        end_character: Index): String is
+        let answer: String := rangeFormatting(text, false, start_line, end_line, end_character);
+        case readJson(asSpan(&answer)) of
+            when Left(left: JsonError) do
+                destroyString(answer);
+                return fromSpan("the answer does not read");
+            when Right(right as document: Json) do
+                var changed: String := fromSpan(text);
+                var number: Buffer[Index] := allocateEmpty();
+                editsIn(&document, &!number);
+                if length(&number) > 0 then
+                    var start: Buffer[Index] := allocateEmpty();
+                    var stop: Buffer[Index] := allocateEmpty();
+                    var made: Buffer[Nat8] := allocateEmpty();
+                    placeIn(&document, "/0/range/start/line", "/0/range/start/character", &!start);
+                    placeIn(&document, "/0/range/end/line", "/0/range/end/character", &!stop);
+                    appendTextAt(&document, "/0/newText", &!made);
+                    destroyString(changed);
+                    changed := changedText(text, nth(&start, 0), nth(&start, 1), nth(&stop, 0), nth(&stop, 1),
+                        wholeSpan(&made));
+                    destroyFree(made);
+                    destroyFree(stop);
+                    destroyFree(start);
+                end if;
+                destroyFree(number);
+                destroyJson(document);
+                destroyString(answer);
+                return changed;
+        end case;
+    end;
+
+    -- Adds the number of edits of the answer.
+    generic [R: Region, S: Region]
+    function editsIn(document: &[Json, R], out: &![Buffer[Index], S]): Unit is
+        case countAt(document, "") of
+            when Some(value as total: Index) do
+                insertBack(&~out, total);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Adds the number a pointer leads to and the one at another pointer.
+    generic [R: Region, P: Region, Q: Region, S: Region]
+    function placeIn(document: &[Json, R], first: Span[Nat8, P], second: Span[Nat8, Q],
+        out: &![Buffer[Index], S]): Unit is
+        case integerAt(document, first) of
+            when Some(value as line: Int64) do
+                case toIndex(line) of
+                    when Some(value as at: Index) do
+                        insertBack(&~out, at);
+                    when None do
+                        insertBack(&~out, 0);
+                end case;
+            when None do
+                insertBack(&~out, 0);
+        end case;
+        case integerAt(document, second) of
+            when Some(value as character: Int64) do
+                case toIndex(character) of
+                    when Some(value as at: Index) do
+                        insertBack(&~out, at);
+                    when None do
+                        insertBack(&~out, 0);
+                end case;
+            when None do
+                insertBack(&~out, 0);
+        end case;
+        return nil;
+    end;
+
+    -- Appends the string a pointer leads to.
+    generic [R: Region, P: Region, S: Region]
+    function appendTextAt(document: &[Json, R], pointer: Span[Nat8, P], out: &![Buffer[Nat8], S]): Unit is
+        case stringAt(document, pointer) of
+            when Some(value as text: String) do
+                appendSpan(&~out, asSpan(&text));
+                destroyString(text);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Whether the format of a range of a text gives the text expected.
+    generic [R: Region, E: Region]
+    function rangeFormatsTo(text: Span[Nat8, R], start_line: Index, end_line: Index,
+        end_character: Index, expected: Span[Nat8, E]): Bool is
+        let changed: String := formattedRange(text, start_line, end_line, end_character);
+        let same: Bool := equal(asSpan(&changed), expected);
+        destroyString(changed);
+        return same;
+    end;
+
+    function testRangeFormattingOneFunction(): Unit is
+        let source: Span[Nat8, Static] := "module body Plain is\n  function count():Int32 is\n        return 1;\n      end;\n\n  function other():Int32 is\n        return 2;\n      end;\nend module body.\n";
+        let expected: Span[Nat8, Static] := "module body Plain is\n    function count(): Int32 is\n        return 1;\n    end;\n\n  function other():Int32 is\n        return 2;\n      end;\nend module body.\n";
+        assertTrue(rangeFormatsTo(source, 2, 2, 16, expected),
+            "a range inside the first function, and no line of the second");
+        return nil;
+    end;
+
+    function testRangeFormattingTwoFunctions(): Unit is
+        let source: Span[Nat8, Static] := "module body Plain is\n  function count():Int32 is\n        return 1;\n      end;\n\n  function other():Int32 is\n        return 2;\n      end;\nend module body.\n";
+        let expected: Span[Nat8, Static] := "module body Plain is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function other(): Int32 is\n        return 2;\n    end;\nend module body.\n";
+        assertTrue(rangeFormatsTo(source, 2, 6, 12, expected), "a range across the two functions formats both");
+        return nil;
+    end;
+
+    function testRangeFormattingBlankLine(): Unit is
+        let source: Span[Nat8, Static] := "module body Plain is\n  function count():Int32 is\n        return 1;\n      end;\n\n  function other():Int32 is\n        return 2;\n      end;\nend module body.\n";
+        assertTrue(rangeFormatsTo(source, 4, 4, 0, source), "a range on a blank line leaves the text as it is");
+        return nil;
+    end;
+
+    function testRangeFormattingDocstring(): Unit is
+        -- A docstring before a declaration belongs to the run that
+        -- declaration stands in, so the edit covers it and writes it
+        -- unchanged, and the declaration below it takes its form.
+        let source: Span[Nat8, Static] := "module body Plain is\n    \"\"\"\n    What count is.\n    \"\"\"\n  function count():Int32 is\n        return 1;\n      end;\nend module body.\n";
+        let expected: Span[Nat8, Static] := "module body Plain is\n    \"\"\"\n    What count is.\n    \"\"\"\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        assertTrue(rangeFormatsTo(source, 4, 6, 12, expected),
+            "a range on the line of the function writes the docstring above it as it stands");
+        assertTrue(rangeFormatsTo(source, 2, 2, 0, expected),
+            "a range on a line of the docstring writes the declaration below it");
+        return nil;
+    end;
+
+    function testRangeFormattingRefused(): Unit is
+        let source: Span[Nat8, Static] := "module body Broken is\n  function count(): Int32 is\n    return \"unterminated;\n  end;\nend module body.\n";
+        assertTrue(rangeFormatsTo(source, 1, 3, 0, source), "a document the formatter refuses gets no edit");
+        return nil;
+    end;
+
+    ---
+    --- Signature help
+    ---
+
+    -- Whether the signature help of a text at a place is the JSON expected.
+    generic [R: Region, E: Region]
+    function helpIs(text: Span[Nat8, R], line: Index, character: Index, expected: Span[Nat8, E]): Bool is
+        let answer: String := signatureHelp(text, false, "linux", line, character);
+        let same: Bool := equal(asSpan(&answer), expected);
+        destroyString(answer);
+        return same;
+    end;
+
+    -- Whether the label of the one signature of an answer holds a text, so
+    -- that a test need not spell out the offsets of its parameters.
+    generic [R: Region, L: Region]
+    function helpLabelHolds(text: Span[Nat8, R], line: Index, character: Index, part: Span[Nat8, L]): Bool is
+        let answer: String := signatureHelp(text, false, "linux", line, character);
+        var found: Bool := false;
+        case readJson(asSpan(&answer)) of
+            when Left(left: JsonError) do
+                found := false;
+            when Right(right as document: Json) do
+                var label: Buffer[Nat8] := allocateEmpty();
+                appendTextAt(&document, "/signatures/0/label", &!label);
+                found := holds(wholeSpan(&label), part);
+                destroyFree(label);
+                destroyJson(document);
+        end case;
+        destroyString(answer);
+        return found;
+    end;
+
+    -- Whether a part stands in a text.
+    generic [T: Region, P: Region]
+    function holds(text: Span[Nat8, T], part: Span[Nat8, P]): Bool is
+        if spanLength(part) > spanLength(text) then
+            return false;
+        end if;
+        var at: Index := 0;
+        while (at + spanLength(part)) <= spanLength(text) do
+            if equal(substring(text, at, at + spanLength(part)), part) then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    -- The active parameter of an answer, -1 when the answer is null or holds
+    -- none.
+    generic [R: Region]
+    function activeOf(text: Span[Nat8, R], line: Index, character: Index): Int64 is
+        let answer: String := signatureHelp(text, false, "linux", line, character);
+        var active: Int64 := 0 - 1;
+        case readJson(asSpan(&answer)) of
+            when Left(left: JsonError) do
+                active := 0 - 1;
+            when Right(right as document: Json) do
+                case integerAt(&document, "/activeParameter") of
+                    when Some(value as number: Int64) do
+                        active := number;
+                    when None do
+                        active := 0 - 1;
+                end case;
+                destroyJson(document);
+        end case;
+        destroyString(answer);
+        return active;
+    end;
+
+    function testSignatureHelpOfACall(): Unit is
+        let source: Span[Nat8, Static] := "module body Calls is\n    function pair(left: Int32, right: Int32): Int32 is\n        return left;\n    end;\n\n    function main(): ExitCode is\n        printLn(pair(1, 2));\n        return ExitSuccess();\n    end;\nend module body.\n";
+        assertTrue(helpLabelHolds(source, 6, 22, "function pair(left: Int32, right: Int32): Int32"),
+            "the label of the function the call means");
+        assertTrue(activeOf(source, 6, 22) = 0, "the first parameter before the comma");
+        assertTrue(activeOf(source, 6, 24) = 1, "the second parameter after the comma");
+        assertTrue(helpIs(source, 0, 0, "null"), "null outside a call");
+        return nil;
+    end;
+
+    function testSignatureHelpNestedCall(): Unit is
+        -- A call inside a call: the inner one answers, and the comma of the
+        -- outer call does not count.
+        let source: Span[Nat8, Static] := "module body Nested is\n    function inner(a: Int32, b: Int32): Int32 is\n        return a;\n    end;\n\n    function outer(a: Int32, b: Int32): Int32 is\n        return a;\n    end;\n\n    function main(): ExitCode is\n        printLn(outer(1, inner(2, 3)));\n        return ExitSuccess();\n    end;\nend module body.\n";
+        assertTrue(helpLabelHolds(source, 10, 31, "function inner(a: Int32, b: Int32): Int32"),
+            "the inner call answers");
+        assertTrue(activeOf(source, 10, 31) = 0, "the first parameter of the inner call");
+        assertTrue(activeOf(source, 10, 33) = 1, "the second parameter of the inner call after its comma");
+        assertTrue(helpLabelHolds(source, 10, 24, "function outer(a: Int32, b: Int32): Int32"),
+            "the outer call answers before the inner one begins");
+        assertTrue(activeOf(source, 10, 24) = 1, "the comma of the outer call counts there only");
+        return nil;
+    end;
+
+    function testSignatureHelpIgnoresCommaInString(): Unit is
+        -- A comma inside a string is no separator: the parameter after it is
+        -- still the first.
+        let source: Span[Nat8, Static] := "module body Quoted is\n    function show(text: Span[Nat8, Static], size: Index): Index is\n        return size;\n    end;\n\n    function main(): ExitCode is\n        printLn(show(\"a, b\", 2));\n        return ExitSuccess();\n    end;\nend module body.\n";
+        assertTrue(helpLabelHolds(source, 6, 25, "function show(text: Span[Nat8, Static], size: Index): Index"),
+            "the label of the function the call means");
+        assertTrue(activeOf(source, 6, 25) = 0, "the comma in the string is no separator");
+        assertTrue(activeOf(source, 6, 29) = 1, "the comma after the string separates");
+        return nil;
+    end;
+
+    function testSignatureHelpIgnoresParenthesisInDocstring(): Unit is
+        -- A docstring above a declaration holds a parenthesis and a comma;
+        -- neither is counted where the call below it stands.
+        let source: Span[Nat8, Static] := "module body Documented is\n    \"\"\"\n    What show is (see above, and below).\n    \"\"\"\n    function show(text: Span[Nat8, Static], size: Index): Index is\n        return size;\n    end;\n\n    function main(): ExitCode is\n        printLn(show(\"x\", 2));\n        return ExitSuccess();\n    end;\nend module body.\n";
+        assertTrue(helpLabelHolds(source, 9, 23, "function show(text: Span[Nat8, Static], size: Index): Index"),
+            "the label of the function the call means");
+        assertTrue(activeOf(source, 9, 23) = 0, "a parenthesis in a docstring opens no call");
+        assertTrue(activeOf(source, 9, 27) = 1, "the comma of the call separates");
+        return nil;
+    end;
+
+    function testSignatureHelpOfUnreadable(): Unit is
+        let source: Span[Nat8, Static] := "module body Broken is\n    function count(): Int32 is\n        return \"unterminated;\n    end;\nend module body.\n";
+        assertTrue(helpIs(source, 1, 20, "null"), "null for a text that does not read");
+        return nil;
+    end;
+
+    ---
+    --- References
+    ---
+
+    -- The locations of an answer to a request for references, as JSON.
+    generic [R: Region]
+    function referencesOf(text: Span[Nat8, R], line: Index, character: Index, include_declaration: Bool): String is
+        return references(text, false, "linux", line, character, include_declaration);
+    end;
+
+    -- Whether an answer holds exactly so many locations.
+    generic [R: Region]
+    function countIs(answer: Span[Nat8, R], expected: Index): Bool is
+        var same: Bool := false;
+        case readJson(answer) of
+            when Left(left: JsonError) do
+                same := false;
+            when Right(right as document: Json) do
+                case countAt(&document, "") of
+                    when Some(value as total: Index) do
+                        same := total = expected;
+                    when None do
+                        same := expected = 0;
+                end case;
+                destroyJson(document);
+        end case;
+        return same;
+    end;
+
+    -- Whether the first location of an answer begins on a line at a
+    -- character.
+    generic [R: Region]
+    function locationAt(answer: Span[Nat8, R], line: Int64, character: Int64): Bool is
+        return locationNumberAt(answer, 0 - 1, line, character);
+    end;
+
+    -- Whether the location of an answer at a place, or its first one for
+    -- a place below 0, begins on a line at a character.
+    generic [R: Region]
+    function locationNumberAt(answer: Span[Nat8, R], which: Int64, line: Int64, character: Int64): Bool is
+        var found: Bool := false;
+        case readJson(answer) of
+            when Left(left: JsonError) do
+                found := false;
+            when Right(right as document: Json) do
+                found := placeHolds(&document, which, line, character);
+                destroyJson(document);
+        end case;
+        return found;
+    end;
+
+    -- Whether the location at a place of an answer begins on a line at a
+    -- character; the first one for a place below 0.
+    generic [R: Region]
+    function placeHolds(document: &[Json, R], which: Int64, line: Int64, character: Int64): Bool is
+        var here: Int64 := 0 - 1;
+        var column: Int64 := 0 - 1;
+        if which < 0 then
+            here := numberAt(document, "/0/range/start/line");
+            column := numberAt(document, "/0/range/start/character");
+        else if which = 1 then
+            here := numberAt(document, "/1/range/start/line");
+            column := numberAt(document, "/1/range/start/character");
+        else
+            here := numberAt(document, "/2/range/start/line");
+            column := numberAt(document, "/2/range/start/character");
+        end if;
+        return (here = line) and (column = character);
+    end;
+
+    -- The number a pointer leads to, -1 when there is none.
+    generic [R: Region, P: Region]
+    function numberAt(document: &[Json, R], pointer: Span[Nat8, P]): Int64 is
+        var number: Int64 := 0 - 1;
+        case integerAt(document, pointer) of
+            when Some(value as found: Int64) do
+                number := found;
+            when None do
+                number := 0 - 1;
+        end case;
+        return number;
+    end;
+
+    -- Whether an answer holds no location.
+    generic [R: Region]
+    function emptyAnswer(answer: Span[Nat8, R]): Bool is
+        return equal(answer, "[]");
+    end;
+
+    function testReferencesOfAFunction(): Unit is
+        -- count stands on line 1, character 13, and is used on line 7.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function main(): ExitCode is\n        printLn(count());\n        return ExitSuccess();\n    end;\nend module body.\n";
+        let with_declaration: String := referencesOf(source, 1, 13, true);
+        assertTrue(countIs(asSpan(&with_declaration), 2), "the declaration and its use");
+        assertTrue(locationAt(asSpan(&with_declaration), 1, 13), "the declaration on its line");
+        assertTrue(locationNumberAt(asSpan(&with_declaration), 1, 6, 16), "the use on its line");
+        destroyString(with_declaration);
+        let without: String := referencesOf(source, 1, 13, false);
+        assertTrue(countIs(asSpan(&without), 1), "the use alone");
+        assertTrue(locationAt(asSpan(&without), 6, 16), "the use on its line");
+        destroyString(without);
+        return nil;
+    end;
+
+    function testReferencesOfAShadowedName(): Unit is
+        -- A local count of other is no use of the function count, and the
+        -- call of count in main still is one; from the local the answer is
+        -- its own declaration and its own use, and not the call.
+        let source: Span[Nat8, Static] := "module body Shadowed is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function main(): ExitCode is\n        printLn(count());\n        return ExitSuccess();\n    end;\n\n    function other(): Int32 is\n        let count: Int32 := 2;\n        printLn(count);\n        return 0;\n    end;\nend module body.\n";
+        let answer: String := referencesOf(source, 1, 13, true);
+        assertTrue(countIs(asSpan(&answer), 2), "the declaration and the call, not the local");
+        assertTrue(locationAt(asSpan(&answer), 1, 13), "the declaration of the function");
+        assertTrue(locationNumberAt(asSpan(&answer), 1, 6, 16), "the call in main");
+        destroyString(answer);
+        let local: String := referencesOf(source, 11, 12, true);
+        assertTrue(countIs(asSpan(&local), 2), "the local and its use alone");
+        assertTrue(locationAt(asSpan(&local), 11, 12), "the declaration of the local");
+        assertTrue(locationNumberAt(asSpan(&local), 1, 12, 16), "the use of the local");
+        destroyString(local);
+        return nil;
+    end;
+
+    function testReferencesOfAKeyword(): Unit is
+        let source: Span[Nat8, Static] := "module body Worded is\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        let answer: String := referencesOf(source, 2, 9, true);
+        assertTrue(emptyAnswer(asSpan(&answer)), "a word of the language answers no location");
+        destroyString(answer);
+        return nil;
+    end;
+
+    function testReferencesFromAUse(): Unit is
+        -- The place stands on the call of count in main and not on its
+        -- declaration: the answer is the declaration and the call with
+        -- the declaration asked for, and the call alone without it.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function main(): ExitCode is\n        printLn(count());\n        return ExitSuccess();\n    end;\nend module body.\n";
+        let with_declaration: String := referencesOf(source, 6, 16, true);
+        assertTrue(countIs(asSpan(&with_declaration), 2), "the declaration and the use from the use");
+        assertTrue(locationAt(asSpan(&with_declaration), 1, 13), "the declaration on its line");
+        assertTrue(locationNumberAt(asSpan(&with_declaration), 1, 6, 16), "the use on its line");
+        destroyString(with_declaration);
+        let without: String := referencesOf(source, 6, 16, false);
+        assertTrue(countIs(asSpan(&without), 1), "the use alone from the use");
+        assertTrue(locationAt(asSpan(&without), 6, 16), "the use on its line");
+        destroyString(without);
+        return nil;
+    end;
+
+    function testReferencesOfAUseOfALocal(): Unit is
+        -- The place stands on the print of the local count in other: the
+        -- answer is the local and its use, and the call of the function
+        -- count of the same spelling is not in it.
+        let source: Span[Nat8, Static] := "module body Shadowed is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function other(): Int32 is\n        let count: Int32 := 2;\n        printLn(count);\n        return 0;\n    end;\nend module body.\n";
+        let answer: String := referencesOf(source, 7, 16, true);
+        assertTrue(countIs(asSpan(&answer), 2), "the local and its use, and not the function");
+        assertTrue(locationAt(asSpan(&answer), 6, 12), "the declaration of the local");
+        assertTrue(locationNumberAt(asSpan(&answer), 1, 7, 16), "the use of the local");
+        destroyString(answer);
+        return nil;
+    end;
+
+    function testReferencesOfAField(): Unit is
+        -- A field of a record of the spelling of a function is no use of
+        -- that function, and a place on the field answers nothing.
+        let source: Span[Nat8, Static] := "module Field is\n    function count(): Int32;\n\n    record Box: Free is\n        count: Int32;\n    end;\nend module.\n";
+        let function_answer: String := references(source, true, "linux", 1, 13, true);
+        assertTrue(countIs(asSpan(&function_answer), 1), "the function alone, and not the field");
+        assertTrue(locationAt(asSpan(&function_answer), 1, 13), "the declaration of the function");
+        destroyString(function_answer);
+        let field_answer: String := references(source, true, "linux", 4, 8, true);
+        assertTrue(emptyAnswer(asSpan(&field_answer)), "a place on a field answers no location");
+        destroyString(field_answer);
+        return nil;
+    end;
+
+    function testReferencesOfANameImportedInTwoModules(): Unit is
+        -- helper is declared in Shared and imported under its own spelling
+        -- by First and Second: from the use in First the answer holds the
+        -- declaration and the uses of both modules, each under the name
+        -- the file it stands in gives it.
+        assertTrue(createDirectory("syntaxlsp-refs.dir"), "the test directory was made");
+        assertTrue(writeText("syntaxlsp-refs.dir/Shared.hih",
+            "module Shared is\n    function helper(): Int32;\nend module.\n"), "the interface of Shared was written");
+        assertTrue(writeText("syntaxlsp-refs.dir/Shared.hiq",
+            "module body Shared is\n    function helper(): Int32 is\n        return 1;\n    end;\nend module body.\n"),
+            "the body of Shared was written");
+        let first: Span[Nat8, Static] := "import Shared (helper);\n\nmodule body First is\n    function one(): Int32 is\n        return helper();\n    end;\nend module body.\n";
+        assertTrue(writeText("syntaxlsp-refs.dir/First.hiq", first), "the first module was written");
+        assertTrue(writeText("syntaxlsp-refs.dir/Second.hiq",
+            "import Shared (helper);\n\nmodule body Second is\n    function two(): Int32 is\n        return helper() + helper();\n    end;\nend module body.\n"),
+            "the second module was written");
+        var dirs: Buffer[String] := allocateEmpty();
+        insertBack(&!dirs, fromSpan("syntaxlsp-refs.dir"));
+        let answer: String := referencesIn(&dirs, "syntaxlsp-refs.dir/First.hiq", first, false, "linux", 4, 15, true);
+        assertTrue(countIs(asSpan(&answer), 6), "the declaration, the two imports and the three uses");
+        assertTrue(locationNumberAt(asSpan(&answer), 0, 0, 15), "the import of the first module");
+        assertTrue(locationNumberAt(asSpan(&answer), 1, 4, 15), "the use in the first module");
+        assertTrue(locationNumberAt(asSpan(&answer), 2, 0, 15), "the import of the second module");
+        assertTrue(countOf(asSpan(&answer), "First.hiq") = 2, "the import and the use of the first module");
+        assertTrue(countOf(asSpan(&answer), "Second.hiq") = 3, "the import and the two uses of the second module");
+        assertTrue(countOf(asSpan(&answer), "Shared.hih") = 1, "the declaration in the module it is written in");
+        destroyString(answer);
+        while length(&dirs) > 0 do
+            destroyString(removeLast(&!dirs));
+        end while;
+        destroyEmpty(dirs);
+        assertTrue(removeFile("syntaxlsp-refs.dir/Second.hiq"), "the second module was removed");
+        assertTrue(removeFile("syntaxlsp-refs.dir/First.hiq"), "the first module was removed");
+        assertTrue(removeFile("syntaxlsp-refs.dir/Shared.hiq"), "the body of Shared was removed");
+        assertTrue(removeFile("syntaxlsp-refs.dir/Shared.hih"), "the interface of Shared was removed");
+        assertTrue(removeDirectory("syntaxlsp-refs.dir"), "the test directory was removed");
+        return nil;
+    end;
+
+    function testReferencesOfAnUnreadableText(): Unit is
+        let source: Span[Nat8, Static] := "module body Broken is\n    function count(): Int32 is\n        return \"unterminated;\n    end;\nend module body.\n";
+        let answer: String := referencesOf(source, 1, 13, true);
+        assertTrue(emptyAnswer(asSpan(&answer)), "a text that does not read answers no location");
+        destroyString(answer);
+        return nil;
+    end;
+
+    function testDocumentSymbolsOfUnreadable(): Unit is
+        let source: Span[Nat8, Static] := "module body Broken is\n    function count(): Int32 is\n        return \"unterminated;\n    end;\nend module body.\n";
+        assertTrue(symbolsAre(source, "[]"), "an empty list and no error");
+        return nil;
+    end;
+
+    ---
+    --- Rename
+    ---
+
+    function testPrepareRenameOfAName(): Unit is
+        -- count stands on line 1, character 13: the range is its name.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let answer: String := prepareRename(&dirs, "Counted.hiq", source, false, "linux", 1, 13);
+        assertTrue(equal(asSpan(&answer),
+            "{\"start\":{\"line\":1,\"character\":13},\"end\":{\"line\":1,\"character\":18}}"),
+            "the range of the name under the place");
+        destroyString(answer);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+
+    function testPrepareRenameOfAKeyword(): Unit is
+        let source: Span[Nat8, Static] := "module body Worded is\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let answer: String := prepareRename(&dirs, "Worded.hiq", source, false, "linux", 2, 9);
+        assertTrue(equal(asSpan(&answer), "null"), "null on a word of the language");
+        destroyString(answer);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+
+    function testRenameOfAFunction(): Unit is
+        -- count stands on line 1, character 13, and is used on line 7: a
+        -- rename writes the new name over both.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function main(): ExitCode is\n        printLn(count());\n        return ExitSuccess();\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let answer: String := renameIn(&dirs, "Counted.hiq", source, false, "linux", 1, 13, "tally");
+        assertTrue(countOf(asSpan(&answer), "\"newText\":\"tally\"") = 2, "the declaration and the use get the name");
+        assertTrue(countOf(asSpan(&answer), "Counted.hiq") = 1, "one file in the edit");
+        destroyString(answer);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+
+    function testRenameRefusedForANameTakenInTheScope(): Unit is
+        -- tally is the name of another function of the module, so count
+        -- cannot take it.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\n\n    function tally(): Int32 is\n        return 2;\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let message: String := renameRefusal(&dirs, "Counted.hiq", source, false, "linux", 1, 13, "tally");
+        assertTrue(equal(asSpan(&message), "Counted.hiq: count -> tally, the name is taken"),
+            "the message of a name the scope already holds");
+        destroyString(message);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+
+    function testRenameRefusedForAFormOfTheKind(): Unit is
+        -- A function is camelCase: a name with a capital first breaks it.
+        let source: Span[Nat8, Static] := "module body Counted is\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let message: String := renameRefusal(&dirs, "Counted.hiq", source, false, "linux", 1, 13, "Tally");
+        assertTrue(equal(asSpan(&message), "Counted.hiq: count -> Tally, not a name"),
+            "the message of a name that breaks the case rule");
+        destroyString(message);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+
+    function testRenameAcrossTwoModules(): Unit is
+        -- helper is declared in Shared and imported by First: a rename from
+        -- the declaration writes the new name over the declaration and the
+        -- import and the use of First.
+        assertTrue(createDirectory("syntaxlsp-rename.dir"), "the test directory was made");
+        assertTrue(writeText("syntaxlsp-rename.dir/Shared.hih",
+            "module Shared is\n    function helper(): Int32;\nend module.\n"), "the interface of Shared was written");
+        assertTrue(writeText("syntaxlsp-rename.dir/Shared.hiq",
+            "module body Shared is\n    function helper(): Int32 is\n        return 1;\n    end;\nend module body.\n"),
+            "the body of Shared was written");
+        let first: Span[Nat8, Static] := "import Shared (helper);\n\nmodule body First is\n    function one(): Int32 is\n        return helper();\n    end;\nend module body.\n";
+        assertTrue(writeText("syntaxlsp-rename.dir/First.hiq", first), "the first module was written");
+        var dirs: Buffer[String] := allocateEmpty();
+        insertBack(&!dirs, fromSpan("syntaxlsp-rename.dir"));
+        let shared: Span[Nat8, Static] := "module Shared is\n    function helper(): Int32;\nend module.\n";
+        let answer: String := renameIn(&dirs, "syntaxlsp-rename.dir/Shared.hih", shared, true, "linux", 1, 13,
+            "assist");
+        assertTrue(countOf(asSpan(&answer), "\"newText\":\"assist\"") = 3,
+            "the declaration, the import and the use get the name");
+        assertTrue(countOf(asSpan(&answer), "Shared.hih") = 1, "the declaration in its interface");
+        assertTrue(countOf(asSpan(&answer), "First.hiq") = 1, "the first module in the edit");
+        destroyString(answer);
+        while length(&dirs) > 0 do
+            destroyString(removeLast(&!dirs));
+        end while;
+        destroyEmpty(dirs);
+        assertTrue(removeFile("syntaxlsp-rename.dir/First.hiq"), "the first module was removed");
+        assertTrue(removeFile("syntaxlsp-rename.dir/Shared.hiq"), "the body of Shared was removed");
+        assertTrue(removeFile("syntaxlsp-rename.dir/Shared.hih"), "the interface of Shared was removed");
+        assertTrue(removeDirectory("syntaxlsp-rename.dir"), "the test directory was removed");
+        return nil;
+    end;
+
+    function testRenameOfAWordOfTheLanguage(): Unit is
+        let source: Span[Nat8, Static] := "module body Worded is\n    function count(): Int32 is\n        return 1;\n    end;\nend module body.\n";
+        var dirs: Buffer[String] := allocateEmpty();
+        let answer: String := renameIn(&dirs, "Worded.hiq", source, false, "linux", 2, 9, "answer");
+        assertTrue(equal(asSpan(&answer), "{\"changes\":{}}"), "a word of the language gets no edit");
+        destroyString(answer);
+        destroyEmpty(dirs);
+        return nil;
+    end;
+end module body.

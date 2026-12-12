@@ -1,0 +1,1453 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    removeLast,
+    nth,
+    length
+);
+import Standard.JsonPretty (
+    appendJsonString,
+    prettyJson
+);
+import Standard.String (
+    String,
+    asSpan,
+    destroyString
+);
+
+module body Standard.SyntaxFault is
+    -- The text is a row of pieces, each a tag byte, its bytes and a zero.
+    constant tag_text: Nat8 := 116;
+    constant tag_code: Nat8 := 99;
+    constant tag_type: Nat8 := 121;
+    constant tag_break: Nat8 := 98;
+    constant tag_certain: Nat8 := 115;
+    constant tag_maybe: Nat8 := 109;
+    -- The place a suggestion replaces, after it: four numbers and colons.
+    constant tag_at: Nat8 := 97;
+
+    record Fault: Linear is
+        code: Index;
+        kind: Index;
+        named: Bool;
+        name: Buffer[Nat8];
+        placed: Bool;
+        saying: Bool;
+        file: Buffer[Nat8];
+        first_line: Index;
+        first_column: Index;
+        last_line: Index;
+        last_column: Index;
+        words: Buffer[Nat8];
+    end;
+
+    function kindGeneric(): Index is
+        return 0;
+    end;
+
+    function kindParse(): Index is
+        return 1;
+    end;
+
+    function kindCommandLine(): Index is
+        return 2;
+    end;
+
+    function kindType(): Index is
+        return 3;
+    end;
+
+    function kindLinearity(): Index is
+        return 4;
+    end;
+
+    function kindDeclaration(): Index is
+        return 5;
+    end;
+
+    function kindEntrypoint(): Index is
+        return 6;
+    end;
+
+    function kindInternal(): Index is
+        return 7;
+    end;
+
+    function kindHint(): Index is
+        return 8;
+    end;
+
+    function kindOfCode(code: Index): Index is
+        if code = 6058 then
+            return 1;
+        end if;
+        if (code >= 2201) and (code <= 2207) then
+            return 8;
+        end if;
+        let digit: Index := code / 1000;
+        if digit = 0 then
+            return 1;
+        else if digit = 1 then
+            return 2;
+        else if digit = 2 then
+            return 5;
+        else if digit = 3 then
+            return 3;
+        else if digit = 4 then
+            return 4;
+        else if digit = 5 then
+            return 6;
+        else if digit = 9 then
+            return 7;
+        end if;
+        return 0;
+    end;
+
+    function makeFault(code: Index): Fault is
+        return Fault(
+            code => code,
+            kind => kindOfCode(code),
+            named => false,
+            name => allocateEmpty(),
+            placed => false,
+            saying => true,
+            file => allocateEmpty(),
+            first_line => 0,
+            first_column => 0,
+            last_line => 0,
+            last_column => 0,
+            words => allocateEmpty()
+        );
+    end;
+
+    function destroyFault(fault: Fault): Unit is
+        let { code: Index, kind: Index, named: Bool, name: Buffer[Nat8], placed: Bool, saying: Bool, file: Buffer[Nat8],
+            first_line: Index, first_column: Index, last_line: Index, last_column: Index, words: Buffer[Nat8] } := fault;
+        destroyFree(name);
+        destroyFree(file);
+        destroyFree(words);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function faultCode(fault: &[Fault, R]): Index is
+        return fault->code;
+    end;
+
+    generic [R: Region]
+    function faultKind(fault: &[Fault, R]): Index is
+        return fault->kind;
+    end;
+
+    generic [R: Region]
+    function faultPlaced(fault: &[Fault, R]): Bool is
+        return fault->placed;
+    end;
+
+    generic [R: Region]
+    function faultFile(fault: &[Fault, R]): Span[Nat8, R] is
+        return wholeSpan(fileOf(fault));
+    end;
+
+    generic [R: Region]
+    function faultModuleName(fault: &[Fault, R]): Span[Nat8, R] is
+        return wholeSpan(nameOf(fault));
+    end;
+
+    generic [R: Region]
+    function faultPlace(fault: &[Fault, R], which: Index): Index is
+        if not fault->placed then
+            return 0;
+        end if;
+        if which = 0 then
+            return fault->first_line;
+        end if;
+        if which = 1 then
+            return fault->first_column;
+        end if;
+        if which = 2 then
+            return fault->last_line;
+        end if;
+        return fault->last_column;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendFaultCode(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Unit is
+        appendCode(fault->code, &~out);
+        return nil;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendFaultProse(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Unit is
+        let words: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        appendPieces(words, 0, spanLength(words), false, &~out);
+        return nil;
+    end;
+
+    -- The start of the first suggestion marked certain, or the length of
+    -- the words when there is none.
+    generic [W: Region]
+    function certainAt(words: Span[Nat8, W]): Index is
+        var i: Index := 0;
+        while i < spanLength(words) do
+            if words[i] = tag_certain then
+                return i;
+            end if;
+            i := pieceEnd(words, i) + 1;
+        end while;
+        return spanLength(words);
+    end;
+
+    generic [R: Region, O: Region]
+    function appendMachineFix(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Bool is
+        let words: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        let at: Index := certainAt(words);
+        if at >= spanLength(words) then
+            return false;
+        end if;
+        let stop: Index := pieceEnd(words, at);
+        appendSpan(&~out, spanPart(words, at + 1, stop - at - 1));
+        return true;
+    end;
+
+    generic [R: Region]
+    function machineFixPlace(fault: &[Fault, R], which: Index): Index is
+        let words: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        let at: Index := certainAt(words);
+        if at >= spanLength(words) then
+            return 0;
+        end if;
+        let next: Index := pieceEnd(words, at) + 1;
+        if (next < spanLength(words)) and (words[next] = tag_at) then
+            let stop: Index := pieceEnd(words, next);
+            return atField(spanPart(words, next + 1, stop - next - 1), which);
+        end if;
+        return faultPlace(fault, which);
+    end;
+
+    generic [R: Region]
+    function setKind(fault: &![Fault, R], kind: Index): Unit is
+        fault->kind := kind;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function nameMut(fault: &![Fault, R]): &![Buffer[Nat8], R] is
+        return &!(fault->name);
+    end;
+
+    generic [R: Region]
+    function fileMut(fault: &![Fault, R]): &![Buffer[Nat8], R] is
+        return &!(fault->file);
+    end;
+
+    generic [R: Region]
+    function wordsMut(fault: &![Fault, R]): &![Buffer[Nat8], R] is
+        return &!(fault->words);
+    end;
+
+    generic [R: Region]
+    function nameOf(fault: &[Fault, R]): &[Buffer[Nat8], R] is
+        return &(fault->name);
+    end;
+
+    generic [R: Region]
+    function fileOf(fault: &[Fault, R]): &[Buffer[Nat8], R] is
+        return &(fault->file);
+    end;
+
+    generic [R: Region]
+    function wordsOf(fault: &[Fault, R]): &[Buffer[Nat8], R] is
+        return &(fault->words);
+    end;
+
+    generic [R: Region, N: Region]
+    function setModule(fault: &![Fault, R], name: Span[Nat8, N]): Unit is
+        fault->named := true;
+        let held: &![Buffer[Nat8], R] := nameMut(fault);
+        appendSpan(held, name);
+        return nil;
+    end;
+
+    generic [R: Region, F: Region]
+    function setPlace(fault: &![Fault, R], file: Span[Nat8, F], first_line: Index, first_column: Index,
+        last_line: Index, last_column: Index): Unit is
+        fault->placed := true;
+        fault->first_line := first_line;
+        fault->first_column := first_column;
+        fault->last_line := last_line;
+        fault->last_column := last_column;
+        let held: &![Buffer[Nat8], R] := fileMut(fault);
+        appendSpan(held, file);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function textLength(fault: &[Fault, R]): Index is
+        return length(wordsOf(fault));
+    end;
+
+    generic [R: Region]
+    function clearText(fault: &![Fault, R]): Unit is
+        fault->saying := true;
+        emptyWords(&~fault);
+        return nil;
+    end;
+
+    -- Takes every byte out of the words of a fault.
+    generic [R: Region]
+    function emptyWords(fault: &![Fault, R]): Unit is
+        let words: &![Buffer[Nat8], R] := wordsMut(fault);
+        while length(&~words) > 0 do
+            ignore(removeLast(&~words));
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function isSaying(fault: &[Fault, R]): Bool is
+        return fault->saying;
+    end;
+
+    generic [R: Region]
+    function setSaying(fault: &![Fault, R], saying: Bool): Unit is
+        fault->saying := saying;
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function sayPiece(fault: &![Fault, R], tag: Nat8, text: Span[Nat8, T]): Unit is
+        if not fault->saying then
+            return nil;
+        end if;
+        let words: &![Buffer[Nat8], R] := wordsMut(fault);
+        insertBack(&~words, tag);
+        appendSpan(&~words, text);
+        insertBack(words, 0);
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function sayText(fault: &![Fault, R], text: Span[Nat8, T]): Unit is
+        sayPiece(&~fault, tag_text, text);
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function sayCode(fault: &![Fault, R], text: Span[Nat8, T]): Unit is
+        sayPiece(&~fault, tag_code, text);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function sayNumber(fault: &![Fault, R], value: Index): Unit is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendNumber(value, &!text);
+        sayPiece(&~fault, tag_code, wholeSpan(&text));
+        destroyFree(text);
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function sayType(fault: &![Fault, R], text: Span[Nat8, T]): Unit is
+        sayPiece(&~fault, tag_type, text);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function sayBreak(fault: &![Fault, R]): Unit is
+        sayPiece(&~fault, tag_break, "");
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function saySuggestion(fault: &![Fault, R], replacement: Span[Nat8, T], certain: Bool): Unit is
+        if certain then
+            sayPiece(&~fault, tag_certain, replacement);
+        else
+            sayPiece(&~fault, tag_maybe, replacement);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function saySuggestionAt(fault: &![Fault, R], replacement: Span[Nat8, T], certain: Bool, first_line: Index,
+        first_column: Index, last_line: Index, last_column: Index): Unit is
+        saySuggestion(&~fault, replacement, certain);
+        var at: Buffer[Nat8] := allocateEmpty();
+        appendNumber(first_line, &!at);
+        insertBack(&!at, ':');
+        appendNumber(first_column, &!at);
+        insertBack(&!at, ':');
+        appendNumber(last_line, &!at);
+        insertBack(&!at, ':');
+        appendNumber(last_column, &!at);
+        sayPiece(&~fault, tag_at, wholeSpan(&at));
+        destroyFree(at);
+        return nil;
+    end;
+
+    -- The number at a place of the content of a place piece, counted from
+    -- 0 among the numbers its colons part.
+    generic [W: Region]
+    function atField(content: Span[Nat8, W], nth: Index): Index is
+        var field: Index := 0;
+        var value: Index := 0;
+        var i: Index := 0;
+        while i < spanLength(content) do
+            let byte: Nat8 := content[i];
+            if byte = ':' then
+                if field = nth then
+                    return value;
+                end if;
+                field := field + 1;
+                value := 0;
+            else if field = nth then
+                value := (value * 10) + digitValue(byte);
+            end if;
+            i := i + 1;
+        end while;
+        return value;
+    end;
+
+    -- The end of the piece that starts at i: the place of its zero.
+    generic [W: Region]
+    function pieceEnd(words: Span[Nat8, W], i: Index): Index is
+        var j: Index := i + 1;
+        while (j < spanLength(words)) and (words[j] /= 0) do
+            j := j + 1;
+        end while;
+        return j;
+    end;
+
+    -- The place of the first break at or after start_at, or the end.
+    generic [W: Region]
+    function breakAt(words: Span[Nat8, W], start_at: Index): Index is
+        var i: Index := start_at;
+        while i < spanLength(words) do
+            if words[i] = tag_break then
+                return i;
+            end if;
+            i := pieceEnd(words, i) + 1;
+        end while;
+        return spanLength(words);
+    end;
+
+    -- The pieces from one place to another as plain text; suggestions
+    -- only when with_suggestions is true.
+    generic [W: Region, O: Region]
+    function appendPieces(words: Span[Nat8, W], start_at: Index, end_at: Index, with_suggestions: Bool,
+        out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := start_at;
+        while i < end_at do
+            let tag: Nat8 := words[i];
+            let stop: Index := pieceEnd(words, i);
+            let content: Span[Nat8, W] := spanPart(words, i + 1, stop - i - 1);
+            if tag = tag_text then
+                appendSpan(&~out, content);
+            else if (tag = tag_code) or (tag = tag_type) then
+                insertBack(&~out, '`');
+                appendSpan(&~out, content);
+                insertBack(&~out, '`');
+            else if tag = tag_break then
+                appendSpan(&~out, "\n\n");
+            else if tag = tag_at then
+                skip;
+            else if with_suggestions then
+                appendSpan(&~out, "\n\nSuggested fix: `");
+                appendSpan(&~out, content);
+                insertBack(&~out, '`');
+            end if;
+            i := stop + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The text of an error that the compiler always words the same way.
+    generic [R: Region]
+    function sayFixed(fault: &![Fault, R], code: Index): Bool is
+        if code = 3 then
+            sayText(&~fault, "End of file in string literal.");
+        else if code = 4 then
+            sayText(&~fault, "End of file in triple string literal.");
+        else if code = 5 then
+            sayText(&~fault, "Error during parse.");
+        else if code = 6 then
+            sayText(&~fault, "Function pointer type specifier must have at least one argument.");
+        else if code = 10 then
+            sayText(&~fault, "An index stands after a name, not after a call. Bind the result of the call to a name first, ");
+            sayCode(&~fault, "let text: Span[Nat8, R] := asSpan(&s);");
+            sayText(&~fault, ", and index the name, ");
+            sayCode(&~fault, "text[i]");
+            sayText(&~fault, ".");
+        else if code = 12 then
+            sayText(&~fault, "A field stands after a name, not after a call. Bind the result of the call to a name first, ");
+            sayCode(&~fault, "let node: Node := nodeAt();");
+            sayText(&~fault, ", and take the field of the name, ");
+            sayCode(&~fault, "node.kind");
+            sayText(&~fault, ".");
+        else if code = 3031 then
+            sayText(&~fault, "Arguments to ");
+            sayText(&~fault, "record");
+            sayText(&~fault, " constructor have the wrong names.");
+        else if code = 6047 then
+            sayText(&~fault, "Multiple type parameters have the same name.");
+        else if code = 1003 then
+            sayCode(&~fault, "--entrypoint");
+            sayText(&~fault, " argument not provided.");
+        else if code = 1004 then
+            sayText(&~fault, "The ");
+            sayCode(&~fault, "compile");
+            sayText(&~fault, " command must specify at least one module.");
+        else if code = 1005 then
+            sayCode(&~fault, "--output");
+            sayText(&~fault, " argument not provided.");
+        else if code = 1006 then
+            sayCode(&~fault, "--no-entrypoint");
+            sayText(&~fault, " requires ");
+            sayCode(&~fault, "--target-type=c");
+            sayText(&~fault, ", ");
+            sayCode(&~fault, "static");
+            sayText(&~fault, ", ");
+            sayCode(&~fault, "shared");
+            sayText(&~fault, " or ");
+            sayCode(&~fault, "wasm");
+            sayText(&~fault, ", because otherwise the compiler will try to build an executable, and will fail because there is no entrypoint function.");
+        else if code = 1010 then
+            sayText(&~fault, "Argument list must have at least one element in it, the path to the binary. Was the compiler invoked through a system call?");
+        else if code = 1018 then
+            sayCode(&~fault, "hilde query");
+            sayText(&~fault, " needs ");
+            sayCode(&~fault, "--module=Name");
+            sayText(&~fault, ": the module to describe.");
+        else if code = 1019 then
+            sayCode(&~fault, "hilde test");
+            sayText(&~fault, " names no path: give the directories to search for test files, or test files by name.");
+        else if code = 1040 then
+            sayText(&~fault, "No runtime for WebAssembly was found to run the tests.");
+            sayBreak(&~fault);
+            sayText(&~fault, "hilde runs a module for wasm32-wasi with wasmtime, given as ");
+            sayCode(&~fault, "HILDE_WASMTIME");
+            sayText(&~fault, " or on the path.");
+        else if code = 2014 then
+            sayText(&~fault, "The name in a ");
+            sayCode(&~fault, "pragma Foreign_Library");
+            sayText(&~fault, " must not be empty.");
+            sayBreak(&~fault);
+            sayText(&~fault, "It is a library name, the ");
+            sayCode(&~fault, "z");
+            sayText(&~fault, " of ");
+            sayCode(&~fault, "-lz");
+            sayText(&~fault, ", not a linker switch.");
+        else if code = 2028 then
+            sayText(&~fault, "Cannot import from the ");
+            sayCode(&~fault, "Hilde.Memory");
+            sayText(&~fault, " module in a safe module.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Consider using a safe wrapper or adding ");
+            sayCode(&~fault, "pragma Unsafe_Module;");
+        else if code = 2032 then
+            sayText(&~fault, "Generic instances can only use each type parameter once in the argument.");
+        else if code = 2033 then
+            sayText(&~fault, "The number of type parameters in the instance declaration must be the same as the number of type variables applied to the argument.");
+        else if code = 2034 then
+            sayText(&~fault, "Typeclass arguments cannot be lone type parameters.");
+        else if code = 2038 then
+            sayCode(&~fault, "@embed");
+            sayText(&~fault, " pastes C straight into the generated program, and the compiler does not check that C. It is allowed only in a module that says so: write ");
+            sayCode(&~fault, "pragma Unsafe_Module;");
+            sayText(&~fault, " above ");
+            sayCode(&~fault, "module body");
+            sayText(&~fault, ", or move the ");
+            sayCode(&~fault, "@embed");
+            sayText(&~fault, " into a module that already has the pragma.");
+        else if code = 2039 then
+            sayText(&~fault, "Can't declare a foreign function in a safe module.");
+        else if code = 2040 then
+            sayText(&~fault, "Foreign functions can't have type parameters.");
+        else if code = 2041 then
+            sayText(&~fault, "Only import and export pragmas are allowed inside functions.");
+        else if code = 2049 then
+            sayText(&~fault, "Invalid ");
+            sayCode(&~fault, "pragma Foreign_Library");
+            sayText(&~fault, ".");
+            sayBreak(&~fault);
+            sayText(&~fault, "It takes the argument ");
+            sayCode(&~fault, "Name");
+            sayText(&~fault, ", and after it, for a library linked on one system only, ");
+            sayCode(&~fault, "System");
+            sayText(&~fault, ": ");
+            sayCode(&~fault, "pragma Foreign_Library(Name => \"crypt\", System => \"Linux\");");
+        else if code = 2059 then
+            sayText(&~fault, "A foreign function can't return ");
+            sayCode(&~fault, "Bool");
+            sayText(&~fault, ". C gives a truth value as an int, and a Bool would keep only its lowest byte, so 256 would be false.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Import the C result as ");
+            sayCode(&~fault, "Int32");
+            sayText(&~fault, " and compare it with ");
+            sayCode(&~fault, "/= 0");
+            sayText(&~fault, ".");
+        else if code = 2060 then
+            sayText(&~fault, "A return stands in a function that returns ");
+            sayCode(&~fault, "Never");
+            sayText(&~fault, ".");
+            sayBreak(&~fault);
+            sayText(&~fault, "A function that returns Never does not come back: it ends in a call of a function that returns Never, in a raise or in a loop that never ends.");
+        else if code = 2074 then
+            sayCode(&~fault, "pragma Thread_Bound");
+            sayText(&~fault, " stands right before the declaration of a type: a record, a union or a type of an interface.");
+            sayBreak(&~fault);
+            sayText(&~fault, "It marks the type, and every type that holds it, as one whose values must stay on the thread that made them.");
+        else if code = 3002 then
+            sayText(&~fault, "The argument of a task holds a reference or a span.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A task can outlive the borrow the reference comes from, so what is handed to ");
+            sayCode(&~fault, "Standard.Task.spawn");
+            sayText(&~fault, " must own everything it points at.  Move the value in, or copy what the task needs.");
+        else if code = 3022 then
+            sayText(&~fault, "Non-exhaustive case statement.");
+        else if code = 3023 then
+            sayText(&~fault, "Union must be public or from the same module to be used in a case statement.");
+        else if code = 3028 then
+            sayText(&~fault, "Write references can only be casted to a read reference.");
+        else if code = 3040 then
+            sayText(&~fault, "The ");
+            sayCode(&~fault, "?");
+            sayText(&~fault, " operator may only stand as the whole right-hand side of a ");
+            sayCode(&~fault, "let");
+            sayText(&~fault, " binding or as a whole statement. It is an early return out of the enclosing function, and it is written where that return is visible on its own line rather than buried inside a larger expression.");
+        else if code = 3041 then
+            sayText(&~fault, "The expression is not a valid constant expression.");
+        else if code = 3043 then
+            sayText(&~fault, "You can't call a function pointer with a named argument list, because function pointers don't preserve parameter names, so we wouldn't know how to assign arguments to parameters.");
+        else if code = 3066 then
+            sayText(&~fault, "The argument of a task in a lending scope holds a reference of another region.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A task started with ");
+            sayCode(&~fault, "Standard.Task.spawnLending");
+            sayText(&~fault, " may be lent only what the scope's own borrow lends -- the region the scope was opened for -- because only that borrow is sure to outlive the task.");
+        else if code = 3067 then
+            sayText(&~fault, "The argument of a task in a lending scope holds a write reference or a mutable span.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Tasks of a lending scope may only read what they are lent; two tasks holding the same thing to write would each see the other's half-done change.");
+        else if code = 3068 then
+            sayText(&~fault, "The argument of a task in a lending scope is of a type variable's type.");
+            sayBreak(&~fault);
+            sayText(&~fault, "What a type variable stands for is not known where ");
+            sayCode(&~fault, "Standard.Task.spawnLending");
+            sayText(&~fault, " is called, so it cannot be checked for references of another region.  Call it where the argument's type is written out.");
+        else if code = 3069 then
+            sayText(&~fault, "The argument of a task holds a lending scope.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A task that held the scope could keep it open after the borrow it lends from has ended.  Close the scope where it was opened.");
+        else if code = 3070 then
+            sayText(&~fault, "The argument of a task holds a lending scope.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A task that held the scope could keep it open after the borrow it lends from has ended.  Close the scope where it was opened.");
+        else if code = 3081 then
+            sayText(&~fault, "A string literal cannot be a pattern.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Only integer and Bool literals are patterns; bind the value to a variable and compare it in the body.");
+        else if code = 3097 then
+            sayText(&~fault, "This condition makes a reference to write through, with ");
+            sayCode(&~fault, "&!");
+            sayText(&~fault, ", ");
+            sayCode(&~fault, "&~");
+            sayText(&~fault, " or a writable span.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A condition only reads: take a read reference with & instead.");
+        else if code = 3110 then
+            sayText(&~fault, "A call that does not come back stands where its value would be passed on.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Its result is Never; call it as a statement of its own.");
+        else if code = 5001 then
+            sayText(&~fault, "The entrypoint function should take a single parameter with type ");
+            sayCode(&~fault, "RootCapability");
+            sayText(&~fault, ", or none at all, but it has several.");
+        else if code = 5003 then
+            sayText(&~fault, "The entrypoint must be a function.");
+        else if code = 5004 then
+            sayText(&~fault, "The entrypoint function cannot be generic.");
+        else if code = 5005 then
+            sayText(&~fault, "The entrypoint function is not public.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Consider declaring it in the module interface.");
+        else if code = 5008 then
+            sayText(&~fault, "The entrypoint function has a requires.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A violated requires names the call that broke it, and the entrypoint is called by the system, not by a call in the programme.  Check the condition at the start of the function's body instead.");
+        else if code = 6032 then
+            sayText(&~fault, "Orphan rule broken: typeclass and type are both foreign.");
+        else if code = 6041 then
+            sayText(&~fault, "Cannot assign a value to a function parameter.");
+        else if code = 6013 then
+            sayText(&~fault, "Borrow expressions not allowed in this context.");
+        else if code = 6018 then
+            sayText(&~fault, "Bad whitespace escape sequence");
+        else if code = 6058 then
+            sayText(&~fault, "A ");
+            sayCode(&~fault, "\\u{...}");
+            sayText(&~fault, " escape takes one to six hexadecimal digits of a code point up to ");
+            sayCode(&~fault, "10FFFF");
+            sayText(&~fault, ", and no surrogate (");
+            sayCode(&~fault, "D800");
+            sayText(&~fault, " to ");
+            sayCode(&~fault, "DFFF");
+            sayText(&~fault, ").");
+        else
+            return false;
+        end if;
+        return true;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendText(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Unit is
+        let words: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        appendPieces(words, 0, spanLength(words), true, &~out);
+        return nil;
+    end;
+
+    generic [R: Region, T: Region]
+    function appendRaw(fault: &![Fault, R], raw: Span[Nat8, T]): Unit is
+        let words: &![Buffer[Nat8], R] := wordsMut(fault);
+        appendSpan(words, raw);
+        return nil;
+    end;
+
+    generic [S: Region, T: Region]
+    function copyText(source: &[Fault, S], target: &![Fault, T]): Unit is
+        if not target->saying then
+            return nil;
+        end if;
+        appendRaw(&~target, wholeSpan(wordsOf(source)));
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendFlag(flag: Bool, out: &![Buffer[Nat8], O]): Unit is
+        if flag then
+            insertBack(&~out, '1');
+        else
+            insertBack(&~out, '0');
+        end if;
+        insertBack(&~out, ' ');
+        return nil;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendEncoded(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Unit is
+        appendNumber(fault->code, &~out);
+        insertBack(&~out, ' ');
+        appendNumber(fault->kind, &~out);
+        insertBack(&~out, ' ');
+        appendFlag(fault->named, &~out);
+        appendFlag(fault->placed, &~out);
+        appendNumber(fault->first_line, &~out);
+        insertBack(&~out, ' ');
+        appendNumber(fault->first_column, &~out);
+        insertBack(&~out, ' ');
+        appendNumber(fault->last_line, &~out);
+        insertBack(&~out, ' ');
+        appendNumber(fault->last_column, &~out);
+        insertBack(&~out, '\n');
+        appendSpan(&~out, wholeSpan(nameOf(fault)));
+        insertBack(&~out, 0);
+        appendSpan(&~out, wholeSpan(fileOf(fault)));
+        insertBack(&~out, 0);
+        appendSpan(&~out, wholeSpan(wordsOf(fault)));
+        return nil;
+    end;
+
+    function digitValue(byte: Nat8): Index is
+        var digit: Index := 0;
+        case toIndex(byte - 48) of
+            when Some(value as found: Index) do
+                digit := found;
+            when None do
+                skip;
+        end case;
+        return digit;
+    end;
+
+    -- The number that stands at a place of a text, and the place after
+    -- it and the blank that ends it, appended to into in this order.
+    generic [T: Region, B: Region]
+    function readNumber(text: Span[Nat8, T], at: Index, into: &![Buffer[Index], B]): Unit is
+        var value: Index := 0;
+        var i: Index := at;
+        while (i < spanLength(text)) and (text[i] >= '0') and (text[i] <= '9') and (value < 100000000) do
+            value := (value * 10) + digitValue(text[i]);
+            i := i + 1;
+        end while;
+        insertBack(&~into, value);
+        insertBack(&~into, i + 1);
+        return nil;
+    end;
+
+    -- The place of the next zero at or after a place, or the end.
+    generic [T: Region]
+    function zeroAt(text: Span[Nat8, T], at: Index): Index is
+        var i: Index := at;
+        while (i < spanLength(text)) and (text[i] /= 0) do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    generic [T: Region]
+    function decodeFault(text: Span[Nat8, T]): Fault is
+        var numbers: Buffer[Index] := allocateEmpty();
+        var at: Index := 0;
+        var k: Index := 0;
+        while k < 8 do
+            readNumber(text, at, &!numbers);
+            at := nth(&numbers, (2 * k) + 1);
+            k := k + 1;
+        end while;
+        var code: Index := nth(&numbers, 0);
+        if code > 9999 then
+            code := 9999;
+        end if;
+        var fault: Fault := makeFault(code);
+        if nth(&numbers, 2) <= 8 then
+            setKind(&!fault, nth(&numbers, 2));
+        end if;
+        if at > spanLength(text) then
+            at := spanLength(text);
+        end if;
+        let name_end: Index := zeroAt(text, at);
+        var file_start: Index := name_end;
+        if file_start < spanLength(text) then
+            file_start := file_start + 1;
+        end if;
+        let file_end: Index := zeroAt(text, file_start);
+        if (nth(&numbers, 4) = 1) and (name_end > at) then
+            setModule(&!fault, spanPart(text, at, name_end - at));
+        end if;
+        let first_line: Index := nth(&numbers, 8);
+        let last_line: Index := nth(&numbers, 12);
+        if (nth(&numbers, 6) = 1) and (first_line > 0) and (last_line >= first_line) then
+            setPlace(&!fault, spanPart(text, file_start, file_end - file_start), first_line, nth(&numbers, 10), last_line,
+                nth(&numbers, 14));
+        end if;
+        if file_end < spanLength(text) then
+            appendRaw(&!fault, spanPart(text, file_end + 1, spanLength(text) - file_end - 1));
+        end if;
+        destroyFree(numbers);
+        return fault;
+    end;
+
+    generic [O: Region]
+    function appendNumber(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        if value >= 10 then
+            appendNumber(value / 10, &~out);
+        end if;
+        appendSpan(&~out, spanPart("0123456789", value % 10, 1));
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendCode(code: Index, out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, 'H');
+        appendSpan(&~out, spanPart("0123456789", (code / 1000) % 10, 1));
+        appendSpan(&~out, spanPart("0123456789", (code / 100) % 10, 1));
+        appendSpan(&~out, spanPart("0123456789", (code / 10) % 10, 1));
+        appendSpan(&~out, spanPart("0123456789", code % 10, 1));
+        return nil;
+    end;
+
+    function titleOf(kind: Index): Span[Nat8, Static] is
+        if kind = 1 then
+            return "Parse Error";
+        else if kind = 2 then
+            return "Command Line Arguments Error";
+        else if kind = 3 then
+            return "Type Error";
+        else if kind = 4 then
+            return "Linearity Error";
+        else if kind = 5 then
+            return "Declaration Error";
+        else if kind = 6 then
+            return "Entrypoint Definition Error";
+        else if kind = 7 then
+            return "Internal Error";
+        else if kind = 8 then
+            return "Contract Hint";
+        end if;
+        return "Generic Error";
+    end;
+
+    -- The text indented by a number of blanks on every line.
+    generic [T: Region, O: Region]
+    function appendIndented(text: Span[Nat8, T], blanks: Index, out: &![Buffer[Nat8], O]): Unit is
+        var k: Index := 0;
+        while k < blanks do
+            insertBack(&~out, ' ');
+            k := k + 1;
+        end while;
+        var i: Index := 0;
+        while i < spanLength(text) do
+            insertBack(&~out, text[i]);
+            if text[i] = '\n' then
+                var b: Index := 0;
+                while b < blanks do
+                    insertBack(&~out, ' ');
+                    b := b + 1;
+                end while;
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The number of lines of a text without the blanks at its end, as a
+    -- split at each line feed counts them: one more than the line feeds
+    -- before its last byte that is no blank.  The compiler reads a file
+    -- without the blanks at its ends.
+    generic [S: Region]
+    function lineCount(source: Span[Nat8, S]): Index is
+        var stop: Index := spanLength(source);
+        while (stop > 0) and isTrimmed(source[stop - 1]) do
+            stop := stop - 1;
+        end while;
+        var n: Index := 1;
+        var i: Index := 0;
+        while i < stop do
+            if source[i] = '\n' then
+                n := n + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return n;
+    end;
+
+    -- Whether a byte is one trimmed from the ends of a file: a blank, a
+    -- tab, a line feed, a carriage return or a form feed.
+    function isTrimmed(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t') or (byte = '\n') or (byte = '\r') or (byte = 12);
+    end;
+
+    -- The byte a line begins at; lines count from 1, and a line after
+    -- the last gives the length.
+    generic [S: Region]
+    function lineStart(source: Span[Nat8, S], line: Index): Index is
+        var l: Index := 1;
+        var i: Index := 0;
+        while (l < line) and (i < spanLength(source)) do
+            if source[i] = '\n' then
+                l := l + 1;
+            end if;
+            i := i + 1;
+        end while;
+        if l < line then
+            return spanLength(source);
+        end if;
+        return i;
+    end;
+
+    -- The byte after the end of the line that begins at start.
+    generic [S: Region]
+    function lineEnd(source: Span[Nat8, S], start: Index): Index is
+        var i: Index := start;
+        while (i < spanLength(source)) and (source[i] /= '\n') do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    function digitCount(value: Index): Index is
+        var n: Index := 1;
+        var v: Index := value;
+        while v >= 10 do
+            v := v / 10;
+            n := n + 1;
+        end while;
+        return n;
+    end;
+
+    -- The first and the last line around a place, as the compiler takes
+    -- them: two before and two after, within the lines of the file.
+    function contextFirst(first_line: Index): Index is
+        if first_line > 3 then
+            return first_line - 2;
+        end if;
+        return 1;
+    end;
+
+    function contextLast(last_line: Index, count: Index): Index is
+        if last_line + 2 < count then
+            return last_line + 2;
+        end if;
+        return count;
+    end;
+
+    -- The lines around the place, each after its number padded to the
+    -- width of the largest and a bar, joined by line feeds.
+    generic [R: Region, S: Region, O: Region]
+    function appendContextPlain(fault: &[Fault, R], source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        let first: Index := contextFirst(fault->first_line);
+        let last: Index := contextLast(fault->last_line, lineCount(source));
+        let width: Index := digitCount(last);
+        var line: Index := first;
+        var at: Index := lineStart(source, first);
+        while line <= last do
+            if line > first then
+                insertBack(&~out, '\n');
+            end if;
+            var pad: Index := digitCount(line);
+            while pad < width do
+                insertBack(&~out, ' ');
+                pad := pad + 1;
+            end while;
+            appendNumber(line, &~out);
+            appendSpan(&~out, " | ");
+            let stop: Index := lineEnd(source, at);
+            appendSpan(&~out, spanPart(source, at, stop - at));
+            at := stop + 1;
+            line := line + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendPosition(line: Index, column: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "line ");
+        appendNumber(line, &~out);
+        appendSpan(&~out, ", column ");
+        appendNumber(column, &~out);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, O: Region]
+    function appendPlain(fault: &[Fault, R], known: Bool, source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        if fault->kind = 8 then
+            appendSpan(&~out, "Hint:\n");
+        else
+            appendSpan(&~out, "Error:\n");
+        end if;
+        appendSpan(&~out, "  Title: ");
+        appendSpan(&~out, titleOf(fault->kind));
+        appendSpan(&~out, "\n  Error code: ");
+        appendCode(fault->code, &~out);
+        appendSpan(&~out, "\n  Module:\n    ");
+        if fault->named then
+            appendSpan(&~out, wholeSpan(nameOf(fault)));
+        else
+            appendSpan(&~out, "[unknown]");
+        end if;
+        appendSpan(&~out, "\n  Location:\n");
+        if fault->placed then
+            appendSpan(&~out, "    Filename: '");
+            appendSpan(&~out, wholeSpan(fileOf(fault)));
+            appendSpan(&~out, "'\n    From: ");
+            appendPosition(fault->first_line, fault->first_column, &~out);
+            appendSpan(&~out, "\n    To: ");
+            appendPosition(fault->last_line, fault->last_column, &~out);
+            appendSpan(&~out, "\n");
+        else
+            appendSpan(&~out, "    [no span available]\n");
+        end if;
+        appendSpan(&~out, "  Description:\n");
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendText(fault, &!text);
+        appendIndented(wholeSpan(&text), 4, &~out);
+        destroyFree(text);
+        appendSpan(&~out, "\n  Code:\n");
+        if fault->placed and known then
+            var lines: Buffer[Nat8] := allocateEmpty();
+            appendContextPlain(fault, source, &!lines);
+            appendIndented(wholeSpan(&lines), 4, &~out);
+            destroyFree(lines);
+        else
+            appendSpan(&~out, "    [no span available]\n");
+        end if;
+        insertBack(&~out, '\n');
+        return nil;
+    end;
+
+    -- The pieces of the text as an array of JSON.
+    generic [W: Region, O: Region]
+    function appendPiecesJson(words: Span[Nat8, W], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var written: Bool := false;
+        var i: Index := 0;
+        while i < spanLength(words) do
+            let tag: Nat8 := words[i];
+            let stop: Index := pieceEnd(words, i);
+            let content: Span[Nat8, W] := spanPart(words, i + 1, stop - i - 1);
+            if tag /= tag_at then
+                if written then
+                    insertBack(&~out, ',');
+                end if;
+                written := true;
+                appendSpan(&~out, "{\"type\":");
+            end if;
+            if tag = tag_text then
+                appendSpan(&~out, "\"text\",\"content\":");
+                appendJsonString(content, &~out);
+            else if tag = tag_code then
+                appendSpan(&~out, "\"code\",\"content\":");
+                appendJsonString(content, &~out);
+            else if tag = tag_type then
+                appendSpan(&~out, "\"type\",\"content\":");
+                appendJsonString(content, &~out);
+            else if tag = tag_break then
+                appendSpan(&~out, "\"break\"");
+            else if tag = tag_at then
+                skip;
+            else
+                appendSpan(&~out, "\"suggestion\",\"content\":");
+                appendJsonString(content, &~out);
+                if tag = tag_certain then
+                    appendSpan(&~out, ",\"applicability\":\"MachineApplicable\"");
+                else
+                    appendSpan(&~out, ",\"applicability\":\"MaybeIncorrect\"");
+                end if;
+            end if;
+            if tag /= tag_at then
+                insertBack(&~out, '}');
+            end if;
+            i := stop + 1;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendPositionJson(line: Index, column: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"line\":");
+        appendNumber(line, &~out);
+        appendSpan(&~out, ",\"column\":");
+        appendNumber(column, &~out);
+        insertBack(&~out, '}');
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, O: Region]
+    function appendContextJson(fault: &[Fault, R], source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        let first: Index := contextFirst(fault->first_line);
+        let last: Index := contextLast(fault->last_line, lineCount(source));
+        insertBack(&~out, '[');
+        var line: Index := first;
+        var at: Index := lineStart(source, first);
+        while line <= last do
+            if line > first then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '[');
+            appendNumber(line, &~out);
+            insertBack(&~out, ',');
+            let stop: Index := lineEnd(source, at);
+            appendJsonString(spanPart(source, at, stop - at), &~out);
+            insertBack(&~out, ']');
+            at := stop + 1;
+            line := line + 1;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, O: Region]
+    function appendHildeJson(fault: &[Fault, R], known: Bool, source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        var compact: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!compact, "{\"module\":");
+        if fault->named then
+            appendJsonString(wholeSpan(nameOf(fault)), &!compact);
+        else
+            appendSpan(&!compact, "null");
+        end if;
+        appendSpan(&!compact, ",\"code\":\"");
+        appendCode(fault->code, &!compact);
+        appendSpan(&!compact, "\",\"kind\":");
+        appendJsonString(titleOf(fault->kind), &!compact);
+        appendSpan(&!compact, ",\"text\":");
+        appendPiecesJson(wholeSpan(wordsOf(fault)), &!compact);
+        appendSpan(&!compact, ",\"span\":");
+        if fault->placed then
+            appendSpan(&!compact, "{\"filename\":");
+            appendJsonString(wholeSpan(fileOf(fault)), &!compact);
+            appendSpan(&!compact, ",\"startp\":");
+            appendPositionJson(fault->first_line, fault->first_column, &!compact);
+            appendSpan(&!compact, ",\"end\":");
+            appendPositionJson(fault->last_line, fault->last_column, &!compact);
+            insertBack(&!compact, '}');
+        else
+            appendSpan(&!compact, "null");
+        end if;
+        appendSpan(&!compact, ",\"context\":");
+        if fault->placed and known then
+            appendContextJson(fault, source, &!compact);
+        else
+            appendSpan(&!compact, "null");
+        end if;
+        insertBack(&!compact, '}');
+        let laid: Option[String] := prettyJson(wholeSpan(&compact));
+        case laid of
+            when Some(value as text: String) do
+                appendSpan(&~out, asSpan(&text));
+                destroyString(text);
+            when None do
+                appendSpan(&~out, wholeSpan(&compact));
+        end case;
+        destroyFree(compact);
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendNumberOrNull(placed: Bool, value: Index, out: &![Buffer[Nat8], O]): Unit is
+        if placed then
+            appendNumber(value, &~out);
+        else
+            appendSpan(&~out, "null");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendJsonLine(fault: &[Fault, R], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"code\":\"");
+        appendCode(fault->code, &~out);
+        appendSpan(&~out, "\",\"kind\":");
+        appendJsonString(titleOf(fault->kind), &~out);
+        appendSpan(&~out, ",\"module\":");
+        if fault->named then
+            appendJsonString(wholeSpan(nameOf(fault)), &~out);
+        else
+            appendSpan(&~out, "null");
+        end if;
+        appendSpan(&~out, ",\"file\":");
+        if fault->placed then
+            appendJsonString(wholeSpan(fileOf(fault)), &~out);
+        else
+            appendSpan(&~out, "null");
+        end if;
+        appendSpan(&~out, ",\"line\":");
+        appendNumberOrNull(fault->placed, fault->first_line, &~out);
+        appendSpan(&~out, ",\"column\":");
+        appendNumberOrNull(fault->placed, fault->first_column, &~out);
+        appendSpan(&~out, ",\"end_line\":");
+        appendNumberOrNull(fault->placed, fault->last_line, &~out);
+        appendSpan(&~out, ",\"end_column\":");
+        appendNumberOrNull(fault->placed, fault->last_column, &~out);
+        let words: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        let cut: Index := breakAt(words, 0);
+        var message: Buffer[Nat8] := allocateEmpty();
+        appendPieces(words, 0, cut, true, &!message);
+        appendSpan(&~out, ",\"message\":");
+        appendJsonString(wholeSpan(&message), &~out);
+        destroyFree(message);
+        appendSpan(&~out, ",\"hint\":");
+        if cut < spanLength(words) then
+            var hint: Buffer[Nat8] := allocateEmpty();
+            appendPieces(words, cut + 2, spanLength(words), true, &!hint);
+            appendJsonString(wholeSpan(&hint), &~out);
+            destroyFree(hint);
+        else
+            appendSpan(&~out, "null");
+        end if;
+        appendSpan(&~out, "}\n");
+        return nil;
+    end;
+
+    -- The words of the text without its suggestions, as a row of pieces.
+    generic [W: Region, O: Region]
+    function appendProse(words: Span[Nat8, W], out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := 0;
+        while i < spanLength(words) do
+            let stop: Index := pieceEnd(words, i);
+            if (words[i] /= tag_certain) and (words[i] /= tag_maybe) then
+                appendSpan(&~out, spanPart(words, i, stop - i + 1));
+            end if;
+            i := stop + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The byte a line and a column of the file stand at, at most its
+    -- length.
+    generic [S: Region]
+    function offsetOf(source: Span[Nat8, S], line: Index, column: Index): Index is
+        let start: Index := lineStart(source, line);
+        if start + column > spanLength(source) then
+            return spanLength(source);
+        end if;
+        return start + column;
+    end;
+
+    -- A span of the form rustc gives, over a place of the file of the
+    -- fault, with a replacement when replacing is true.
+    generic [R: Region, S: Region, T: Region, O: Region]
+    function appendRustcSpan(fault: &[Fault, R], known: Bool, source: Span[Nat8, S], replacing: Bool,
+        replacement: Span[Nat8, T], certain: Bool, first_line: Index, first_column: Index, last_line: Index,
+        last_column: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"file_name\":");
+        appendJsonString(wholeSpan(fileOf(fault)), &~out);
+        appendSpan(&~out, ",\"byte_start\":");
+        if known then
+            appendNumber(offsetOf(source, first_line, first_column), &~out);
+        else
+            insertBack(&~out, '0');
+        end if;
+        appendSpan(&~out, ",\"byte_end\":");
+        if known then
+            appendNumber(offsetOf(source, last_line, last_column), &~out);
+        else
+            insertBack(&~out, '0');
+        end if;
+        appendSpan(&~out, ",\"line_start\":");
+        appendNumber(first_line, &~out);
+        appendSpan(&~out, ",\"line_end\":");
+        appendNumber(last_line, &~out);
+        appendSpan(&~out, ",\"column_start\":");
+        appendNumber(first_column + 1, &~out);
+        appendSpan(&~out, ",\"column_end\":");
+        appendNumber(last_column + 1, &~out);
+        appendSpan(&~out, ",\"is_primary\":true,\"text\":[");
+        if known and (first_line <= lineCount(source)) then
+            let start: Index := lineStart(source, first_line);
+            let stop: Index := lineEnd(source, start);
+            appendSpan(&~out, "{\"text\":");
+            appendJsonString(spanPart(source, start, stop - start), &~out);
+            appendSpan(&~out, ",\"highlight_start\":");
+            appendNumber(first_column + 1, &~out);
+            appendSpan(&~out, ",\"highlight_end\":");
+            if last_line = first_line then
+                appendNumber(last_column + 1, &~out);
+            else
+                appendNumber(stop - start + 1, &~out);
+            end if;
+            insertBack(&~out, '}');
+        end if;
+        appendSpan(&~out, "],\"label\":null,\"suggested_replacement\":");
+        if replacing then
+            appendJsonString(replacement, &~out);
+            if certain then
+                appendSpan(&~out, ",\"suggestion_applicability\":\"MachineApplicable\"");
+            else
+                appendSpan(&~out, ",\"suggestion_applicability\":\"MaybeIncorrect\"");
+            end if;
+        else
+            appendSpan(&~out, "null,\"suggestion_applicability\":null");
+        end if;
+        appendSpan(&~out, ",\"expansion\":null}");
+        return nil;
+    end;
+
+    generic [M: Region, O: Region]
+    function appendChildHead(level: Span[Nat8, Static], message: Span[Nat8, M], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{\"message\":");
+        appendJsonString(message, &~out);
+        appendSpan(&~out, ",\"code\":null,\"level\":\"");
+        appendSpan(&~out, level);
+        appendSpan(&~out, "\",\"spans\":[");
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, O: Region]
+    function appendRustc(fault: &[Fault, R], known: Bool, source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Unit is
+        let hint: Bool := fault->kind = 8;
+        var prose: Buffer[Nat8] := allocateEmpty();
+        appendProse(wholeSpan(wordsOf(fault)), &!prose);
+        let cut: Index := breakAt(wholeSpan(&prose), 0);
+        var message: Buffer[Nat8] := allocateEmpty();
+        appendPieces(wholeSpan(&prose), 0, cut, false, &!message);
+        appendSpan(&~out, "{\"$message_type\":\"diagnostic\",\"message\":");
+        appendJsonString(wholeSpan(&message), &~out);
+        appendSpan(&~out, ",\"code\":{\"code\":\"");
+        appendCode(fault->code, &~out);
+        appendSpan(&~out, "\",\"explanation\":null},\"level\":\"");
+        if hint then
+            appendSpan(&~out, "help");
+        else
+            appendSpan(&~out, "error");
+        end if;
+        appendSpan(&~out, "\",\"spans\":[");
+        if fault->placed then
+            appendRustcSpan(fault, known, source, false, "", false, fault->first_line, fault->first_column, fault->last_line,
+                fault->last_column, &~out);
+        end if;
+        appendSpan(&~out, "],\"children\":[");
+        var children: Index := 0;
+        if cut + 2 < length(&prose) then
+            var note: Buffer[Nat8] := allocateEmpty();
+            appendPieces(wholeSpan(&prose), cut + 2, length(&prose), false, &!note);
+            appendChildHead("note", wholeSpan(&note), &~out);
+            appendSpan(&~out, "],\"children\":[],\"rendered\":null}");
+            destroyFree(note);
+            children := children + 1;
+        end if;
+        let all: Span[Nat8, R] := wholeSpan(wordsOf(fault));
+        var i: Index := 0;
+        while i < spanLength(all) do
+            let stop: Index := pieceEnd(all, i);
+            let tag: Nat8 := all[i];
+            if (tag = tag_certain) or (tag = tag_maybe) then
+                let replacement: Span[Nat8, R] := spanPart(all, i + 1, stop - i - 1);
+                if children > 0 then
+                    insertBack(&~out, ',');
+                end if;
+                var said: Buffer[Nat8] := allocateEmpty();
+                if hint then
+                    appendSpan(&!said, "add to the contract: `");
+                else
+                    appendSpan(&!said, "replace with `");
+                end if;
+                appendSpan(&!said, replacement);
+                insertBack(&!said, '`');
+                appendChildHead("help", wholeSpan(&said), &~out);
+                destroyFree(said);
+                if (not hint) and fault->placed then
+                    if ((stop + 1) < spanLength(all)) and (all[stop + 1] = tag_at) then
+                        let at_stop: Index := pieceEnd(all, stop + 1);
+                        let at: Span[Nat8, R] := spanPart(all, stop + 2, at_stop - stop - 2);
+                        appendRustcSpan(fault, known, source, true, replacement, tag = tag_certain, atField(at, 0), atField(at, 1),
+                            atField(at, 2), atField(at, 3), &~out);
+                    else
+                        appendRustcSpan(fault, known, source, true, replacement, tag = tag_certain, fault->first_line,
+                            fault->first_column, fault->last_line, fault->last_column, &~out);
+                    end if;
+                end if;
+                appendSpan(&~out, "],\"children\":[],\"rendered\":null}");
+                children := children + 1;
+            end if;
+            i := stop + 1;
+        end while;
+        appendSpan(&~out, "],\"rendered\":");
+        var rendered: Buffer[Nat8] := allocateEmpty();
+        if hint then
+            appendSpan(&!rendered, "help[");
+        else
+            appendSpan(&!rendered, "error[");
+        end if;
+        appendCode(fault->code, &!rendered);
+        appendSpan(&!rendered, "]: ");
+        appendSpan(&!rendered, wholeSpan(&message));
+        if fault->placed then
+            appendSpan(&!rendered, "\n --> ");
+            appendSpan(&!rendered, wholeSpan(fileOf(fault)));
+            insertBack(&!rendered, ':');
+            appendNumber(fault->first_line, &!rendered);
+            insertBack(&!rendered, ':');
+            appendNumber(fault->first_column + 1, &!rendered);
+        end if;
+        insertBack(&!rendered, '\n');
+        appendJsonString(wholeSpan(&rendered), &~out);
+        appendSpan(&~out, "}\n");
+        destroyFree(rendered);
+        destroyFree(message);
+        destroyFree(prose);
+        return nil;
+    end;
+end module body.
