@@ -1,0 +1,4193 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A module is rewritten in two steps.  The first gives every call of a
+-- function with a requires the place of the call.  The second goes
+-- through the functions in their order and rewrites each: the olds of
+-- its ensures are lifted, the requires become checks before the body,
+-- every return checks the ensures, and a public function then checks
+-- the invariants at every return it has after that.  The temporaries
+-- are numbered in the order the compiler numbers them in, which is why
+-- some walks visit the later part of a node first.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length as bufferLength,
+    nth,
+    nthRef,
+    insertBack,
+    removeLast,
+    swapNth,
+    storeNth,
+    appendSpan,
+    wholeSpan
+);
+import Standard.String (
+    String,
+    fromSpan,
+    asSpan,
+    destroyString
+);
+import Standard.Text (
+    equal,
+    contains
+);
+import Standard.BigInt (
+    BigInt,
+    fromNat64,
+    parseDecimal,
+    copyOf,
+    destroyBigInt,
+    isZero,
+    isNegative,
+    compare,
+    add,
+    subtract,
+    multiply,
+    divide,
+    negate
+);
+import Standard.SyntaxAst (
+    Ast,
+    AstKind,
+    AstDoc,
+    AstPragma,
+    AstTypeParameter,
+    AstParameter,
+    AstBinding,
+    AstArgument,
+    AstNamedType,
+    AstReadRef,
+    AstWriteRef,
+    AstSpanType,
+    AstSpanWriteType,
+    AstRequires,
+    AstEnsures,
+    AstRaises,
+    AstSkip,
+    AstLet,
+    AstDestructure,
+    AstAssign,
+    AstInitialAssign,
+    AstIf,
+    AstWhen,
+    AstCase,
+    AstWhenCase,
+    AstPatternCase,
+    AstPatternWhen,
+    AstWhile,
+    AstFor,
+    AstBorrow,
+    AstBlock,
+    AstDiscarding,
+    AstReturn,
+    AstLetTmp,
+    AstNil,
+    AstSlotAccessor,
+    AstPointerSlotAccessor,
+    AstBool,
+    AstInt,
+    AstString,
+    AstVariable,
+    AstCall,
+    AstArithmetic,
+    AstComparison,
+    AstConjunction,
+    AstDisjunction,
+    AstNegation,
+    AstArithNegation,
+    AstIfExpression,
+    AstPath,
+    AstRefPath,
+    AstEmbed,
+    AstDeref,
+    AstTypecast,
+    AstBorrowExpr,
+    AstReborrow,
+    AstQuestion,
+    AstArrayIndex,
+    AstPVar,
+    AstPVariant,
+    AstInterfaceImports,
+    AstBodyImports,
+    AstFunction,
+    sameAstKind,
+    internName,
+    nameText,
+    addNode,
+    appendChild,
+    remakeNode,
+    setSymbol,
+    setText,
+    setPlace,
+    setNoPlace,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    hasSymbol,
+    symbolOf,
+    textOf,
+    hasPlace,
+    isWritten,
+    placeFirst,
+    placeAfter,
+    currentFile,
+    selectFile,
+    filePath,
+    fileOf,
+    lineIn,
+    columnIn,
+    takeChildren,
+    copyTree
+);
+import Standard.SyntaxFault (
+    Fault,
+    makeFault,
+    destroyFault,
+    setKind,
+    kindHint,
+    setModule,
+    setPlace as setFaultPlace,
+    sayText,
+    sayCode,
+    sayBreak,
+    saySuggestion,
+    appendEncoded
+);
+import Standard.SyntaxImports (
+    Scope,
+    moduleTotal,
+    findModule,
+    takesSite
+);
+
+module body Standard.SyntaxContracts is
+    -- What the rewriting of a module keeps.  The lists after the report
+    -- are those of the function at hand and are emptied for the next.
+    -- known holds the names of the parameters the body leaves alone,
+    -- range_names those of them that are whole numbers of a fixed
+    -- width, with two entries in bounds each, the least and the most.
+    -- relations has three entries for a comparison the requires state:
+    -- the comparison and its two sides.  olds has two for an old: its
+    -- temporary and what it reads.  needed and promised have two for a
+    -- clause: its node and its condition.  targets has two for a
+    -- parameter that is checked at a return: its record and its name.
+    record Work: Linear is
+        counter: Index;
+        report: Buffer[Nat8];
+        known: Buffer[Index];
+        range_names: Buffer[Index];
+        bounds: Buffer[BigInt];
+        relations: Buffer[Index];
+        olds: Buffer[Index];
+        needed: Buffer[Index];
+        promised: Buffer[Index];
+        targets: Buffer[Index];
+        conditions: Buffer[Index];
+    end;
+
+    generic [W: Region]
+    function conditionsMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->conditions);
+    end;
+
+    -- Keeps the temporary a condition is held in: its name, 1 for a
+    -- requires, 2 for an ensures and 3 for an old, and its clause.
+    generic [W: Region]
+    function noteCondition(work: &![Work, W], temporary: Index, word: Index, clause: Index): Unit is
+        let kept: &![Buffer[Index], W] := conditionsMut(work);
+        insertBack(&~kept, temporary);
+        insertBack(&~kept, word);
+        insertBack(kept, clause);
+        return nil;
+    end;
+
+    generic [W: Region]
+    function reportMut(work: &![Work, W]): &![Buffer[Nat8], W] is
+        return &!(work->report);
+    end;
+
+    generic [W: Region]
+    function reportOf(work: &[Work, W]): &[Buffer[Nat8], W] is
+        return &(work->report);
+    end;
+
+    generic [W: Region]
+    function knownOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->known);
+    end;
+
+    generic [W: Region]
+    function knownMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->known);
+    end;
+
+    generic [W: Region]
+    function rangeNamesOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->range_names);
+    end;
+
+    generic [W: Region]
+    function rangeNamesMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->range_names);
+    end;
+
+    generic [W: Region]
+    function boundsOf(work: &[Work, W]): &[Buffer[BigInt], W] is
+        return &(work->bounds);
+    end;
+
+    generic [W: Region]
+    function boundsMut(work: &![Work, W]): &![Buffer[BigInt], W] is
+        return &!(work->bounds);
+    end;
+
+    generic [W: Region]
+    function relationsOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->relations);
+    end;
+
+    generic [W: Region]
+    function relationsMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->relations);
+    end;
+
+    generic [W: Region]
+    function oldsOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->olds);
+    end;
+
+    generic [W: Region]
+    function oldsMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->olds);
+    end;
+
+    generic [W: Region]
+    function neededOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->needed);
+    end;
+
+    generic [W: Region]
+    function neededMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->needed);
+    end;
+
+    generic [W: Region]
+    function promisedOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->promised);
+    end;
+
+    generic [W: Region]
+    function promisedMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->promised);
+    end;
+
+    generic [W: Region]
+    function targetsOf(work: &[Work, W]): &[Buffer[Index], W] is
+        return &(work->targets);
+    end;
+
+    generic [W: Region]
+    function targetsMut(work: &![Work, W]): &![Buffer[Index], W] is
+        return &!(work->targets);
+    end;
+
+    generic [P: Region]
+    function emptyList(list: &![Buffer[Index], P]): Unit is
+        while bufferLength(&list) > 0 do
+            ignore(removeLast(&~list));
+        end while;
+        return nil;
+    end;
+
+    generic [P: Region]
+    function emptyBounds(list: &![Buffer[BigInt], P]): Unit is
+        while bufferLength(&list) > 0 do
+            destroyBigInt(removeLast(&~list));
+        end while;
+        return nil;
+    end;
+
+    -- Empties the lists of the function at hand.
+    generic [W: Region]
+    function nextFunction(work: &![Work, W]): Unit is
+        emptyList(knownMut(&~work));
+        emptyList(rangeNamesMut(&~work));
+        emptyBounds(boundsMut(&~work));
+        emptyList(relationsMut(&~work));
+        emptyList(oldsMut(&~work));
+        emptyList(neededMut(&~work));
+        emptyList(promisedMut(&~work));
+        emptyList(targetsMut(&~work));
+        return nil;
+    end;
+
+    -- The names the rewriting writes or asks for, each by its number in
+    -- the tree.
+    record Names: Free is
+        vis_public: Index;
+        old_name: Index;
+        result_name: Index;
+        site: Index;
+        read: Index;
+        pervasive: Index;
+        abort_name: Index;
+        failed: Index;
+        option: Index;
+        either: Index;
+        some: Index;
+        none: Index;
+        right: Index;
+        left: Index;
+        value: Index;
+        returned: Index;
+        true_name: Index;
+        nat8: Index;
+        nat16: Index;
+        nat32: Index;
+        nat64: Index;
+        int8: Index;
+        int16: Index;
+        int32: Index;
+        int64: Index;
+        less: Index;
+        at_most: Index;
+        more: Index;
+        at_least: Index;
+        equal: Index;
+        unequal: Index;
+        plus: Index;
+        minus: Index;
+        times: Index;
+        over: Index;
+    end;
+
+    generic [R: Region]
+    function makeNames(ast: &![Ast, R]): Names is
+        let vis_public: Index := internName(&~ast, "public");
+        let old_name: Index := internName(&~ast, "old");
+        let result_name: Index := internName(&~ast, "result");
+        let site: Index := internName(&~ast, "_hilde_site");
+        let read: Index := internName(&~ast, "read");
+        let pervasive: Index := internName(&~ast, "Hilde.Pervasive");
+        let abort_name: Index := internName(&~ast, "abort");
+        let failed: Index := internName(&~ast, "contractRequiresFailed");
+        let option: Index := internName(&~ast, "Option");
+        let either: Index := internName(&~ast, "Either");
+        let some: Index := internName(&~ast, "Some");
+        let none: Index := internName(&~ast, "None");
+        let right: Index := internName(&~ast, "Right");
+        let left: Index := internName(&~ast, "Left");
+        let value: Index := internName(&~ast, "value");
+        let returned: Index := internName(&~ast, "_hilde_returned");
+        let true_name: Index := internName(&~ast, "true");
+        let nat8: Index := internName(&~ast, "Nat8");
+        let nat16: Index := internName(&~ast, "Nat16");
+        let nat32: Index := internName(&~ast, "Nat32");
+        let nat64: Index := internName(&~ast, "Nat64");
+        let int8: Index := internName(&~ast, "Int8");
+        let int16: Index := internName(&~ast, "Int16");
+        let int32: Index := internName(&~ast, "Int32");
+        let int64: Index := internName(&~ast, "Int64");
+        let less: Index := internName(&~ast, "<");
+        let at_most: Index := internName(&~ast, "<=");
+        let more: Index := internName(&~ast, ">");
+        let at_least: Index := internName(&~ast, ">=");
+        let equal: Index := internName(&~ast, "=");
+        let unequal: Index := internName(&~ast, "/=");
+        let plus: Index := internName(&~ast, "+");
+        let minus: Index := internName(&~ast, "-");
+        let times: Index := internName(&~ast, "*");
+        let over: Index := internName(&~ast, "/");
+        return Names(vis_public => vis_public, old_name => old_name, result_name => result_name, site => site, read => read,
+            pervasive => pervasive, abort_name => abort_name, failed => failed, option => option, either => either, some => some,
+            none => none, right => right, left => left, value => value, returned => returned, true_name => true_name, nat8 => nat8,
+            nat16 => nat16, nat32 => nat32, nat64 => nat64, int8 => int8, int16 => int16, int32 => int32, int64 => int64,
+            less => less, at_most => at_most, more => more, at_least => at_least, equal => equal, unequal => unequal, plus => plus,
+            minus => minus, times => times, over => over);
+    end;
+
+    -- What the rewriting of one function needs everywhere.  returned is
+    -- the node that stands for the value of a return in a proof.  shape
+    -- says where a record with invariants stands in the result: 0 for
+    -- nowhere, 1 for the result itself, 2 for what an Option holds, 3
+    -- for the success of an Either; shape_record is its name, and
+    -- shape_inner and shape_left are the types an Option or an Either
+    -- is given.
+    record Job: Free is
+        names: Names;
+        own: Index;
+        function_node: Index;
+        function_name: Index;
+        result_type: Index;
+        returned: Index;
+        shape: Index;
+        shape_record: Index;
+        shape_inner: Index;
+        shape_left: Index;
+    end;
+
+    ---
+    --- Reading the tree
+    ---
+
+    generic [R: Region]
+    function isOf(a: &[Ast, R], node: Index, kind: AstKind): Bool is
+        return sameAstKind(kindOf(a, node), kind);
+    end;
+
+    generic [R: Region]
+    function isTypeNode(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstNamedType()) or isOf(a, node, AstReadRef()) or isOf(a, node, AstWriteRef())
+            or isOf(a, node, AstSpanType()) or isOf(a, node, AstSpanWriteType());
+    end;
+
+    -- Whether a node is of one of the four kinds with two sides.
+    generic [R: Region]
+    function isTwoSided(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstArithmetic()) or isOf(a, node, AstComparison()) or isOf(a, node, AstConjunction())
+            or isOf(a, node, AstDisjunction());
+    end;
+
+    generic [R: Region]
+    function lastChildOf(a: &[Ast, R], node: Index): Index is
+        var last: Index := 0;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            last := child;
+            child := nextSiblingOf(a, child);
+        end while;
+        return last;
+    end;
+
+    generic [P: Region]
+    function holds(list: &[Buffer[Index], P], wanted: Index): Bool is
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            if nth(list, i) = wanted then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The values below a node that a condition is read through, in the
+    -- order they are written: the values of a call, the sides of an
+    -- operator, the indices of a path.
+    generic [R: Region, P: Region]
+    function operandsOf(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        var child: Index := firstChildOf(a, node);
+        if isOf(a, node, AstCall()) then
+            while child /= 0 do
+                if isOf(a, child, AstArgument()) then
+                    let given: Index := firstChildOf(a, child);
+                    if given /= 0 then
+                        insertBack(&~out, given);
+                    end if;
+                else
+                    insertBack(&~out, child);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        else if isTwoSided(a, node) or isOf(a, node, AstIfExpression()) or isOf(a, node, AstEmbed()) then
+            while child /= 0 do
+                if not isTypeNode(a, child) then
+                    insertBack(&~out, child);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        else if isOf(a, node, AstNegation()) or isOf(a, node, AstArithNegation()) or isOf(a, node, AstDeref())
+            or isOf(a, node, AstTypecast()) or isOf(a, node, AstQuestion()) then
+            if child /= 0 then
+                insertBack(&~out, child);
+            end if;
+        else if isOf(a, node, AstPath()) or isOf(a, node, AstRefPath()) then
+            while child /= 0 do
+                if isOf(a, child, AstArrayIndex()) then
+                    let index: Index := firstChildOf(a, child);
+                    if index /= 0 then
+                        insertBack(&~out, index);
+                    end if;
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Texts
+    ---
+
+    generic [P: Region]
+    function appendNumber(out: &![Buffer[Nat8], P], number: Index): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var digits: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := number;
+        if rest = 0 then
+            insertBack(&!digits, '0');
+        end if;
+        while rest > 0 do
+            insertBack(&!digits, figures[rest % 10]);
+            rest := rest / 10;
+        end while;
+        var digit: Index := bufferLength(&digits);
+        while digit > 0 do
+            digit := digit - 1;
+            insertBack(&~out, nth(&digits, digit));
+        end while;
+        destroyFree(digits);
+        return nil;
+    end;
+
+    -- The file and the line a node begins on, with a colon between.
+    generic [R: Region, P: Region]
+    function appendSite(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], P]): Unit is
+        let file: Index := fileOf(a, node);
+        appendSpan(&~out, filePath(a, file));
+        insertBack(&~out, ':');
+        appendNumber(&~out, lineIn(a, file, placeFirst(a, node)));
+        return nil;
+    end;
+
+    -- The module of a function, a period and its name.
+    generic [R: Region, P: Region]
+    function appendFunction(a: &[Ast, R], job: Job, out: &![Buffer[Nat8], P]): Unit is
+        appendSpan(&~out, nameText(a, job.own));
+        insertBack(&~out, '.');
+        appendSpan(&~out, nameText(a, job.function_name));
+        return nil;
+    end;
+
+    -- The beginning every message of a contract has: what kind of
+    -- clause, its text, and of what.
+    generic [R: Region, P: Region]
+    function appendViolated(a: &[Ast, R], word: Span[Nat8, Static], clause: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendSpan(&~out, "Hilde: contract violated: the ");
+        appendSpan(&~out, word);
+        insertBack(&~out, ' ');
+        appendSpan(&~out, textOf(a, clause));
+        appendSpan(&~out, " of ");
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function appendFault(a: &[Ast, R], job: Job, out: &![Buffer[Nat8], P]): Unit is
+        appendSpan(&~out, "; the function at ");
+        appendSite(a, job.function_node, &~out);
+        appendSpan(&~out, " is at fault");
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function requiresMessage(a: &[Ast, R], job: Job, clause: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendViolated(a, "requires", clause, &~out);
+        appendFunction(a, job, &~out);
+        appendSpan(&~out, " (");
+        appendSite(a, clause, &~out);
+        appendSpan(&~out, ") does not hold for the call at ");
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function ensuresMessage(a: &[Ast, R], job: Job, clause: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendViolated(a, "ensures", clause, &~out);
+        appendFunction(a, job, &~out);
+        appendSpan(&~out, " (");
+        appendSite(a, clause, &~out);
+        appendSpan(&~out, ") does not hold on return");
+        appendFault(a, job, &~out);
+        return nil;
+    end;
+
+    -- parameter is the name of the parameter the invariant is checked
+    -- for, 0 for the result.
+    generic [R: Region, P: Region]
+    function invariantMessage(a: &[Ast, R], job: Job, clause: Index, record_name: Index, parameter: Index,
+        out: &![Buffer[Nat8], P]): Unit is
+        appendViolated(a, "invariant", clause, &~out);
+        appendSpan(&~out, nameText(a, job.own));
+        insertBack(&~out, '.');
+        appendSpan(&~out, nameText(a, record_name));
+        appendSpan(&~out, " (");
+        appendSite(a, clause, &~out);
+        appendSpan(&~out, ") does not hold for ");
+        if parameter = 0 then
+            appendSpan(&~out, "its result");
+        else
+            appendSpan(&~out, nameText(a, parameter));
+        end if;
+        appendSpan(&~out, " on return from ");
+        appendFunction(a, job, &~out);
+        appendFault(a, job, &~out);
+        return nil;
+    end;
+
+    -- A line of the report for a requires, which is checked at every
+    -- call.
+    generic [R: Region, P: Region]
+    function reportRequires(a: &[Ast, R], job: Job, clause: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendSite(a, clause, &~out);
+        appendSpan(&~out, ": the requires ");
+        appendSpan(&~out, textOf(a, clause));
+        appendSpan(&~out, " of ");
+        appendFunction(a, job, &~out);
+        appendSpan(&~out, " is checked at run time, at every call");
+        insertBack(&~out, 10);
+        return nil;
+    end;
+
+    -- A line of the report for an ensures that is not proved at the
+    -- return at.
+    generic [R: Region, P: Region]
+    function reportEnsures(a: &[Ast, R], job: Job, clause: Index, at: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendSite(a, at, &~out);
+        appendSpan(&~out, ": the ensures ");
+        appendSpan(&~out, textOf(a, clause));
+        appendSpan(&~out, " of ");
+        appendFunction(a, job, &~out);
+        appendSpan(&~out, " (");
+        appendSite(a, clause, &~out);
+        appendSpan(&~out, ") is not proved at this return and is checked at run time");
+        insertBack(&~out, 10);
+        return nil;
+    end;
+
+    ---
+    --- Making nodes
+    ---
+
+    -- Gives a node the place of another, in the file of that one, or no
+    -- place when the other stands nowhere in the source.
+    generic [R: Region]
+    function samePlace(ast: &![Ast, R], node: Index, like: Index): Unit is
+        if not isWritten(&ast, like) then
+            if hasPlace(&ast, like) then
+                setNoPlace(&~ast, node);
+            end if;
+            return nil;
+        end if;
+        let before: Index := currentFile(&ast);
+        let first: Index := placeFirst(&ast, like);
+        var after: Index := placeAfter(&ast, like);
+        if after < first then
+            after := first;
+        end if;
+        let file: Index := fileOf(&ast, like);
+        selectFile(&~ast, file);
+        setPlace(&~ast, node, first, after);
+        selectFile(&~ast, before);
+        return nil;
+    end;
+
+    -- A new temporary: the number of its name.
+    generic [R: Region, W: Region]
+    function fresh(ast: &![Ast, R], work: &![Work, W]): Index is
+        work->counter := work->counter + 1;
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "_hilde_contract_");
+        appendNumber(&!text, work->counter);
+        let made: Index := internName(&~ast, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    -- A variable of the module by its name.
+    generic [R: Region]
+    function variableNode(ast: &![Ast, R], own: Index, name: Index): Index is
+        let made: Index := addNode(&~ast, AstVariable());
+        setSymbol(&~ast, made, 0, own);
+        setSymbol(&~ast, made, 1, name);
+        setSymbol(&~ast, made, 2, name);
+        return made;
+    end;
+
+    -- The statement that gives a temporary its value.
+    generic [R: Region]
+    function letTmp(ast: &![Ast, R], temporary: Index, value: Index): Index is
+        let made: Index := addNode(&~ast, AstLetTmp());
+        setSymbol(&~ast, made, 0, temporary);
+        appendChild(&~ast, made, value);
+        return made;
+    end;
+
+    -- A value held to a type, which is copied.
+    generic [R: Region]
+    function typecastNode(ast: &![Ast, R], value: Index, type_node: Index): Index is
+        let made: Index := addNode(&~ast, AstTypecast());
+        appendChild(&~ast, made, value);
+        let copied: Index := copyTree(&~ast, type_node);
+        appendChild(&~ast, made, copied);
+        return made;
+    end;
+
+    -- A call of a function of the module every module knows, without
+    -- values.
+    generic [R: Region]
+    function pervasiveCall(ast: &![Ast, R], names: Names, name: Index): Index is
+        let made: Index := addNode(&~ast, AstCall());
+        setSymbol(&~ast, made, 0, names.pervasive);
+        setSymbol(&~ast, made, 1, name);
+        setSymbol(&~ast, made, 2, name);
+        return made;
+    end;
+
+    generic [R: Region, P: Region]
+    function stringNode(ast: &![Ast, R], text: &[Buffer[Nat8], P]): Index is
+        let made: Index := addNode(&~ast, AstString());
+        setText(&~ast, made, wholeSpan(text));
+        return made;
+    end;
+
+    -- The call that stops the programme with a message.
+    generic [R: Region, P: Region]
+    function abortCall(ast: &![Ast, R], names: Names, text: &[Buffer[Nat8], P]): Index is
+        let made: Index := pervasiveCall(&~ast, names, names.abort_name);
+        let message: Index := stringNode(&~ast, text);
+        appendChild(&~ast, made, message);
+        return made;
+    end;
+
+    -- The statement that checks one condition: the condition into a
+    -- temporary, then the failure when it is false.  The statements
+    -- have the place of the clause.
+    generic [R: Region]
+    function checkStatement(ast: &![Ast, R], own: Index, clause: Index, temporary: Index, condition: Index, failure: Index): Index is
+        let made: Index := addNode(&~ast, AstBlock());
+        samePlace(&~ast, made, clause);
+        let held: Index := letTmp(&~ast, temporary, condition);
+        appendChild(&~ast, made, held);
+        let choice: Index := addNode(&~ast, AstIf());
+        samePlace(&~ast, choice, clause);
+        let read: Index := variableNode(&~ast, own, temporary);
+        appendChild(&~ast, choice, read);
+        let nothing: Index := addNode(&~ast, AstSkip());
+        samePlace(&~ast, nothing, clause);
+        appendChild(&~ast, choice, nothing);
+        let stop: Index := addNode(&~ast, AstDiscarding());
+        samePlace(&~ast, stop, clause);
+        appendChild(&~ast, stop, failure);
+        appendChild(&~ast, choice, stop);
+        appendChild(&~ast, made, choice);
+        return made;
+    end;
+
+    -- The statements of a list from one of them on, each in a block
+    -- with those after it, and last behind them all.  The blocks have
+    -- the place of like.
+    generic [R: Region, P: Region]
+    function chainFrom(ast: &![Ast, R], like: Index, steps: &[Buffer[Index], P], first: Index, last: Index): Index is
+        var tail: Index := last;
+        var i: Index := bufferLength(steps);
+        while i > first do
+            i := i - 1;
+            let block: Index := addNode(&~ast, AstBlock());
+            samePlace(&~ast, block, like);
+            appendChild(&~ast, block, nth(steps, i));
+            appendChild(&~ast, block, tail);
+            tail := block;
+        end while;
+        return tail;
+    end;
+
+    -- Makes a return a block and takes the value it returns from it.
+    -- The block keeps the place.  The answer is the value.
+    generic [R: Region]
+    function openReturn(ast: &![Ast, R], at: Index): Index is
+        let written: Bool := isWritten(&ast, at);
+        let file: Index := fileOf(&ast, at);
+        let first: Index := placeFirst(&ast, at);
+        var after: Index := placeAfter(&ast, at);
+        if after < first then
+            after := first;
+        end if;
+        let value: Index := takeChildren(&~ast, at);
+        remakeNode(&~ast, at, AstBlock());
+        if written then
+            let before: Index := currentFile(&ast);
+            selectFile(&~ast, file);
+            setPlace(&~ast, at, first, after);
+            selectFile(&~ast, before);
+        else
+            setNoPlace(&~ast, at);
+        end if;
+        return value;
+    end;
+
+    -- A return of a value, at the place of like.
+    generic [R: Region]
+    function returnOf(ast: &![Ast, R], like: Index, value: Index): Index is
+        let made: Index := addNode(&~ast, AstReturn());
+        samePlace(&~ast, made, like);
+        appendChild(&~ast, made, value);
+        return made;
+    end;
+
+    ---
+    --- The place of a call
+    ---
+
+    -- Gives every call below a node that hands its place over that
+    -- place: the file and the line of the call, as its last value.  A
+    -- function of this module takes it when sited names it, one of
+    -- another module when the scope says so.
+    generic [R: Region, S: Region, P: Region]
+    function siteCalls(ast: &![Ast, R], scope: &[Scope, S], sited: &[Buffer[Index], P], names: Names, own: Index, node: Index): Unit is
+        var takes: Bool := false;
+        if isOf(&ast, node, AstCall()) then
+            if hasSymbol(&ast, node, 0) and hasSymbol(&ast, node, 1) then
+                let source: Index := symbolOf(&ast, node, 0);
+                let original: Index := symbolOf(&ast, node, 1);
+                if source = own then
+                    takes := holds(sited, original);
+                else
+                    let member: Index := findModule(scope, source);
+                    if member < moduleTotal(scope) then
+                        takes := takesSite(scope, member, original);
+                    end if;
+                end if;
+            end if;
+        end if;
+        var named: Bool := false;
+        var child: Index := firstChildOf(&ast, node);
+        if child /= 0 then
+            named := isOf(&ast, child, AstArgument());
+        end if;
+        while child /= 0 do
+            let next: Index := nextSiblingOf(&ast, child);
+            siteCalls(&~ast, scope, sited, names, own, child);
+            child := next;
+        end while;
+        if takes then
+            var text: Buffer[Nat8] := allocateEmpty();
+            appendSite(&ast, node, &!text);
+            let site: Index := stringNode(&~ast, &text);
+            destroyFree(text);
+            if named then
+                let argument: Index := addNode(&~ast, AstArgument());
+                setSymbol(&~ast, argument, 0, names.site);
+                appendChild(&~ast, argument, site);
+                appendChild(&~ast, node, argument);
+            else
+                appendChild(&~ast, node, site);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Old and result
+    ---
+
+    -- Replaces every old below a node by a temporary and keeps what it
+    -- reads.  An old is not looked into.  Of two sides the later is
+    -- visited first.
+    generic [R: Region, W: Region]
+    function liftOlds(ast: &![Ast, R], work: &![Work, W], names: Names, own: Index, clause: Index, node: Index): Unit is
+        if isOf(&ast, node, AstCall()) then
+            if hasSymbol(&ast, node, 2) then
+                if symbolOf(&ast, node, 2) = names.old_name then
+                    let inner: Index := takeChildren(&~ast, node);
+                    let temporary: Index := fresh(&~ast, &~work);
+                    noteCondition(&~work, temporary, 3, clause);
+                    remakeNode(&~ast, node, AstVariable());
+                    setSymbol(&~ast, node, 0, own);
+                    setSymbol(&~ast, node, 1, temporary);
+                    setSymbol(&~ast, node, 2, temporary);
+                    insertBack(oldsMut(&~work), temporary);
+                    insertBack(oldsMut(&~work), inner);
+                    return nil;
+                end if;
+            end if;
+        end if;
+        var parts: Buffer[Index] := allocateEmpty();
+        operandsOf(&ast, node, &!parts);
+        let turned: Bool := isTwoSided(&ast, node) or isOf(&ast, node, AstIfExpression());
+        let count: Index := bufferLength(&parts);
+        var i: Index := 0;
+        while i < count do
+            var at: Index := i;
+            if turned then
+                at := (count - 1) - i;
+            end if;
+            liftOlds(&~ast, &~work, names, own, clause, nth(&parts, at));
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return nil;
+    end;
+
+    -- Makes every reading of result below a node a reading of the
+    -- temporary that holds the returned value.
+    generic [R: Region]
+    function substituteResult(ast: &![Ast, R], names: Names, own: Index, node: Index, temporary: Index): Unit is
+        if isOf(&ast, node, AstVariable()) or isOf(&ast, node, AstBorrowExpr()) or isOf(&ast, node, AstReborrow())
+            or isOf(&ast, node, AstPath()) or isOf(&ast, node, AstRefPath()) then
+            if hasSymbol(&ast, node, 2) then
+                if symbolOf(&ast, node, 2) = names.result_name then
+                    setSymbol(&~ast, node, 0, own);
+                    setSymbol(&~ast, node, 1, temporary);
+                    setSymbol(&~ast, node, 2, temporary);
+                    return nil;
+                end if;
+            end if;
+        end if;
+        var parts: Buffer[Index] := allocateEmpty();
+        operandsOf(&ast, node, &!parts);
+        let count: Index := bufferLength(&parts);
+        var i: Index := 0;
+        while i < count do
+            substituteResult(&~ast, names, own, nth(&parts, i), temporary);
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return nil;
+    end;
+
+    ---
+    --- The names a body changes
+    ---
+
+    generic [R: Region, P: Region]
+    function patternNames(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if isOf(a, node, AstPVar()) then
+            insertBack(&~out, symbolOf(a, node, 0));
+        else if isOf(a, node, AstPVariant()) then
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                patternNames(a, child, &~out);
+                child := nextSiblingOf(a, child);
+            end while;
+        end if;
+        return nil;
+    end;
+
+    -- The names the bindings below a node give their values.
+    generic [R: Region, P: Region]
+    function bindingNames(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isOf(a, child, AstBinding()) then
+                insertBack(&~out, symbolOf(a, child, 1));
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return nil;
+    end;
+
+    -- Every name a statement declares or assigns to.
+    generic [R: Region, P: Region]
+    function changedNames(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(a, node, AstLet()) or isOf(a, node, AstFor()) or isOf(a, node, AstLetTmp()) then
+            insertBack(&~out, symbolOf(a, node, 0));
+            if not isOf(a, node, AstLetTmp()) then
+                changedNames(a, lastChildOf(a, node), &~out);
+            end if;
+        else if isOf(a, node, AstBorrow()) then
+            insertBack(&~out, symbolOf(a, node, 1));
+            changedNames(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstDestructure()) then
+            bindingNames(a, node, &~out);
+            changedNames(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstWhen()) or isOf(a, node, AstWhile()) then
+            changedNames(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstIf()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                let first: Index := nextSiblingOf(a, condition);
+                if first /= 0 then
+                    changedNames(a, first, &~out);
+                    changedNames(a, nextSiblingOf(a, first), &~out);
+                end if;
+            end if;
+        else if isOf(a, node, AstBlock()) then
+            let first: Index := firstChildOf(a, node);
+            if first /= 0 then
+                changedNames(a, first, &~out);
+                changedNames(a, nextSiblingOf(a, first), &~out);
+            end if;
+        else if isOf(a, node, AstCase()) then
+            var arm: Index := firstChildOf(a, node);
+            while arm /= 0 do
+                if isOf(a, arm, AstWhenCase()) then
+                    bindingNames(a, arm, &~out);
+                    changedNames(a, lastChildOf(a, arm), &~out);
+                end if;
+                arm := nextSiblingOf(a, arm);
+            end while;
+        else if isOf(a, node, AstPatternCase()) then
+            var arm: Index := firstChildOf(a, node);
+            while arm /= 0 do
+                if isOf(a, arm, AstPatternWhen()) then
+                    let statements: Index := lastChildOf(a, arm);
+                    var pattern: Index := firstChildOf(a, arm);
+                    while (pattern /= 0) and (pattern /= statements) do
+                        patternNames(a, pattern, &~out);
+                        pattern := nextSiblingOf(a, pattern);
+                    end while;
+                    changedNames(a, statements, &~out);
+                end if;
+                arm := nextSiblingOf(a, arm);
+            end while;
+        else if isOf(a, node, AstAssign()) then
+            let target: Index := firstChildOf(a, node);
+            if target /= 0 then
+                if isOf(a, target, AstVariable()) or isOf(a, target, AstPath()) then
+                    insertBack(&~out, symbolOf(a, target, 2));
+                end if;
+            end if;
+        else if isOf(a, node, AstInitialAssign()) then
+            insertBack(&~out, symbolOf(a, node, 2));
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- Ranges of whole numbers
+    ---
+
+    -- The values a whole number can have, from the least to the most;
+    -- known says whether they are known at all.
+    record Range: Linear is
+        known: Bool;
+        low: BigInt;
+        high: BigInt;
+    end;
+
+    generic [G: Region]
+    function isKnownRange(range: &[Range, G]): Bool is
+        return range->known;
+    end;
+
+    generic [G: Region]
+    function lowOf(range: &[Range, G]): &[BigInt, G] is
+        return &(range->low);
+    end;
+
+    generic [G: Region]
+    function highOf(range: &[Range, G]): &[BigInt, G] is
+        return &(range->high);
+    end;
+
+    function unknownRange(): Range is
+        let low: BigInt := fromNat64(0);
+        let high: BigInt := fromNat64(0);
+        return Range(known => false, low => low, high => high);
+    end;
+
+    function dropRange(range: Range): Unit is
+        let { known: Bool, low: BigInt, high: BigInt } := range;
+        destroyBigInt(low);
+        destroyBigInt(high);
+        return nil;
+    end;
+
+    generic [G: Region, H: Region]
+    function lowerOf(x: &[BigInt, G], y: &[BigInt, H]): BigInt is
+        if compare(x, y) <= 0 then
+            return copyOf(x);
+        end if;
+        return copyOf(y);
+    end;
+
+    generic [G: Region, H: Region]
+    function upperOf(x: &[BigInt, G], y: &[BigInt, H]): BigInt is
+        if compare(x, y) >= 0 then
+            return copyOf(x);
+        end if;
+        return copyOf(y);
+    end;
+
+    -- The values of a type without a sign whose most is given.
+    function unsignedRange(most: Nat64): Range is
+        let low: BigInt := fromNat64(0);
+        let high: BigInt := fromNat64(most);
+        return Range(known => true, low => low, high => high);
+    end;
+
+    -- The values of a type with a sign that has half values below zero.
+    function signedRange(half: Nat64): Range is
+        let top: BigInt := fromNat64(half);
+        let one: BigInt := fromNat64(1);
+        let high: BigInt := subtract(&top, &one);
+        let low: BigInt := negate(&top);
+        destroyBigInt(top);
+        destroyBigInt(one);
+        return Range(known => true, low => low, high => high);
+    end;
+
+    -- The width of a type of whole numbers of a fixed width, with 100
+    -- added for one with a sign; 0 for any other type.
+    generic [R: Region]
+    function typeBits(a: &[Ast, R], names: Names, type_node: Index): Index is
+        if type_node = 0 then
+            return 0;
+        end if;
+        if not isOf(a, type_node, AstNamedType()) then
+            return 0;
+        end if;
+        if firstChildOf(a, type_node) /= 0 then
+            return 0;
+        end if;
+        let name: Index := symbolOf(a, type_node, 1);
+        if name = names.nat8 then
+            return 8;
+        else if name = names.nat16 then
+            return 16;
+        else if name = names.nat32 then
+            return 32;
+        else if name = names.nat64 then
+            return 64;
+        else if name = names.int8 then
+            return 108;
+        else if name = names.int16 then
+            return 116;
+        else if name = names.int32 then
+            return 132;
+        else if name = names.int64 then
+            return 164;
+        end if;
+        return 0;
+    end;
+
+    function rangeOfBits(bits: Index): Range is
+        if bits = 8 then
+            return unsignedRange(255);
+        else if bits = 16 then
+            return unsignedRange(65535);
+        else if bits = 32 then
+            return unsignedRange(4294967295);
+        else if bits = 64 then
+            return unsignedRange(18446744073709551615);
+        else if bits = 108 then
+            return signedRange(128);
+        else if bits = 116 then
+            return signedRange(32768);
+        else if bits = 132 then
+            return signedRange(2147483648);
+        else if bits = 164 then
+            return signedRange(9223372036854775808);
+        end if;
+        return unknownRange();
+    end;
+
+    generic [G: Region]
+    function negatedRange(range: &[Range, G]): Range is
+        if not isKnownRange(range) then
+            return unknownRange();
+        end if;
+        let low: BigInt := negate(highOf(range));
+        let high: BigInt := negate(lowOf(range));
+        return Range(known => true, low => low, high => high);
+    end;
+
+    -- The values the product of two ranges can have: between the least
+    -- and the most of the four products of their ends.
+    generic [G: Region, H: Region]
+    function productRange(left: &[Range, G], right: &[Range, H]): Range is
+        let first: BigInt := multiply(lowOf(left), lowOf(right));
+        let second: BigInt := multiply(lowOf(left), highOf(right));
+        let third: BigInt := multiply(highOf(left), lowOf(right));
+        let fourth: BigInt := multiply(highOf(left), highOf(right));
+        let low_early: BigInt := lowerOf(&first, &second);
+        let low_late: BigInt := lowerOf(&third, &fourth);
+        let low: BigInt := lowerOf(&low_early, &low_late);
+        let high_early: BigInt := upperOf(&first, &second);
+        let high_late: BigInt := upperOf(&third, &fourth);
+        let high: BigInt := upperOf(&high_early, &high_late);
+        destroyBigInt(first);
+        destroyBigInt(second);
+        destroyBigInt(third);
+        destroyBigInt(fourth);
+        destroyBigInt(low_early);
+        destroyBigInt(low_late);
+        destroyBigInt(high_early);
+        destroyBigInt(high_late);
+        return Range(known => true, low => low, high => high);
+    end;
+
+    -- The values an operator gives for two ranges.  A quotient and a
+    -- remainder are known only where the left is never below zero and
+    -- the right always above it.
+    generic [G: Region, H: Region]
+    function arithmeticRange(names: Names, operator: Index, left: &[Range, G], right: &[Range, H]): Range is
+        if not (isKnownRange(left) and isKnownRange(right)) then
+            return unknownRange();
+        end if;
+        if operator = names.plus then
+            let low: BigInt := add(lowOf(left), lowOf(right));
+            let high: BigInt := add(highOf(left), highOf(right));
+            return Range(known => true, low => low, high => high);
+        else if operator = names.minus then
+            let low: BigInt := subtract(lowOf(left), highOf(right));
+            let high: BigInt := subtract(highOf(left), lowOf(right));
+            return Range(known => true, low => low, high => high);
+        else if operator = names.times then
+            return productRange(left, right);
+        end if;
+        if isNegative(lowOf(left)) or isNegative(lowOf(right)) or isZero(lowOf(right)) then
+            return unknownRange();
+        end if;
+        if operator = names.over then
+            let low: BigInt := divide(lowOf(left), highOf(right));
+            let high: BigInt := divide(highOf(left), lowOf(right));
+            return Range(known => true, low => low, high => high);
+        end if;
+        let one: BigInt := fromNat64(1);
+        let below: BigInt := subtract(highOf(right), &one);
+        let low: BigInt := fromNat64(0);
+        let high: BigInt := lowerOf(highOf(left), &below);
+        destroyBigInt(one);
+        destroyBigInt(below);
+        return Range(known => true, low => low, high => high);
+    end;
+
+    -- Whether every value of one range is below every value of another:
+    -- 1 when it is, 2 when none is, 0 when that is not known.
+    generic [G: Region, H: Region]
+    function lessRanges(x: &[Range, G], y: &[Range, H]): Index is
+        if compare(highOf(x), lowOf(y)) < 0 then
+            return 1;
+        else if compare(lowOf(x), highOf(y)) >= 0 then
+            return 2;
+        end if;
+        return 0;
+    end;
+
+    generic [G: Region, H: Region]
+    function atMostRanges(x: &[Range, G], y: &[Range, H]): Index is
+        if compare(highOf(x), lowOf(y)) <= 0 then
+            return 1;
+        else if compare(lowOf(x), highOf(y)) > 0 then
+            return 2;
+        end if;
+        return 0;
+    end;
+
+    generic [G: Region, H: Region]
+    function equalRanges(x: &[Range, G], y: &[Range, H]): Index is
+        if (compare(lowOf(x), highOf(x)) = 0) and (compare(lowOf(y), highOf(y)) = 0) and (compare(lowOf(x), lowOf(y)) = 0) then
+            return 1;
+        else if (compare(highOf(x), lowOf(y)) < 0) or (compare(highOf(y), lowOf(x)) < 0) then
+            return 2;
+        end if;
+        return 0;
+    end;
+
+    -- The comparisons, by a number: 1 below, 2 at most, 3 above, 4 at
+    -- least, 5 equal, 6 not equal; 0 for a name that is none of them.
+    function comparisonCode(names: Names, operator: Index): Index is
+        if operator = names.less then
+            return 1;
+        else if operator = names.at_most then
+            return 2;
+        else if operator = names.more then
+            return 3;
+        else if operator = names.at_least then
+            return 4;
+        else if operator = names.equal then
+            return 5;
+        else if operator = names.unequal then
+            return 6;
+        end if;
+        return 0;
+    end;
+
+    -- The comparison that says the same with its sides exchanged.
+    function turnedRound(comparison: Index): Index is
+        if comparison = 1 then
+            return 3;
+        else if comparison = 2 then
+            return 4;
+        else if comparison = 3 then
+            return 1;
+        else if comparison = 4 then
+            return 2;
+        end if;
+        return comparison;
+    end;
+
+    generic [G: Region, H: Region]
+    function compareRanges(comparison: Index, x: &[Range, G], y: &[Range, H]): Index is
+        if comparison = 1 then
+            return lessRanges(x, y);
+        else if comparison = 2 then
+            return atMostRanges(x, y);
+        else if comparison = 3 then
+            return lessRanges(y, x);
+        else if comparison = 4 then
+            return atMostRanges(y, x);
+        else if comparison = 5 then
+            return equalRanges(x, y);
+        else if comparison = 6 then
+            let alike: Index := equalRanges(x, y);
+            if alike = 1 then
+                return 2;
+            else if alike = 2 then
+                return 1;
+            end if;
+        end if;
+        return 0;
+    end;
+
+    ---
+    --- Proofs of simple cases
+    ---
+
+    -- A node as a proof reads it, and what result stands for below it.
+    record Seen: Free is
+        node: Index;
+        by: Index;
+    end;
+
+    -- Whether every name of an expression is a parameter the body
+    -- leaves alone, read as it is written.
+    generic [R: Region, W: Region]
+    function plainKnown(a: &[Ast, R], work: &[Work, W], node: Index): Bool is
+        if isOf(a, node, AstInt()) or isOf(a, node, AstBool()) then
+            return true;
+        else if isOf(a, node, AstVariable()) then
+            return holds(knownOf(work), symbolOf(a, node, 2));
+        else if isOf(a, node, AstArithNegation()) or isOf(a, node, AstNegation()) then
+            return plainKnown(a, work, firstChildOf(a, node));
+        else if isTwoSided(a, node) then
+            let left: Index := firstChildOf(a, node);
+            if not plainKnown(a, work, left) then
+                return false;
+            end if;
+            return plainKnown(a, work, nextSiblingOf(a, left));
+        end if;
+        return false;
+    end;
+
+    -- What a proof reads for a node.  by is the node that stands for
+    -- result, 0 when nothing does.  A temporary of an old whose value
+    -- cannot have changed is what the old reads.
+    generic [R: Region, W: Region]
+    function resolve(a: &[Ast, R], work: &[Work, W], names: Names, node: Index, by: Index): Seen is
+        if not isOf(a, node, AstVariable()) then
+            return Seen(node => node, by => by);
+        end if;
+        let local: Index := symbolOf(a, node, 2);
+        if (by /= 0) and (local = names.result_name) then
+            return Seen(node => by, by => 0);
+        end if;
+        let olds: &[Buffer[Index], W] := oldsOf(work);
+        let count: Index := bufferLength(olds);
+        var i: Index := 0;
+        while i < count do
+            if nth(olds, i) = local then
+                let inner: Index := nth(olds, i + 1);
+                if plainKnown(a, work, inner) then
+                    return Seen(node => inner, by => 0);
+                end if;
+            end if;
+            i := i + 2;
+        end while;
+        return Seen(node => node, by => by);
+    end;
+
+    -- Whether a proof reads an expression at all: constants, variables,
+    -- the operators and the comparisons, joined by and, or and not.
+    generic [R: Region, W: Region]
+    function isSimple(a: &[Ast, R], work: &[Work, W], names: Names, node: Index, by: Index): Bool is
+        let seen: Seen := resolve(a, work, names, node, by);
+        let at: Index := seen.node;
+        if isOf(a, at, AstInt()) or isOf(a, at, AstBool()) or isOf(a, at, AstVariable()) then
+            return true;
+        else if isOf(a, at, AstArithNegation()) or isOf(a, at, AstNegation()) then
+            return isSimple(a, work, names, firstChildOf(a, at), seen.by);
+        else if isTwoSided(a, at) then
+            let left: Index := firstChildOf(a, at);
+            if not isSimple(a, work, names, left, seen.by) then
+                return false;
+            end if;
+            return isSimple(a, work, names, nextSiblingOf(a, left), seen.by);
+        end if;
+        return false;
+    end;
+
+    -- Whether an expression has the same value wherever it is read in
+    -- the function.
+    generic [R: Region, W: Region]
+    function isKnown(a: &[Ast, R], work: &[Work, W], names: Names, node: Index, by: Index): Bool is
+        let seen: Seen := resolve(a, work, names, node, by);
+        let at: Index := seen.node;
+        if isOf(a, at, AstInt()) or isOf(a, at, AstBool()) then
+            return true;
+        else if isOf(a, at, AstVariable()) then
+            return holds(knownOf(work), symbolOf(a, at, 2));
+        else if isOf(a, at, AstArithNegation()) or isOf(a, at, AstNegation()) then
+            return isKnown(a, work, names, firstChildOf(a, at), seen.by);
+        else if isTwoSided(a, at) then
+            let left: Index := firstChildOf(a, at);
+            if not isKnown(a, work, names, left, seen.by) then
+                return false;
+            end if;
+            return isKnown(a, work, names, nextSiblingOf(a, left), seen.by);
+        end if;
+        return false;
+    end;
+
+    -- Whether two expressions are written alike, as a proof reads them.
+    generic [R: Region, W: Region]
+    function same(a: &[Ast, R], work: &[Work, W], names: Names, left: Index, left_by: Index, right: Index, right_by: Index): Bool is
+        let x: Seen := resolve(a, work, names, left, left_by);
+        let y: Seen := resolve(a, work, names, right, right_by);
+        if not sameAstKind(kindOf(a, x.node), kindOf(a, y.node)) then
+            return false;
+        end if;
+        if isOf(a, x.node, AstInt()) or isOf(a, x.node, AstBool()) then
+            return symbolOf(a, x.node, 0) = symbolOf(a, y.node, 0);
+        else if isOf(a, x.node, AstVariable()) then
+            return (symbolOf(a, x.node, 0) = symbolOf(a, y.node, 0)) and (symbolOf(a, x.node, 1) = symbolOf(a, y.node, 1))
+                and (symbolOf(a, x.node, 2) = symbolOf(a, y.node, 2));
+        else if isOf(a, x.node, AstArithNegation()) or isOf(a, x.node, AstNegation()) then
+            return same(a, work, names, firstChildOf(a, x.node), x.by, firstChildOf(a, y.node), y.by);
+        else if isTwoSided(a, x.node) then
+            if isOf(a, x.node, AstArithmetic()) or isOf(a, x.node, AstComparison()) then
+                if symbolOf(a, x.node, 0) /= symbolOf(a, y.node, 0) then
+                    return false;
+                end if;
+            end if;
+            let x_left: Index := firstChildOf(a, x.node);
+            let y_left: Index := firstChildOf(a, y.node);
+            if not same(a, work, names, x_left, x.by, y_left, y.by) then
+                return false;
+            end if;
+            return same(a, work, names, nextSiblingOf(a, x_left), x.by, nextSiblingOf(a, y_left), y.by);
+        end if;
+        return false;
+    end;
+
+    -- The place of a name in the ranges; their count when it has none.
+    generic [W: Region]
+    function rangeIndex(work: &[Work, W], name: Index): Index is
+        let list: &[Buffer[Index], W] := rangeNamesOf(work);
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            if nth(list, i) = name then
+                return i;
+            end if;
+            i := i + 1;
+        end while;
+        return count;
+    end;
+
+    generic [R: Region]
+    function literalRange(a: &[Ast, R], node: Index): Range is
+        case parseDecimal(nameText(a, symbolOf(a, node, 0))) of
+            when Some(value as low: BigInt) do
+                let high: BigInt := copyOf(&low);
+                return Range(known => true, low => low, high => high);
+            when None do
+                return unknownRange();
+        end case;
+    end;
+
+    -- The values an expression can have, known when it is made of
+    -- constants, of the names that have a range and of the operators.
+    generic [R: Region, W: Region]
+    function interval(a: &[Ast, R], work: &[Work, W], names: Names, node: Index, by: Index): Range is
+        let seen: Seen := resolve(a, work, names, node, by);
+        let at: Index := seen.node;
+        if isOf(a, at, AstInt()) then
+            return literalRange(a, at);
+        else if isOf(a, at, AstVariable()) then
+            let index: Index := rangeIndex(work, symbolOf(a, at, 2));
+            if index < bufferLength(rangeNamesOf(work)) then
+                let low: BigInt := copyOf(nthRef(boundsOf(work), index * 2));
+                let high: BigInt := copyOf(nthRef(boundsOf(work), (index * 2) + 1));
+                return Range(known => true, low => low, high => high);
+            end if;
+            return unknownRange();
+        else if isOf(a, at, AstArithNegation()) then
+            let inner: Range := interval(a, work, names, firstChildOf(a, at), seen.by);
+            let negated: Range := negatedRange(&inner);
+            dropRange(inner);
+            return negated;
+        else if isOf(a, at, AstArithmetic()) then
+            let left_node: Index := firstChildOf(a, at);
+            let left: Range := interval(a, work, names, left_node, seen.by);
+            let right: Range := interval(a, work, names, nextSiblingOf(a, left_node), seen.by);
+            let made: Range := arithmeticRange(names, symbolOf(a, at, 0), &left, &right);
+            dropRange(left);
+            dropRange(right);
+            return made;
+        end if;
+        return unknownRange();
+    end;
+
+    -- Whether one comparison the requires state makes another true.
+    -- Both are read with below or at most, the sides exchanged for
+    -- above and at least.
+    generic [R: Region, W: Region]
+    function implies(a: &[Ast, R], work: &[Work, W], names: Names, row: Index, goal: Index, goal_left: Index, goal_right: Index,
+        by: Index): Bool is
+        let relations: &[Buffer[Index], W] := relationsOf(work);
+        var fact: Index := nth(relations, row);
+        var fact_left: Index := nth(relations, row + 1);
+        var fact_right: Index := nth(relations, row + 2);
+        if (fact = 3) or (fact = 4) then
+            fact := fact - 2;
+            fact_left := nth(relations, row + 2);
+            fact_right := nth(relations, row + 1);
+        end if;
+        var wanted: Index := goal;
+        var wanted_left: Index := goal_left;
+        var wanted_right: Index := goal_right;
+        if (goal = 3) or (goal = 4) then
+            wanted := goal - 2;
+            wanted_left := goal_right;
+            wanted_right := goal_left;
+        end if;
+        var one_way: Bool := false;
+        var either_way: Bool := false;
+        if (fact = 1) and ((wanted = 1) or (wanted = 2)) then
+            one_way := true;
+        else if (fact = 2) and (wanted = 2) then
+            one_way := true;
+        else if (fact = 1) and (wanted = 6) then
+            either_way := true;
+        else if (fact = 6) and (wanted = 6) then
+            either_way := true;
+        else if (fact = 5) and ((wanted = 5) or (wanted = 2)) then
+            either_way := true;
+        end if;
+        if not (one_way or either_way) then
+            return false;
+        end if;
+        if same(a, work, names, fact_left, 0, wanted_left, by) then
+            if same(a, work, names, fact_right, 0, wanted_right, by) then
+                return true;
+            end if;
+        end if;
+        if either_way then
+            if same(a, work, names, fact_left, 0, wanted_right, by) then
+                return same(a, work, names, fact_right, 0, wanted_left, by);
+            end if;
+        end if;
+        return false;
+    end;
+
+    -- Whether a condition holds for every value the parameters can
+    -- have: 1 when it does, 2 when it never does, 0 when that is not
+    -- known.
+    generic [R: Region, W: Region]
+    function truth(a: &[Ast, R], work: &[Work, W], names: Names, node: Index, by: Index): Index is
+        let seen: Seen := resolve(a, work, names, node, by);
+        let at: Index := seen.node;
+        if isOf(a, at, AstBool()) then
+            if symbolOf(a, at, 0) = names.true_name then
+                return 1;
+            end if;
+            return 2;
+        else if isOf(a, at, AstNegation()) then
+            let inner: Index := truth(a, work, names, firstChildOf(a, at), seen.by);
+            if inner = 1 then
+                return 2;
+            else if inner = 2 then
+                return 1;
+            end if;
+            return 0;
+        else if isOf(a, at, AstConjunction()) or isOf(a, at, AstDisjunction()) then
+            let left_node: Index := firstChildOf(a, at);
+            let left: Index := truth(a, work, names, left_node, seen.by);
+            let right: Index := truth(a, work, names, nextSiblingOf(a, left_node), seen.by);
+            var decides: Index := 1;
+            var other: Index := 2;
+            if isOf(a, at, AstConjunction()) then
+                decides := 2;
+                other := 1;
+            end if;
+            if (left = decides) or (right = decides) then
+                return decides;
+            else if (left = other) and (right = other) then
+                return other;
+            end if;
+            return 0;
+        else if isOf(a, at, AstComparison()) then
+            let comparison: Index := comparisonCode(names, symbolOf(a, at, 0));
+            let left_node: Index := firstChildOf(a, at);
+            let right_node: Index := nextSiblingOf(a, left_node);
+            if isKnown(a, work, names, left_node, seen.by) and isKnown(a, work, names, right_node, seen.by) then
+                if same(a, work, names, left_node, seen.by, right_node, seen.by) then
+                    if (comparison = 5) or (comparison = 2) or (comparison = 4) then
+                        return 1;
+                    end if;
+                    return 2;
+                end if;
+            end if;
+            let rows: Index := bufferLength(relationsOf(work));
+            var row: Index := 0;
+            while row < rows do
+                if implies(a, work, names, row, comparison, left_node, right_node, seen.by) then
+                    return 1;
+                end if;
+                row := row + 3;
+            end while;
+            let left: Range := interval(a, work, names, left_node, seen.by);
+            let right: Range := interval(a, work, names, right_node, seen.by);
+            var found: Index := 0;
+            if isKnownRange(&left) and isKnownRange(&right) then
+                found := compareRanges(comparison, &left, &right);
+            end if;
+            dropRange(left);
+            dropRange(right);
+            return found;
+        end if;
+        return 0;
+    end;
+
+    -- The comparisons a condition is the conjunction of.
+    generic [R: Region, P: Region]
+    function conjunctsOf(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if isOf(a, node, AstConjunction()) then
+            let left: Index := firstChildOf(a, node);
+            conjunctsOf(a, left, &~out);
+            conjunctsOf(a, nextSiblingOf(a, left), &~out);
+        else
+            insertBack(&~out, node);
+        end if;
+        return nil;
+    end;
+
+    generic [G: Region, H: Region, I: Region]
+    function tightLow(comparison: Index, now: &[BigInt, G], value: &[BigInt, H], above: &[BigInt, I]): BigInt is
+        if comparison = 3 then
+            return upperOf(now, above);
+        else if (comparison = 4) or (comparison = 5) then
+            return upperOf(now, value);
+        end if;
+        return copyOf(now);
+    end;
+
+    generic [G: Region, H: Region, I: Region]
+    function tightHigh(comparison: Index, now: &[BigInt, G], value: &[BigInt, H], below: &[BigInt, I]): BigInt is
+        if comparison = 1 then
+            return lowerOf(now, below);
+        else if (comparison = 2) or (comparison = 5) then
+            return lowerOf(now, value);
+        end if;
+        return copyOf(now);
+    end;
+
+    -- Narrows the range of a name by a comparison with a range of one
+    -- value.
+    generic [W: Region, G: Region]
+    function tighten(work: &![Work, W], index: Index, comparison: Index, with: &[Range, G]): Unit is
+        if compare(lowOf(with), highOf(with)) /= 0 then
+            return nil;
+        end if;
+        let one: BigInt := fromNat64(1);
+        let below: BigInt := subtract(lowOf(with), &one);
+        let above: BigInt := add(lowOf(with), &one);
+        let low_now: BigInt := copyOf(nthRef(boundsOf(&work), index * 2));
+        let high_now: BigInt := copyOf(nthRef(boundsOf(&work), (index * 2) + 1));
+        let low: BigInt := tightLow(comparison, &low_now, lowOf(with), &above);
+        let high: BigInt := tightHigh(comparison, &high_now, lowOf(with), &below);
+        destroyBigInt(swapNth(boundsMut(&~work), index * 2, low));
+        destroyBigInt(swapNth(boundsMut(&~work), (index * 2) + 1, high));
+        destroyBigInt(one);
+        destroyBigInt(below);
+        destroyBigInt(above);
+        destroyBigInt(low_now);
+        destroyBigInt(high_now);
+        return nil;
+    end;
+
+    -- Narrows the range of the name on one side of a comparison by the
+    -- range of the other side.  The answer says whether the name has a
+    -- range and the other side one too.
+    generic [R: Region, W: Region]
+    function narrowSide(a: &[Ast, R], work: &![Work, W], names: Names, comparison: Index, name_side: Index, other_side: Index): Bool is
+        if not isOf(a, name_side, AstVariable()) then
+            return false;
+        end if;
+        let index: Index := rangeIndex(&work, symbolOf(a, name_side, 2));
+        if index >= bufferLength(rangeNamesOf(&work)) then
+            return false;
+        end if;
+        let other: Range := interval(a, &work, names, other_side, 0);
+        let usable: Bool := isKnownRange(&other);
+        if usable then
+            tighten(&~work, index, comparison, &other);
+        end if;
+        dropRange(other);
+        return usable;
+    end;
+
+    -- What one comparison of the requires says at the entrance.
+    generic [R: Region, W: Region]
+    function narrow(a: &[Ast, R], work: &![Work, W], names: Names, node: Index): Unit is
+        if not isOf(a, node, AstComparison()) then
+            return nil;
+        end if;
+        if not isSimple(a, &work, names, node, 0) then
+            return nil;
+        end if;
+        let comparison: Index := comparisonCode(names, symbolOf(a, node, 0));
+        let left: Index := firstChildOf(a, node);
+        let right: Index := nextSiblingOf(a, left);
+        let left_known: Bool := isKnown(a, &work, names, left, 0);
+        let right_known: Bool := isKnown(a, &work, names, right, 0);
+        if left_known and right_known then
+            insertBack(relationsMut(&~work), comparison);
+            insertBack(relationsMut(&~work), left);
+            insertBack(relationsMut(&~work), right);
+        end if;
+        let done: Bool := narrowSide(a, &~work, names, comparison, left, right);
+        if not done then
+            ignore(narrowSide(a, &~work, names, turnedRound(comparison), right, left));
+        end if;
+        return nil;
+    end;
+
+    -- What the types of the parameters and the requires say at the
+    -- entrance of a function.
+    generic [R: Region, W: Region, P: Region]
+    function enter(a: &[Ast, R], work: &![Work, W], names: Names, parameters: &[Buffer[Index], P], statements: Index): Unit is
+        var changed: Buffer[Index] := allocateEmpty();
+        changedNames(a, statements, &!changed);
+        let count: Index := bufferLength(parameters);
+        var i: Index := 0;
+        while i < count do
+            let parameter: Index := nth(parameters, i);
+            let name: Index := symbolOf(a, parameter, 0);
+            if not holds(&changed, name) then
+                insertBack(knownMut(&~work), name);
+                let bits: Index := typeBits(a, names, firstChildOf(a, parameter));
+                if bits /= 0 then
+                    let range: Range := rangeOfBits(bits);
+                    let { known: Bool, low: BigInt, high: BigInt } := range;
+                    insertBack(rangeNamesMut(&~work), name);
+                    insertBack(boundsMut(&~work), low);
+                    insertBack(boundsMut(&~work), high);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        destroyFree(changed);
+        var parts: Buffer[Index] := allocateEmpty();
+        let clauses: Index := bufferLength(neededOf(&work));
+        i := 0;
+        while i < clauses do
+            let condition: Index := nth(neededOf(&work), i + 1);
+            conjunctsOf(a, condition, &!parts);
+            i := i + 2;
+        end while;
+        let part_count: Index := bufferLength(&parts);
+        i := 0;
+        while i < part_count do
+            narrow(a, &~work, names, nth(&parts, i));
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return nil;
+    end;
+
+    -- Whether an ensures holds at a return of a value.  result is the
+    -- returned expression, and, where that has a range, also a value of
+    -- that range within the type of the result, since a value that does
+    -- not fit stopped the programme before it came back.
+    generic [R: Region, W: Region]
+    function proved(a: &[Ast, R], work: &![Work, W], job: Job, returned: Index, condition: Index): Bool is
+        let names: Names := job.names;
+        if not isSimple(a, &work, names, condition, 0) then
+            return false;
+        end if;
+        if not isSimple(a, &work, names, returned, 0) then
+            return false;
+        end if;
+        if truth(a, &work, names, condition, returned) = 1 then
+            return true;
+        end if;
+        let bits: Index := typeBits(a, names, job.result_type);
+        if bits = 0 then
+            return false;
+        end if;
+        let value: Range := interval(a, &work, names, returned, 0);
+        if not isKnownRange(&value) then
+            dropRange(value);
+            return false;
+        end if;
+        let fits: Range := rangeOfBits(bits);
+        let low: BigInt := upperOf(lowOf(&fits), lowOf(&value));
+        let high: BigInt := lowerOf(highOf(&fits), highOf(&value));
+        dropRange(value);
+        dropRange(fits);
+        insertBack(rangeNamesMut(&~work), names.returned);
+        insertBack(boundsMut(&~work), low);
+        insertBack(boundsMut(&~work), high);
+        insertBack(knownMut(&~work), names.returned);
+        let found: Index := truth(a, &work, names, condition, job.returned);
+        ignore(removeLast(knownMut(&~work)));
+        destroyBigInt(removeLast(boundsMut(&~work)));
+        destroyBigInt(removeLast(boundsMut(&~work)));
+        ignore(removeLast(rangeNamesMut(&~work)));
+        return found = 1;
+    end;
+
+    ---
+    --- The checks at a return
+    ---
+
+    -- Makes a return the block that holds the returned value in a
+    -- temporary, checks every ensures and returns the temporary.
+    generic [R: Region, W: Region]
+    function ensuresAt(ast: &![Ast, R], work: &![Work, W], job: Job, at: Index): Unit is
+        let names: Names := job.names;
+        let returned: Index := openReturn(&~ast, at);
+        let held: Index := fresh(&~ast, &~work);
+        var steps: Buffer[Index] := allocateEmpty();
+        let cast: Index := typecastNode(&~ast, returned, job.result_type);
+        let first: Index := letTmp(&~ast, held, cast);
+        insertBack(&!steps, first);
+        let count: Index := bufferLength(promisedOf(&work));
+        var i: Index := 0;
+        while i < count do
+            let clause: Index := nth(promisedOf(&work), i);
+            let condition: Index := nth(promisedOf(&work), i + 1);
+            let temporary: Index := fresh(&~ast, &~work);
+            noteCondition(&~work, temporary, 2, clause);
+            let shown: Bool := proved(&ast, &~work, job, returned, condition);
+            let copied: Index := copyTree(&~ast, condition);
+            substituteResult(&~ast, names, job.own, copied, held);
+            if shown then
+                let step: Index := addNode(&~ast, AstBlock());
+                samePlace(&~ast, step, clause);
+                let kept: Index := letTmp(&~ast, temporary, copied);
+                appendChild(&~ast, step, kept);
+                let unused: Index := addNode(&~ast, AstDiscarding());
+                samePlace(&~ast, unused, clause);
+                let read: Index := variableNode(&~ast, job.own, temporary);
+                appendChild(&~ast, unused, read);
+                appendChild(&~ast, step, unused);
+                insertBack(&!steps, step);
+            else
+                reportEnsures(&ast, job, clause, at, reportMut(&~work));
+                var text: Buffer[Nat8] := allocateEmpty();
+                ensuresMessage(&ast, job, clause, &!text);
+                let failure: Index := abortCall(&~ast, names, &text);
+                destroyFree(text);
+                let step: Index := checkStatement(&~ast, job.own, clause, temporary, copied, failure);
+                insertBack(&!steps, step);
+            end if;
+            i := i + 2;
+        end while;
+        let value: Index := variableNode(&~ast, job.own, held);
+        let last: Index := returnOf(&~ast, at, value);
+        let rest: Index := chainFrom(&~ast, at, &steps, 1, last);
+        appendChild(&~ast, at, first);
+        appendChild(&~ast, at, rest);
+        destroyFree(steps);
+        return nil;
+    end;
+
+    -- Adds the checks of every invariant of a record for the value a
+    -- name reads.  parameter is the name of the parameter the value is,
+    -- 0 for the result.
+    generic [R: Region, W: Region, Q: Region, P: Region]
+    function checksOf(ast: &![Ast, R], work: &![Work, W], job: Job, checkers: &[Buffer[Index], Q], record_name: Index,
+        parameter: Index, reads: Index, steps: &![Buffer[Index], P]): Unit is
+        let names: Names := job.names;
+        let count: Index := bufferLength(checkers);
+        var row: Index := 0;
+        while row < count do
+            if nth(checkers, row) = record_name then
+                let clause: Index := nth(checkers, row + 1);
+                let checker: Index := nth(checkers, row + 2);
+                let temporary: Index := fresh(&~ast, &~work);
+                var text: Buffer[Nat8] := allocateEmpty();
+                invariantMessage(&ast, job, clause, record_name, parameter, &!text);
+                let failure: Index := abortCall(&~ast, names, &text);
+                destroyFree(text);
+                let call: Index := addNode(&~ast, AstCall());
+                setSymbol(&~ast, call, 0, job.own);
+                setSymbol(&~ast, call, 1, checker);
+                setSymbol(&~ast, call, 2, checker);
+                let lent: Index := addNode(&~ast, AstBorrowExpr());
+                setSymbol(&~ast, lent, 0, job.own);
+                setSymbol(&~ast, lent, 1, reads);
+                setSymbol(&~ast, lent, 2, reads);
+                setSymbol(&~ast, lent, 3, names.read);
+                appendChild(&~ast, call, lent);
+                let step: Index := checkStatement(&~ast, job.own, clause, temporary, call, failure);
+                insertBack(&~steps, step);
+            end if;
+            row := row + 3;
+        end while;
+        return nil;
+    end;
+
+    -- The arm of a case over the returned value that takes one field
+    -- out under a temporary.  The answer is the arm, without its
+    -- statements.
+    generic [R: Region]
+    function armOf(ast: &![Ast, R], case_name: Index, field: Index, temporary: Index, type_node: Index): Index is
+        let made: Index := addNode(&~ast, AstWhenCase());
+        setSymbol(&~ast, made, 0, case_name);
+        let binding: Index := addNode(&~ast, AstBinding());
+        setSymbol(&~ast, binding, 0, field);
+        setSymbol(&~ast, binding, 1, temporary);
+        let copied: Index := copyTree(&~ast, type_node);
+        appendChild(&~ast, binding, copied);
+        appendChild(&~ast, made, binding);
+        return made;
+    end;
+
+    -- The return of a case of the result type built again of one field,
+    -- or of none when field is 0.
+    generic [R: Region]
+    function rebuilt(ast: &![Ast, R], job: Job, at: Index, case_name: Index, field: Index, temporary: Index): Index is
+        let call: Index := pervasiveCall(&~ast, job.names, case_name);
+        if field /= 0 then
+            let argument: Index := addNode(&~ast, AstArgument());
+            setSymbol(&~ast, argument, 0, field);
+            let read: Index := variableNode(&~ast, job.own, temporary);
+            appendChild(&~ast, argument, read);
+            appendChild(&~ast, call, argument);
+        end if;
+        let cast: Index := typecastNode(&~ast, call, job.result_type);
+        return returnOf(&~ast, at, cast);
+    end;
+
+    -- Makes a return the block that holds the returned value in a
+    -- temporary, checks the invariants of the parameters and of the
+    -- result, and returns the value.  A record an Option or an Either
+    -- holds is taken out, checked and put back.
+    generic [R: Region, W: Region, Q: Region]
+    function invariantsAt(ast: &![Ast, R], work: &![Work, W], job: Job, checkers: &[Buffer[Index], Q], at: Index): Unit is
+        let names: Names := job.names;
+        let returned: Index := openReturn(&~ast, at);
+        let held: Index := fresh(&~ast, &~work);
+        var steps: Buffer[Index] := allocateEmpty();
+        let cast: Index := typecastNode(&~ast, returned, job.result_type);
+        let first: Index := letTmp(&~ast, held, cast);
+        insertBack(&!steps, first);
+        let count: Index := bufferLength(targetsOf(&work));
+        var i: Index := 0;
+        while i < count do
+            let record_name: Index := nth(targetsOf(&work), i);
+            let parameter: Index := nth(targetsOf(&work), i + 1);
+            checksOf(&~ast, &~work, job, checkers, record_name, parameter, parameter, &!steps);
+            i := i + 2;
+        end while;
+        var last: Index := 0;
+        if job.shape < 2 then
+            if job.shape = 1 then
+                checksOf(&~ast, &~work, job, checkers, job.shape_record, 0, held, &!steps);
+            end if;
+            let value: Index := variableNode(&~ast, job.own, held);
+            last := returnOf(&~ast, at, value);
+        else
+            let taken: Index := fresh(&~ast, &~work);
+            var good_case: Index := names.some;
+            var good_field: Index := names.value;
+            var other: Index := 0;
+            if job.shape = 3 then
+                good_case := names.right;
+                good_field := internName(&~ast, "right");
+                let left_field: Index := internName(&~ast, "left");
+                let failed: Index := fresh(&~ast, &~work);
+                other := armOf(&~ast, names.left, left_field, failed, job.shape_left);
+                let again: Index := rebuilt(&~ast, job, at, names.left, left_field, failed);
+                appendChild(&~ast, other, again);
+            else
+                other := addNode(&~ast, AstWhenCase());
+                setSymbol(&~ast, other, 0, names.none);
+                let again: Index := rebuilt(&~ast, job, at, names.none, 0, 0);
+                appendChild(&~ast, other, again);
+            end if;
+            let good: Index := armOf(&~ast, good_case, good_field, taken, job.shape_inner);
+            var inner_steps: Buffer[Index] := allocateEmpty();
+            checksOf(&~ast, &~work, job, checkers, job.shape_record, 0, taken, &!inner_steps);
+            let back: Index := rebuilt(&~ast, job, at, good_case, good_field, taken);
+            let statements: Index := chainFrom(&~ast, at, &inner_steps, 0, back);
+            destroyFree(inner_steps);
+            appendChild(&~ast, good, statements);
+            last := addNode(&~ast, AstCase());
+            samePlace(&~ast, last, at);
+            let value: Index := variableNode(&~ast, job.own, held);
+            appendChild(&~ast, last, value);
+            appendChild(&~ast, last, good);
+            appendChild(&~ast, last, other);
+        end if;
+        let rest: Index := chainFrom(&~ast, at, &steps, 1, last);
+        appendChild(&~ast, at, first);
+        appendChild(&~ast, at, rest);
+        destroyFree(steps);
+        return nil;
+    end;
+
+    -- Rewrites every return below a statement: with the checks of the
+    -- ensures when invariants is false, with those of the invariants
+    -- when it is true.  Of the two branches of a choice and the two
+    -- statements of a block the later is visited first.
+    generic [R: Region, W: Region, Q: Region]
+    function walkReturns(ast: &![Ast, R], work: &![Work, W], job: Job, checkers: &[Buffer[Index], Q], node: Index,
+        invariants: Bool): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(&ast, node, AstReturn()) then
+            if invariants then
+                invariantsAt(&~ast, &~work, job, checkers, node);
+            else
+                ensuresAt(&~ast, &~work, job, node);
+            end if;
+        else if isOf(&ast, node, AstLet()) or isOf(&ast, node, AstDestructure()) or isOf(&ast, node, AstWhen())
+            or isOf(&ast, node, AstWhile()) or isOf(&ast, node, AstFor()) or isOf(&ast, node, AstBorrow()) then
+            let statements: Index := lastChildOf(&ast, node);
+            walkReturns(&~ast, &~work, job, checkers, statements, invariants);
+        else if isOf(&ast, node, AstIf()) then
+            let condition: Index := firstChildOf(&ast, node);
+            if condition /= 0 then
+                let first: Index := nextSiblingOf(&ast, condition);
+                if first /= 0 then
+                    let second: Index := nextSiblingOf(&ast, first);
+                    walkReturns(&~ast, &~work, job, checkers, second, invariants);
+                    walkReturns(&~ast, &~work, job, checkers, first, invariants);
+                end if;
+            end if;
+        else if isOf(&ast, node, AstBlock()) then
+            let first: Index := firstChildOf(&ast, node);
+            if first /= 0 then
+                let second: Index := nextSiblingOf(&ast, first);
+                walkReturns(&~ast, &~work, job, checkers, second, invariants);
+                walkReturns(&~ast, &~work, job, checkers, first, invariants);
+            end if;
+        else if isOf(&ast, node, AstCase()) or isOf(&ast, node, AstPatternCase()) then
+            var arm: Index := firstChildOf(&ast, node);
+            while arm /= 0 do
+                let next: Index := nextSiblingOf(&ast, arm);
+                if isOf(&ast, arm, AstWhenCase()) or isOf(&ast, arm, AstPatternWhen()) then
+                    let statements: Index := lastChildOf(&ast, arm);
+                    walkReturns(&~ast, &~work, job, checkers, statements, invariants);
+                end if;
+                arm := next;
+            end while;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- A function
+    ---
+
+    -- The name of the record of this module with invariants that a type
+    -- is; 0 when it is none.
+    generic [R: Region, Q: Region]
+    function invariantNamed(a: &[Ast, R], checkers: &[Buffer[Index], Q], own: Index, type_node: Index): Index is
+        if type_node = 0 then
+            return 0;
+        end if;
+        if not isOf(a, type_node, AstNamedType()) then
+            return 0;
+        end if;
+        if symbolOf(a, type_node, 0) /= own then
+            return 0;
+        end if;
+        let name: Index := symbolOf(a, type_node, 1);
+        let count: Index := bufferLength(checkers);
+        var row: Index := 0;
+        while row < count do
+            if nth(checkers, row) = name then
+                return name;
+            end if;
+            row := row + 3;
+        end while;
+        return 0;
+    end;
+
+    -- Where a record with invariants stands in the result type of a
+    -- function, written into its job.
+    generic [R: Region, Q: Region]
+    function shaped(a: &[Ast, R], checkers: &[Buffer[Index], Q], job: Job): Job is
+        let names: Names := job.names;
+        let result_type: Index := job.result_type;
+        var shape: Index := 0;
+        var shape_record: Index := 0;
+        var shape_inner: Index := 0;
+        var shape_left: Index := 0;
+        if result_type /= 0 then
+            if isOf(a, result_type, AstNamedType()) then
+                let first: Index := firstChildOf(a, result_type);
+                var second: Index := 0;
+                var third: Index := 0;
+                if first /= 0 then
+                    second := nextSiblingOf(a, first);
+                end if;
+                if second /= 0 then
+                    third := nextSiblingOf(a, second);
+                end if;
+                let in_pervasive: Bool := symbolOf(a, result_type, 0) = names.pervasive;
+                let name: Index := symbolOf(a, result_type, 1);
+                if in_pervasive and (name = names.option) and (first /= 0) and (second = 0) then
+                    shape_record := invariantNamed(a, checkers, job.own, first);
+                    if shape_record /= 0 then
+                        shape := 2;
+                        shape_inner := first;
+                    end if;
+                else if in_pervasive and (name = names.either) and (second /= 0) and (third = 0) then
+                    shape_record := invariantNamed(a, checkers, job.own, second);
+                    if shape_record /= 0 then
+                        shape := 3;
+                        shape_inner := second;
+                        shape_left := first;
+                    end if;
+                else
+                    shape_record := invariantNamed(a, checkers, job.own, result_type);
+                    if shape_record /= 0 then
+                        shape := 1;
+                    end if;
+                end if;
+            end if;
+        end if;
+        return Job(names => names, own => job.own, function_node => job.function_node, function_name => job.function_name,
+            result_type => result_type, returned => job.returned, shape => shape, shape_record => shape_record,
+            shape_inner => shape_inner, shape_left => shape_left);
+    end;
+
+    -- Whether a child of a function is one of its statements.
+    generic [R: Region]
+    function isStatement(a: &[Ast, R], node: Index): Bool is
+        return not (isOf(a, node, AstDoc()) or isOf(a, node, AstPragma()) or isOf(a, node, AstRaises())
+            or isOf(a, node, AstTypeParameter()) or isOf(a, node, AstParameter()) or isOf(a, node, AstRequires())
+            or isOf(a, node, AstEnsures()) or isTypeNode(a, node));
+    end;
+
+    -- Rewrites the requires and the ensures of a function: the requires
+    -- become checks before its statements, the olds are read after
+    -- them, every return checks the ensures, and the clauses leave the
+    -- function.  parts are the children of the function, parameters
+    -- its parameters without the place of the call.  The answer is the
+    -- statements the function then has.
+    generic [R: Region, W: Region, P: Region, Q: Region, C: Region]
+    function rewriteClauses(ast: &![Ast, R], work: &![Work, W], job: Job, parts: &[Buffer[Index], P],
+        parameters: &[Buffer[Index], Q], checkers: &[Buffer[Index], C], statements: Index): Index is
+        let names: Names := job.names;
+        let function_node: Index := job.function_node;
+        let part_count: Index := bufferLength(parts);
+        var i: Index := 0;
+        while i < part_count do
+            let part: Index := nth(parts, i);
+            if isOf(&ast, part, AstRequires()) then
+                let condition: Index := takeChildren(&~ast, part);
+                insertBack(neededMut(&~work), part);
+                insertBack(neededMut(&~work), condition);
+            else if isOf(&ast, part, AstEnsures()) then
+                let condition: Index := takeChildren(&~ast, part);
+                insertBack(promisedMut(&~work), part);
+                insertBack(promisedMut(&~work), condition);
+            end if;
+            i := i + 1;
+        end while;
+        let promised_count: Index := bufferLength(promisedOf(&work));
+        i := 0;
+        while i < promised_count do
+            let promise: Index := nth(promisedOf(&work), i);
+            let condition: Index := nth(promisedOf(&work), i + 1);
+            liftOlds(&~ast, &~work, names, job.own, promise, condition);
+            i := i + 2;
+        end while;
+        var steps: Buffer[Index] := allocateEmpty();
+        let needed_count: Index := bufferLength(neededOf(&work));
+        i := 0;
+        while i < needed_count do
+            let clause: Index := nth(neededOf(&work), i);
+            let condition: Index := nth(neededOf(&work), i + 1);
+            let temporary: Index := fresh(&~ast, &~work);
+            noteCondition(&~work, temporary, 1, clause);
+            reportRequires(&ast, job, clause, reportMut(&~work));
+            var text: Buffer[Nat8] := allocateEmpty();
+            requiresMessage(&ast, job, clause, &!text);
+            let failure: Index := pervasiveCall(&~ast, names, names.failed);
+            let message: Index := stringNode(&~ast, &text);
+            destroyFree(text);
+            appendChild(&~ast, failure, message);
+            let site: Index := variableNode(&~ast, job.own, names.site);
+            appendChild(&~ast, failure, site);
+            let step: Index := checkStatement(&~ast, job.own, clause, temporary, condition, failure);
+            insertBack(&!steps, step);
+            i := i + 2;
+        end while;
+        let old_count: Index := bufferLength(oldsOf(&work));
+        i := 0;
+        while i < old_count do
+            let temporary: Index := nth(oldsOf(&work), i);
+            let inner: Index := nth(oldsOf(&work), i + 1);
+            let step: Index := letTmp(&~ast, temporary, inner);
+            insertBack(&!steps, step);
+            i := i + 2;
+        end while;
+        enter(&ast, &~work, names, parameters, statements);
+        if promised_count > 0 then
+            walkReturns(&~ast, &~work, job, checkers, statements, false);
+        end if;
+        let wrapped: Index := chainFrom(&~ast, function_node, &steps, 0, statements);
+        destroyFree(steps);
+        ignore(takeChildren(&~ast, function_node));
+        i := 0;
+        while i < part_count do
+            let part: Index := nth(parts, i);
+            if part = statements then
+                appendChild(&~ast, function_node, wrapped);
+            else if not (isOf(&ast, part, AstRequires()) or isOf(&ast, part, AstEnsures())) then
+                appendChild(&~ast, function_node, part);
+            end if;
+            i := i + 1;
+        end while;
+        return wrapped;
+    end;
+
+    -- Rewrites one function of the module.
+    generic [R: Region, W: Region, Q: Region]
+    function rewriteFunction(ast: &![Ast, R], work: &![Work, W], names: Names, own: Index, checkers: &[Buffer[Index], Q],
+        interfaced: Bool, returned: Index, function_node: Index): Unit is
+        var parts: Buffer[Index] := allocateEmpty();
+        var parameters: Buffer[Index] := allocateEmpty();
+        var result_type: Index := 0;
+        var statements: Index := 0;
+        var clauses: Bool := false;
+        var child: Index := firstChildOf(&ast, function_node);
+        while child /= 0 do
+            insertBack(&!parts, child);
+            if isOf(&ast, child, AstParameter()) then
+                if symbolOf(&ast, child, 0) /= names.site then
+                    insertBack(&!parameters, child);
+                end if;
+            else if isOf(&ast, child, AstRequires()) or isOf(&ast, child, AstEnsures()) then
+                clauses := true;
+            else if isTypeNode(&ast, child) then
+                if result_type = 0 then
+                    result_type := child;
+                end if;
+            end if;
+            statements := 0;
+            if isStatement(&ast, child) then
+                statements := child;
+            end if;
+            child := nextSiblingOf(&ast, child);
+        end while;
+        if (statements /= 0) and (result_type /= 0) then
+            nextFunction(&~work);
+            let plain: Job := Job(names => names, own => own, function_node => function_node,
+                function_name => symbolOf(&ast, function_node, 0), result_type => result_type, returned => returned, shape => 0,
+                shape_record => 0, shape_inner => 0, shape_left => 0);
+            if clauses then
+                statements := rewriteClauses(&~ast, &~work, plain, &parts, &parameters, checkers, statements);
+            end if;
+            let public: Bool := symbolOf(&ast, function_node, 1) = names.vis_public;
+            if interfaced and public and (bufferLength(checkers) > 0) then
+                let job: Job := shaped(&ast, checkers, plain);
+                let count: Index := bufferLength(&parameters);
+                var i: Index := 0;
+                while i < count do
+                    let parameter: Index := nth(&parameters, i);
+                    let type_node: Index := firstChildOf(&ast, parameter);
+                    if type_node /= 0 then
+                        if isOf(&ast, type_node, AstWriteRef()) then
+                            let record_name: Index := invariantNamed(&ast, checkers, own, firstChildOf(&ast, type_node));
+                            if record_name /= 0 then
+                                insertBack(targetsMut(&~work), record_name);
+                                insertBack(targetsMut(&~work), symbolOf(&ast, parameter, 0));
+                            end if;
+                        end if;
+                    end if;
+                    i := i + 1;
+                end while;
+                if (job.shape /= 0) or (bufferLength(targetsOf(&work)) > 0) then
+                    walkReturns(&~ast, &~work, job, checkers, statements, true);
+                end if;
+            end if;
+        end if;
+        destroyFree(parts);
+        destroyFree(parameters);
+        return nil;
+    end;
+
+    generic [R: Region, Q: Region, T: Region, U: Region]
+    function rewriteContracts(ast: &![Ast, R], checkers: &[Buffer[Index], Q], report: &![Buffer[Nat8], T],
+        conditions: &![Buffer[Index], U], combined: Index, interfaced: Bool, counter: Index): Index is
+        let names: Names := makeNames(&~ast);
+        let own: Index := symbolOf(&ast, combined, 0);
+        var node: Index := 0;
+        let returned: Index := variableNode(&~ast, own, names.returned);
+        let lines: Buffer[Nat8] := allocateEmpty();
+        let known: Buffer[Index] := allocateEmpty();
+        let range_names: Buffer[Index] := allocateEmpty();
+        let bounds: Buffer[BigInt] := allocateEmpty();
+        let relations: Buffer[Index] := allocateEmpty();
+        let olds: Buffer[Index] := allocateEmpty();
+        let needed: Buffer[Index] := allocateEmpty();
+        let promised: Buffer[Index] := allocateEmpty();
+        let targets: Buffer[Index] := allocateEmpty();
+        let held: Buffer[Index] := allocateEmpty();
+        var work: Work := Work(counter => counter, report => lines, known => known, range_names => range_names, bounds => bounds,
+            relations => relations, olds => olds, needed => needed, promised => promised, targets => targets,
+            conditions => held);
+        node := firstChildOf(&ast, combined);
+        while node /= 0 do
+            let next: Index := nextSiblingOf(&ast, node);
+            if isOf(&ast, node, AstFunction()) then
+                rewriteFunction(&~ast, &!work, names, own, checkers, interfaced, returned, node);
+            end if;
+            node := next;
+        end while;
+        nextFunction(&!work);
+        appendSpan(&~report, wholeSpan(reportOf(&work)));
+        let { counter as reached: Index, report as written: Buffer[Nat8], known as known_end: Buffer[Index],
+            range_names as range_names_end: Buffer[Index], bounds as bounds_end: Buffer[BigInt],
+            relations as relations_end: Buffer[Index], olds as olds_end: Buffer[Index], needed as needed_end: Buffer[Index],
+            promised as promised_end: Buffer[Index], targets as targets_end: Buffer[Index],
+            conditions as held_end: Buffer[Index] } := work;
+        let held_count: Index := bufferLength(&held_end);
+        var kept: Index := 0;
+        while kept < held_count do
+            insertBack(&~conditions, nth(&held_end, kept));
+            kept := kept + 1;
+        end while;
+        destroyFree(held_end);
+        destroyFree(written);
+        destroyFree(known_end);
+        destroyFree(range_names_end);
+        destroyEmpty(bounds_end);
+        destroyFree(relations_end);
+        destroyFree(olds_end);
+        destroyFree(needed_end);
+        destroyFree(promised_end);
+        destroyFree(targets_end);
+        if reached < counter then
+            return counter;
+        end if;
+        return reached;
+    end;
+
+    ---
+    --- The place of every call
+    ---
+
+    generic [R: Region, S: Region, P: Region]
+    function siteContracts(ast: &![Ast, R], scope: &[Scope, S], sited: &[Buffer[Index], P], combined: Index): Unit is
+        let names: Names := makeNames(&~ast);
+        let own: Index := symbolOf(&ast, combined, 0);
+        var node: Index := firstChildOf(&ast, combined);
+        while node /= 0 do
+            let next: Index := nextSiblingOf(&ast, node);
+            if not (isOf(&ast, node, AstInterfaceImports()) or isOf(&ast, node, AstBodyImports())) then
+                siteCalls(&~ast, scope, sited, names, own, node);
+            end if;
+            node := next;
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- Contract hints
+    ---
+
+    -- What the hints of a check keep.  files are the files whose
+    -- functions get hints, all when there are none.  declared has three
+    -- entries for a public function: its node, the node of its
+    -- declaration and 1 when it has a definition.  table has six for
+    -- every function: its module, its name, its node, where its requires
+    -- begin and end in held, and one more than the row of the function
+    -- before it with that name, 0 for none; by_name has for a name one
+    -- more than the last row with it.  A hint is its fault, encoded, in
+    -- faults, the path of the file it is placed in and that of the file
+    -- of the definition in paths, and five entries in rows: the first
+    -- and the last line of its place and of the definition, and 1 when
+    -- the docstring says there is no contract.
+    record Hints: Linear is
+        on: Bool;
+        files: Buffer[String];
+        declared: Buffer[Index];
+        table: Buffer[Index];
+        by_name: Buffer[Index];
+        held: Buffer[Index];
+        faults: Buffer[String];
+        paths: Buffer[String];
+        rows: Buffer[Index];
+        invariant (bufferLength(&declared) % 3) = 0;
+        invariant (bufferLength(&table) % 6) = 0;
+        invariant bufferLength(&paths) = (bufferLength(&faults) * 2);
+        invariant bufferLength(&rows) = (bufferLength(&faults) * 5);
+    end;
+
+    function makeHints(): Hints is
+        return Hints(on => false, files => allocateEmpty(), declared => allocateEmpty(), table => allocateEmpty(),
+            by_name => allocateEmpty(), held => allocateEmpty(), faults => allocateEmpty(), paths => allocateEmpty(),
+            rows => allocateEmpty());
+    end;
+
+    function dropStrings(list: Buffer[String]): Unit is
+        var kept: Buffer[String] := list;
+        while bufferLength(&kept) > 0 do
+            destroyString(removeLast(&!kept));
+        end while;
+        destroyEmpty(kept);
+        return nil;
+    end;
+
+    function destroyHints(hints: Hints): Unit is
+        let { on as ignored_on: Bool, files: Buffer[String], declared: Buffer[Index], table: Buffer[Index],
+            by_name: Buffer[Index], held: Buffer[Index], faults: Buffer[String], paths: Buffer[String],
+            rows: Buffer[Index] } := hints;
+        dropStrings(files);
+        dropStrings(faults);
+        dropStrings(paths);
+        destroyFree(declared);
+        destroyFree(table);
+        destroyFree(by_name);
+        destroyFree(held);
+        destroyFree(rows);
+        return nil;
+    end;
+
+    generic [H: Region]
+    function setHintsOn(hints: &![Hints, H], on: Bool): Unit is
+        hints->on := on;
+        return nil;
+    end;
+
+    generic [H: Region]
+    function hintsOn(hints: &[Hints, H]): Bool is
+        return hints->on;
+    end;
+
+    generic [H: Region]
+    function filesOf(hints: &[Hints, H]): &[Buffer[String], H] is
+        return &(hints->files);
+    end;
+
+    generic [H: Region]
+    function filesMut(hints: &![Hints, H]): &![Buffer[String], H] is
+        return &!(hints->files);
+    end;
+
+    generic [H: Region]
+    function declaredOf(hints: &[Hints, H]): &[Buffer[Index], H] is
+        return &(hints->declared);
+    end;
+
+    generic [H: Region]
+    function declaredMut(hints: &![Hints, H]): &![Buffer[Index], H] is
+        return &!(hints->declared);
+    end;
+
+    generic [H: Region]
+    function tableOf(hints: &[Hints, H]): &[Buffer[Index], H] is
+        return &(hints->table);
+    end;
+
+    generic [H: Region]
+    function tableMut(hints: &![Hints, H]): &![Buffer[Index], H] is
+        return &!(hints->table);
+    end;
+
+    generic [H: Region]
+    function byNameOf(hints: &[Hints, H]): &[Buffer[Index], H] is
+        return &(hints->by_name);
+    end;
+
+    generic [H: Region]
+    function byNameMut(hints: &![Hints, H]): &![Buffer[Index], H] is
+        return &!(hints->by_name);
+    end;
+
+    generic [H: Region]
+    function heldOf(hints: &[Hints, H]): &[Buffer[Index], H] is
+        return &(hints->held);
+    end;
+
+    generic [H: Region]
+    function heldMut(hints: &![Hints, H]): &![Buffer[Index], H] is
+        return &!(hints->held);
+    end;
+
+    generic [H: Region]
+    function faultsOf(hints: &[Hints, H]): &[Buffer[String], H] is
+        return &(hints->faults);
+    end;
+
+    generic [H: Region]
+    function faultsMut(hints: &![Hints, H]): &![Buffer[String], H] is
+        return &!(hints->faults);
+    end;
+
+    generic [H: Region]
+    function pathsOf(hints: &[Hints, H]): &[Buffer[String], H] is
+        return &(hints->paths);
+    end;
+
+    generic [H: Region]
+    function pathsMut(hints: &![Hints, H]): &![Buffer[String], H] is
+        return &!(hints->paths);
+    end;
+
+    generic [H: Region]
+    function rowsOf(hints: &[Hints, H]): &[Buffer[Index], H] is
+        return &(hints->rows);
+    end;
+
+    generic [H: Region]
+    function rowsMut(hints: &![Hints, H]): &![Buffer[Index], H] is
+        return &!(hints->rows);
+    end;
+
+    generic [H: Region, P: Region]
+    function addHintsFile(hints: &![Hints, H], path: Span[Nat8, P]): Unit is
+        insertBack(filesMut(&~hints), fromSpan(path));
+        return nil;
+    end;
+
+    generic [H: Region]
+    function noteDeclared(hints: &![Hints, H], function_node: Index, declaration: Index, defined: Bool): Unit is
+        if not hints->on then
+            return nil;
+        end if;
+        var flag: Index := 0;
+        if defined then
+            flag := 1;
+        end if;
+        insertBack(declaredMut(&~hints), function_node);
+        insertBack(declaredMut(&~hints), declaration);
+        insertBack(declaredMut(&~hints), flag);
+        return nil;
+    end;
+
+    generic [H: Region]
+    function hintTotal(hints: &[Hints, H]): Index is
+        return bufferLength(faultsOf(hints));
+    end;
+
+    generic [H: Region]
+    function hintFault(hints: &[Hints, H], hint: Index): Span[Nat8, H] is
+        return asSpan(nthRef(faultsOf(hints), hint));
+    end;
+
+    generic [H: Region]
+    function hintPath(hints: &[Hints, H], hint: Index, which: Index): Span[Nat8, H] is
+        return asSpan(nthRef(pathsOf(hints), (hint * 2) + which));
+    end;
+
+    generic [H: Region]
+    function hintEntry(hints: &[Hints, H], hint: Index, entry: Index): Index is
+        return nth(rowsOf(hints), (hint * 5) + entry);
+    end;
+
+    -- Keeps a function in the table with the conditions of its requires,
+    -- before they become checks.
+    generic [R: Region, H: Region]
+    function recordFunction(a: &[Ast, R], hints: &![Hints, H], own: Index, node: Index): Unit is
+        let name: Index := symbolOf(a, node, 0);
+        let row: Index := bufferLength(tableOf(&hints)) / 6;
+        let first: Index := bufferLength(heldOf(&hints));
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isOf(a, child, AstRequires()) then
+                let condition: Index := firstChildOf(a, child);
+                if condition /= 0 then
+                    insertBack(heldMut(&~hints), condition);
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        let after: Index := bufferLength(heldOf(&hints));
+        while bufferLength(byNameOf(&hints)) <= name do
+            insertBack(byNameMut(&~hints), 0);
+        end while;
+        let before: Index := nth(byNameOf(&hints), name);
+        insertBack(tableMut(&~hints), own);
+        insertBack(tableMut(&~hints), name);
+        insertBack(tableMut(&~hints), node);
+        insertBack(tableMut(&~hints), first);
+        insertBack(tableMut(&~hints), after);
+        insertBack(tableMut(&~hints), before);
+        storeNth(byNameMut(&~hints), name, row + 1);
+        return nil;
+    end;
+
+    -- The row of the table of a function of a module, one more than it;
+    -- 0 when the table has none.
+    generic [H: Region]
+    function rowOf(hints: &[Hints, H], module_name: Index, name: Index): Index is
+        if name >= bufferLength(byNameOf(hints)) then
+            return 0;
+        end if;
+        var row: Index := nth(byNameOf(hints), name);
+        while row > 0 do
+            let at: Index := (row - 1) * 6;
+            if nth(tableOf(hints), at) = module_name then
+                return row;
+            end if;
+            row := nth(tableOf(hints), at + 5);
+        end while;
+        return 0;
+    end;
+
+    -- Whether the functions of the file of a node get hints.
+    generic [R: Region, H: Region]
+    function isWanted(a: &[Ast, R], hints: &[Hints, H], node: Index): Bool is
+        let count: Index := bufferLength(filesOf(hints));
+        if count = 0 then
+            return true;
+        end if;
+        let path: Span[Nat8, R] := filePath(a, fileOf(a, node));
+        var i: Index := 0;
+        while i < count do
+            if equal(asSpan(nthRef(filesOf(hints), i)), path) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- What the hints of one function read everywhere: the names of the
+    -- rewriting, the module, the function, its name, the names
+    -- spanLength and 0, and whether its contract stands in an interface.
+    record Asking: Free is
+        names: Names;
+        own: Index;
+        function_node: Index;
+        function_name: Index;
+        span_length: Index;
+        zero: Index;
+        interfaced: Bool;
+    end;
+
+    -- What is known of the body of one function: its parameters without
+    -- the place of the call, the names it declares or assigns, the names
+    -- it compares or tests itself, and the texts of what its requires
+    -- and its ensures state, each comparison both ways round.
+    record Body: Linear is
+        parameters: Buffer[Index];
+        changed: Buffer[Index];
+        tested: Buffer[Index];
+        stated: Buffer[String];
+        promised: Buffer[String];
+    end;
+
+    generic [B: Region]
+    function parametersOf(inside: &[Body, B]): &[Buffer[Index], B] is
+        return &(inside->parameters);
+    end;
+
+    generic [B: Region]
+    function changedOf(inside: &[Body, B]): &[Buffer[Index], B] is
+        return &(inside->changed);
+    end;
+
+    generic [B: Region]
+    function testedOf(inside: &[Body, B]): &[Buffer[Index], B] is
+        return &(inside->tested);
+    end;
+
+    generic [B: Region]
+    function statedOf(inside: &[Body, B]): &[Buffer[String], B] is
+        return &(inside->stated);
+    end;
+
+    generic [B: Region]
+    function promisedTextsOf(inside: &[Body, B]): &[Buffer[String], B] is
+        return &(inside->promised);
+    end;
+
+    function dropBody(inside: Body): Unit is
+        let { parameters: Buffer[Index], changed: Buffer[Index], tested: Buffer[Index], stated: Buffer[String],
+            promised: Buffer[String] } := inside;
+        destroyFree(parameters);
+        destroyFree(changed);
+        destroyFree(tested);
+        dropStrings(stated);
+        dropStrings(promised);
+        return nil;
+    end;
+
+    -- The hints of one function before they are written: the code of
+    -- each, four texts each (the clause and three words of its reason),
+    -- 1 for a bound a >= c with a constant c, whose first word is a and
+    -- second c, and whether it is kept.
+    record Pending: Linear is
+        codes: Buffer[Index];
+        words: Buffer[String];
+        bounds: Buffer[Index];
+        keep: Buffer[Bool];
+    end;
+
+    generic [P: Region]
+    function codesOf(pending: &[Pending, P]): &[Buffer[Index], P] is
+        return &(pending->codes);
+    end;
+
+    generic [P: Region]
+    function codesMut(pending: &![Pending, P]): &![Buffer[Index], P] is
+        return &!(pending->codes);
+    end;
+
+    generic [P: Region]
+    function wordsOf(pending: &[Pending, P]): &[Buffer[String], P] is
+        return &(pending->words);
+    end;
+
+    generic [P: Region]
+    function wordsMut(pending: &![Pending, P]): &![Buffer[String], P] is
+        return &!(pending->words);
+    end;
+
+    generic [P: Region]
+    function boundsListOf(pending: &[Pending, P]): &[Buffer[Index], P] is
+        return &(pending->bounds);
+    end;
+
+    generic [P: Region]
+    function boundsListMut(pending: &![Pending, P]): &![Buffer[Index], P] is
+        return &!(pending->bounds);
+    end;
+
+    generic [P: Region]
+    function keepOf(pending: &[Pending, P]): &[Buffer[Bool], P] is
+        return &(pending->keep);
+    end;
+
+    generic [P: Region]
+    function keepMut(pending: &![Pending, P]): &![Buffer[Bool], P] is
+        return &!(pending->keep);
+    end;
+
+    function dropPending(pending: Pending): Unit is
+        let { codes: Buffer[Index], words: Buffer[String], bounds: Buffer[Index], keep: Buffer[Bool] } := pending;
+        destroyFree(codes);
+        dropStrings(words);
+        destroyFree(bounds);
+        destroyFree(keep);
+        return nil;
+    end;
+
+    generic [P: Region, C: Region, X: Region, Y: Region, Z: Region]
+    function addPending(pending: &![Pending, P], code: Index, clause: Span[Nat8, C], first: Span[Nat8, X],
+        second: Span[Nat8, Y], third: Span[Nat8, Z], bound: Index): Unit is
+        insertBack(codesMut(&~pending), code);
+        insertBack(wordsMut(&~pending), fromSpan(clause));
+        insertBack(wordsMut(&~pending), fromSpan(first));
+        insertBack(wordsMut(&~pending), fromSpan(second));
+        insertBack(wordsMut(&~pending), fromSpan(third));
+        insertBack(boundsListMut(&~pending), bound);
+        insertBack(keepMut(&~pending), true);
+        return nil;
+    end;
+
+    generic [P: Region]
+    function pendingWord(pending: &[Pending, P], hint: Index, word: Index): Span[Nat8, P] is
+        return asSpan(nthRef(wordsOf(pending), (hint * 4) + word));
+    end;
+
+    ---
+    --- Reading a body for hints
+    ---
+
+    -- The first child of a node that is no type; 0 for none.
+    generic [R: Region]
+    function valueChildOf(a: &[Ast, R], node: Index): Index is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if not isTypeNode(a, child) then
+                return child;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The second child of a node; 0 for none.
+    generic [R: Region]
+    function secondChildOf(a: &[Ast, R], node: Index): Index is
+        let first: Index := firstChildOf(a, node);
+        if first = 0 then
+            return 0;
+        end if;
+        return nextSiblingOf(a, first);
+    end;
+
+    generic [R: Region]
+    function isArm(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstWhenCase()) or isOf(a, node, AstPatternWhen());
+    end;
+
+    -- Every expression a statement holds at its top, in the order they
+    -- are written.
+    generic [R: Region, P: Region]
+    function statementExpressions(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(a, node, AstLet()) or isOf(a, node, AstBorrow()) then
+            statementExpressions(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstDestructure()) then
+            let rest: Index := lastChildOf(a, node);
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                if (child /= rest) and (not isOf(a, child, AstBinding())) and (not isTypeNode(a, child)) then
+                    insertBack(&~out, child);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+            statementExpressions(a, rest, &~out);
+        else if isOf(a, node, AstAssign()) then
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                if not isTypeNode(a, child) then
+                    insertBack(&~out, child);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        else if isOf(a, node, AstInitialAssign()) or isOf(a, node, AstDiscarding()) or isOf(a, node, AstReturn())
+            or isOf(a, node, AstLetTmp()) then
+            let value: Index := valueChildOf(a, node);
+            if value /= 0 then
+                insertBack(&~out, value);
+            end if;
+        else if isOf(a, node, AstIf()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                insertBack(&~out, condition);
+                let first: Index := nextSiblingOf(a, condition);
+                if first /= 0 then
+                    statementExpressions(a, first, &~out);
+                    statementExpressions(a, nextSiblingOf(a, first), &~out);
+                end if;
+            end if;
+        else if isOf(a, node, AstWhen()) or isOf(a, node, AstWhile()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                insertBack(&~out, condition);
+                statementExpressions(a, lastChildOf(a, node), &~out);
+            end if;
+        else if isOf(a, node, AstCase()) or isOf(a, node, AstPatternCase()) then
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                if not (isArm(a, child) or isTypeNode(a, child)) then
+                    insertBack(&~out, child);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+            child := firstChildOf(a, node);
+            while child /= 0 do
+                if isArm(a, child) then
+                    statementExpressions(a, lastChildOf(a, child), &~out);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        else if isOf(a, node, AstFor()) then
+            let initial: Index := firstChildOf(a, node);
+            if initial /= 0 then
+                let final: Index := nextSiblingOf(a, initial);
+                insertBack(&~out, initial);
+                if final /= 0 then
+                    insertBack(&~out, final);
+                    statementExpressions(a, nextSiblingOf(a, final), &~out);
+                end if;
+            end if;
+        else if isOf(a, node, AstBlock()) then
+            let first: Index := firstChildOf(a, node);
+            if first /= 0 then
+                statementExpressions(a, first, &~out);
+                statementExpressions(a, nextSiblingOf(a, first), &~out);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    -- The conditions of the ifs and the whiles of a statement.
+    generic [R: Region, P: Region]
+    function statementConditions(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(a, node, AstIf()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                insertBack(&~out, condition);
+                let first: Index := nextSiblingOf(a, condition);
+                if first /= 0 then
+                    statementConditions(a, first, &~out);
+                    statementConditions(a, nextSiblingOf(a, first), &~out);
+                end if;
+            end if;
+        else if isOf(a, node, AstWhile()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                insertBack(&~out, condition);
+                statementConditions(a, lastChildOf(a, node), &~out);
+            end if;
+        else if isOf(a, node, AstLet()) or isOf(a, node, AstDestructure()) or isOf(a, node, AstWhen())
+            or isOf(a, node, AstFor()) or isOf(a, node, AstBorrow()) then
+            statementConditions(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstCase()) or isOf(a, node, AstPatternCase()) then
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                if isArm(a, child) then
+                    statementConditions(a, lastChildOf(a, child), &~out);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        else if isOf(a, node, AstBlock()) then
+            let first: Index := firstChildOf(a, node);
+            if first /= 0 then
+                statementConditions(a, first, &~out);
+                statementConditions(a, nextSiblingOf(a, first), &~out);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    -- The expressions a statement returns, in the order they are
+    -- written.
+    generic [R: Region, P: Region]
+    function returnsOf(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(a, node, AstReturn()) then
+            let value: Index := valueChildOf(a, node);
+            if value /= 0 then
+                insertBack(&~out, value);
+            end if;
+        else if isOf(a, node, AstLet()) or isOf(a, node, AstDestructure()) or isOf(a, node, AstWhen())
+            or isOf(a, node, AstWhile()) or isOf(a, node, AstFor()) or isOf(a, node, AstBorrow()) then
+            returnsOf(a, lastChildOf(a, node), &~out);
+        else if isOf(a, node, AstIf()) then
+            let condition: Index := firstChildOf(a, node);
+            if condition /= 0 then
+                let first: Index := nextSiblingOf(a, condition);
+                if first /= 0 then
+                    returnsOf(a, first, &~out);
+                    returnsOf(a, nextSiblingOf(a, first), &~out);
+                end if;
+            end if;
+        else if isOf(a, node, AstBlock()) then
+            let first: Index := firstChildOf(a, node);
+            if first /= 0 then
+                returnsOf(a, first, &~out);
+                returnsOf(a, nextSiblingOf(a, first), &~out);
+            end if;
+        else if isOf(a, node, AstCase()) or isOf(a, node, AstPatternCase()) then
+            var child: Index := firstChildOf(a, node);
+            while child /= 0 do
+                if isArm(a, child) then
+                    returnsOf(a, lastChildOf(a, child), &~out);
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+        end if;
+        return nil;
+    end;
+
+    -- An expression and every expression inside it, the outer first.
+    generic [R: Region, P: Region]
+    function subexpressionsOf(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        insertBack(&~out, node);
+        var parts: Buffer[Index] := allocateEmpty();
+        operandsOf(a, node, &!parts);
+        let count: Index := bufferLength(&parts);
+        var i: Index := 0;
+        while i < count do
+            subexpressionsOf(a, nth(&parts, i), &~out);
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return nil;
+    end;
+
+    -- Every name an expression reads through: the heads of variables,
+    -- borrows, calls and paths.
+    generic [R: Region, P: Region]
+    function freeNamesOf(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if isOf(a, node, AstVariable()) or isOf(a, node, AstBorrowExpr()) or isOf(a, node, AstReborrow())
+            or isOf(a, node, AstCall()) or isOf(a, node, AstPath()) or isOf(a, node, AstRefPath()) then
+            if hasSymbol(a, node, 2) then
+                insertBack(&~out, symbolOf(a, node, 2));
+            end if;
+        end if;
+        var parts: Buffer[Index] := allocateEmpty();
+        operandsOf(a, node, &!parts);
+        let count: Index := bufferLength(&parts);
+        var i: Index := 0;
+        while i < count do
+            freeNamesOf(a, nth(&parts, i), &~out);
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return nil;
+    end;
+
+    ---
+    --- Writing a condition as source text
+    ---
+
+    -- Whether an operand is written in parentheses: an operation is.
+    generic [R: Region]
+    function isOperation(a: &[Ast, R], node: Index): Bool is
+        return isTwoSided(a, node) or isOf(a, node, AstNegation());
+    end;
+
+    generic [R: Region, P: Region]
+    function appendOperand(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], P]): Bool is
+        if not isOperation(a, node) then
+            return appendExpression(a, node, &~out);
+        end if;
+        insertBack(&~out, '(');
+        if not appendExpression(a, node, &~out) then
+            return false;
+        end if;
+        insertBack(&~out, ')');
+        return true;
+    end;
+
+    -- Appends the source text of an expression as a contract writes it,
+    -- with parentheses around every operand that is an operation.  The
+    -- answer is false for a form it does not write.
+    generic [R: Region, P: Region]
+    function appendExpression(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], P]): Bool is
+        if node = 0 then
+            return false;
+        end if;
+        if isOf(a, node, AstBool()) or isOf(a, node, AstInt()) then
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 0)));
+            return true;
+        else if isOf(a, node, AstNil()) then
+            appendSpan(&~out, "nil");
+            return true;
+        else if isOf(a, node, AstVariable()) then
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 2)));
+            return true;
+        else if isOf(a, node, AstBorrowExpr()) then
+            insertBack(&~out, '&');
+            if hasSymbol(a, node, 3) then
+                if equal(nameText(a, symbolOf(a, node, 3)), "write") then
+                    insertBack(&~out, '!');
+                end if;
+            end if;
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 2)));
+            return true;
+        else if isOf(a, node, AstCall()) then
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 2)));
+            insertBack(&~out, '(');
+            var child: Index := firstChildOf(a, node);
+            var first: Bool := true;
+            while child /= 0 do
+                if not first then
+                    appendSpan(&~out, ", ");
+                end if;
+                first := false;
+                if isOf(a, child, AstArgument()) then
+                    appendSpan(&~out, nameText(a, symbolOf(a, child, 0)));
+                    appendSpan(&~out, " => ");
+                    if not appendExpression(a, firstChildOf(a, child), &~out) then
+                        return false;
+                    end if;
+                else if not appendExpression(a, child, &~out) then
+                    return false;
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+            insertBack(&~out, ')');
+            return true;
+        else if isTwoSided(a, node) then
+            let left: Index := firstChildOf(a, node);
+            if not appendOperand(a, left, &~out) then
+                return false;
+            end if;
+            insertBack(&~out, ' ');
+            appendOperator(a, node, &~out);
+            insertBack(&~out, ' ');
+            return appendOperand(a, nextSiblingOf(a, left), &~out);
+        else if isOf(a, node, AstNegation()) then
+            appendSpan(&~out, "not ");
+            return appendOperand(a, firstChildOf(a, node), &~out);
+        else if isOf(a, node, AstArithNegation()) then
+            let inner: Index := firstChildOf(a, node);
+            if not isOf(a, inner, AstInt()) then
+                return false;
+            end if;
+            insertBack(&~out, '-');
+            appendSpan(&~out, nameText(a, symbolOf(a, inner, 0)));
+            return true;
+        else if isOf(a, node, AstPath()) then
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 2)));
+            var element: Index := firstChildOf(a, node);
+            while element /= 0 do
+                if isOf(a, element, AstSlotAccessor()) then
+                    insertBack(&~out, '.');
+                    appendSpan(&~out, nameText(a, symbolOf(a, element, 0)));
+                else if isOf(a, element, AstPointerSlotAccessor()) then
+                    appendSpan(&~out, "->");
+                    appendSpan(&~out, nameText(a, symbolOf(a, element, 0)));
+                else if isOf(a, element, AstArrayIndex()) then
+                    insertBack(&~out, '[');
+                    if not appendExpression(a, firstChildOf(a, element), &~out) then
+                        return false;
+                    end if;
+                    insertBack(&~out, ']');
+                else
+                    return false;
+                end if;
+                element := nextSiblingOf(a, element);
+            end while;
+            return true;
+        end if;
+        return false;
+    end;
+
+    -- The word of an operation with two sides: its operator, and and or
+    -- for the two that have none.
+    generic [R: Region, P: Region]
+    function appendOperator(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], P]): Unit is
+        if isOf(a, node, AstConjunction()) then
+            appendSpan(&~out, "and");
+        else if isOf(a, node, AstDisjunction()) then
+            appendSpan(&~out, "or");
+        else
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 0)));
+        end if;
+        return nil;
+    end;
+
+    -- Appends a condition as appendExpression does, a comparison with its
+    -- sides exchanged when turned is true.
+    generic [R: Region, P: Region]
+    function appendSpelling(a: &[Ast, R], node: Index, turned: Bool, out: &![Buffer[Nat8], P]): Bool is
+        if not (turned and isOf(a, node, AstComparison())) then
+            return appendExpression(a, node, &~out);
+        end if;
+        let left: Index := firstChildOf(a, node);
+        if not appendOperand(a, nextSiblingOf(a, left), &~out) then
+            return false;
+        end if;
+        let word: Span[Nat8, R] := nameText(a, symbolOf(a, node, 0));
+        insertBack(&~out, ' ');
+        if equal(word, "<") then
+            insertBack(&~out, '>');
+        else if equal(word, "<=") then
+            appendSpan(&~out, ">=");
+        else if equal(word, ">") then
+            insertBack(&~out, '<');
+        else if equal(word, ">=") then
+            appendSpan(&~out, "<=");
+        else
+            appendSpan(&~out, word);
+        end if;
+        insertBack(&~out, ' ');
+        return appendOperand(a, left, &~out);
+    end;
+
+    generic [O: Region, T: Region]
+    function holdsText(list: &[Buffer[String], O], text: Span[Nat8, T]): Bool is
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            if equal(asSpan(nthRef(list, i)), text) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- Keeps the texts of a condition, a comparison both ways round.
+    generic [R: Region, O: Region]
+    function addSpellings(a: &[Ast, R], node: Index, out: &![Buffer[String], O]): Unit is
+        var text: Buffer[Nat8] := allocateEmpty();
+        if appendSpelling(a, node, false, &!text) then
+            insertBack(&~out, fromSpan(wholeSpan(&text)));
+        end if;
+        if isOf(a, node, AstComparison()) then
+            var turned: Buffer[Nat8] := allocateEmpty();
+            if appendSpelling(a, node, true, &!turned) then
+                insertBack(&~out, fromSpan(wholeSpan(&turned)));
+            end if;
+            destroyFree(turned);
+        end if;
+        destroyFree(text);
+        return nil;
+    end;
+
+    -- Whether a text of a condition, either way round, is among the
+    -- texts.
+    generic [R: Region, O: Region]
+    function isStated(a: &[Ast, R], node: Index, list: &[Buffer[String], O]): Bool is
+        var texts: Buffer[String] := allocateEmpty();
+        addSpellings(a, node, &!texts);
+        var found: Bool := false;
+        let count: Index := bufferLength(&texts);
+        var i: Index := 0;
+        while i < count do
+            if holdsText(list, asSpan(nthRef(&texts, i))) then
+                found := true;
+            end if;
+            i := i + 1;
+        end while;
+        dropStrings(texts);
+        return found;
+    end;
+
+    ---
+    --- The hints of one function
+    ---
+
+    -- The type of a parameter the body leaves alone, by its name; 0 for
+    -- a name that is no such parameter.
+    generic [R: Region, B: Region]
+    function usableType(a: &[Ast, R], inside: &[Body, B], name: Index): Index is
+        if holds(changedOf(inside), name) then
+            return 0;
+        end if;
+        let count: Index := bufferLength(parametersOf(inside));
+        var i: Index := 0;
+        while i < count do
+            let parameter: Index := nth(parametersOf(inside), i);
+            if symbolOf(a, parameter, 0) = name then
+                let type_node: Index := firstChildOf(a, parameter);
+                if type_node = 0 then
+                    return 0;
+                end if;
+                return type_node;
+            end if;
+            i := i + 1;
+        end while;
+        return 0;
+    end;
+
+    generic [B: Region]
+    function isFree(inside: &[Body, B], name: Index): Bool is
+        return not holds(testedOf(inside), name);
+    end;
+
+    -- Whether a type is a whole number by its name, without a sign when
+    -- natural is true.
+    generic [R: Region]
+    function isWholeType(a: &[Ast, R], type_node: Index, natural: Bool): Bool is
+        if type_node = 0 then
+            return false;
+        end if;
+        if not isOf(a, type_node, AstNamedType()) then
+            return false;
+        end if;
+        if firstChildOf(a, type_node) /= 0 then
+            return false;
+        end if;
+        let name: Span[Nat8, R] := nameText(a, symbolOf(a, type_node, 1));
+        if equal(name, "Nat8") or equal(name, "Nat16") or equal(name, "Nat32") or equal(name, "Nat64")
+            or equal(name, "Index") or equal(name, "ByteSize") then
+            return true;
+        end if;
+        if natural then
+            return false;
+        end if;
+        return equal(name, "Int8") or equal(name, "Int16") or equal(name, "Int32") or equal(name, "Int64");
+    end;
+
+    -- A comparison of a copy of one node with another.
+    generic [R: Region]
+    function comparisonNode(ast: &![Ast, R], word: Index, left: Index, right: Index): Index is
+        let made: Index := addNode(&~ast, AstComparison());
+        setSymbol(&~ast, made, 0, word);
+        let copied: Index := copyTree(&~ast, left);
+        appendChild(&~ast, made, copied);
+        appendChild(&~ast, made, right);
+        return made;
+    end;
+
+    -- Answers whether a requires condition is one the function does not
+    -- say yet: the requires and the types prove it, or its text stands
+    -- among those of the requires.
+    generic [R: Region, W: Region, B: Region]
+    function isSaid(a: &[Ast, R], work: &[Work, W], names: Names, inside: &[Body, B], condition: Index): Bool is
+        if truth(a, work, names, condition, 0) = 1 then
+            return true;
+        end if;
+        return isStated(a, condition, statedOf(inside));
+    end;
+
+    -- Adds the hint of a requires condition unless the function says it.
+    generic [R: Region, W: Region, B: Region, P: Region, X: Region, Y: Region]
+    function requiresHint(a: &[Ast, R], work: &[Work, W], names: Names, inside: &[Body, B], pending: &![Pending, P],
+        code: Index, condition: Index, first: Span[Nat8, X], second: Span[Nat8, Y], bound: Index): Unit is
+        if isSaid(a, work, names, inside, condition) then
+            return nil;
+        end if;
+        var clause: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!clause, "requires ");
+        if appendExpression(a, condition, &!clause) then
+            addPending(&~pending, code, wholeSpan(&clause), first, second, "", bound);
+        end if;
+        destroyFree(clause);
+        return nil;
+    end;
+
+    -- The divisor of a remainder by a variable, written with the
+    -- operator or with rem; 0 for anything else.
+    generic [R: Region]
+    function remainderDivisor(a: &[Ast, R], node: Index): Index is
+        if isOf(a, node, AstArithmetic()) then
+            if equal(nameText(a, symbolOf(a, node, 0)), "%") then
+                let right: Index := secondChildOf(a, node);
+                if isOf(a, right, AstVariable()) then
+                    return right;
+                end if;
+            end if;
+            return 0;
+        end if;
+        if not isOf(a, node, AstCall()) then
+            return 0;
+        end if;
+        if not hasSymbol(a, node, 1) then
+            return 0;
+        end if;
+        if not equal(nameText(a, symbolOf(a, node, 1)), "rem") then
+            return 0;
+        end if;
+        let first: Index := firstChildOf(a, node);
+        if first = 0 then
+            return 0;
+        end if;
+        let second: Index := nextSiblingOf(a, first);
+        if second = 0 then
+            return 0;
+        end if;
+        if nextSiblingOf(a, second) /= 0 then
+            return 0;
+        end if;
+        if isOf(a, first, AstArgument()) or (not isOf(a, second, AstVariable())) then
+            return 0;
+        end if;
+        return second;
+    end;
+
+    -- Whether a node is a variable that is a parameter of a whole number
+    -- the body leaves alone and does not test itself.
+    generic [R: Region, B: Region]
+    function isFreeWhole(a: &[Ast, R], inside: &[Body, B], node: Index, natural: Bool): Bool is
+        if not isOf(a, node, AstVariable()) then
+            return false;
+        end if;
+        let name: Index := symbolOf(a, node, 2);
+        return isFree(inside, name) and isWholeType(a, usableType(a, inside, name), natural);
+    end;
+
+    -- The hints one expression of the body gives.
+    generic [R: Region, W: Region, B: Region, P: Region]
+    function deriveOne(ast: &![Ast, R], work: &[Work, W], asking: Asking, inside: &[Body, B], pending: &![Pending, P],
+        node: Index): Unit is
+        let names: Names := asking.names;
+        let divisor: Index := remainderDivisor(&ast, node);
+        if divisor /= 0 then
+            if isFreeWhole(&ast, inside, divisor, false) then
+                let zero: Index := addNode(&~ast, AstInt());
+                setSymbol(&~ast, zero, 0, asking.zero);
+                let condition: Index := comparisonNode(&~ast, names.unequal, divisor, zero);
+                requiresHint(&ast, work, names, inside, &~pending, 2202, condition, nameText(&ast, symbolOf(&ast, divisor, 2)), "",
+                    0);
+            end if;
+            return nil;
+        end if;
+        if isOf(&ast, node, AstArithmetic()) then
+            let operator: Index := symbolOf(&ast, node, 0);
+            let left: Index := firstChildOf(&ast, node);
+            let right: Index := nextSiblingOf(&ast, left);
+            if operator = names.over then
+                if isFreeWhole(&ast, inside, right, false) then
+                    let zero: Index := addNode(&~ast, AstInt());
+                    setSymbol(&~ast, zero, 0, asking.zero);
+                    let condition: Index := comparisonNode(&~ast, names.unequal, right, zero);
+                    requiresHint(&ast, work, names, inside, &~pending, 2201, condition, nameText(&ast, symbolOf(&ast, right, 2)), "",
+                        0);
+                end if;
+            else if operator = names.minus then
+                if isFreeWhole(&ast, inside, left, true) then
+                    var fits: Bool := false;
+                    var bound: Index := 0;
+                    if isOf(&ast, right, AstVariable()) then
+                        let name: Index := symbolOf(&ast, right, 2);
+                        fits := isFree(inside, name) and (usableType(&ast, inside, name) /= 0);
+                    else if isOf(&ast, right, AstInt()) then
+                        fits := not equal(nameText(&ast, symbolOf(&ast, right, 0)), "0");
+                        bound := 1;
+                    end if;
+                    if fits then
+                        let copied: Index := copyTree(&~ast, right);
+                        let condition: Index := comparisonNode(&~ast, names.at_least, left, copied);
+                        var digits: Buffer[Nat8] := allocateEmpty();
+                        if bound = 1 then
+                            appendSpan(&!digits, nameText(&ast, symbolOf(&ast, right, 0)));
+                        end if;
+                        requiresHint(&ast, work, names, inside, &~pending, 2204, condition, nameText(&ast, symbolOf(&ast, left, 2)),
+                            wholeSpan(&digits), bound);
+                        destroyFree(digits);
+                    end if;
+                end if;
+            end if;
+            return nil;
+        end if;
+        if isOf(&ast, node, AstPath()) or isOf(&ast, node, AstRefPath()) then
+            let element: Index := firstChildOf(&ast, node);
+            if element = 0 then
+                return nil;
+            end if;
+            if not isOf(&ast, element, AstArrayIndex()) then
+                return nil;
+            end if;
+            let index: Index := firstChildOf(&ast, element);
+            if not isOf(&ast, index, AstVariable()) then
+                return nil;
+            end if;
+            let head: Index := symbolOf(&ast, node, 2);
+            let at: Index := symbolOf(&ast, index, 2);
+            if not (isFree(inside, at) and isFree(inside, head)) then
+                return nil;
+            end if;
+            let head_type: Index := usableType(&ast, inside, head);
+            if head_type = 0 then
+                return nil;
+            end if;
+            if not (isOf(&ast, head_type, AstSpanType()) or isOf(&ast, head_type, AstSpanWriteType())) then
+                return nil;
+            end if;
+            if usableType(&ast, inside, at) = 0 then
+                return nil;
+            end if;
+            let head_source: Index := symbolOf(&ast, node, 0);
+            let head_original: Index := symbolOf(&ast, node, 1);
+            let span_variable: Index := addNode(&~ast, AstVariable());
+            setSymbol(&~ast, span_variable, 0, head_source);
+            setSymbol(&~ast, span_variable, 1, head_original);
+            setSymbol(&~ast, span_variable, 2, head);
+            let length: Index := addNode(&~ast, AstCall());
+            setSymbol(&~ast, length, 0, names.pervasive);
+            setSymbol(&~ast, length, 1, asking.span_length);
+            setSymbol(&~ast, length, 2, asking.span_length);
+            appendChild(&~ast, length, span_variable);
+            let condition: Index := comparisonNode(&~ast, names.less, index, length);
+            requiresHint(&ast, work, names, inside, &~pending, 2203, condition, nameText(&ast, head), nameText(&ast, at), 0);
+        end if;
+        return nil;
+    end;
+
+    -- Of the bounds a >= c with a constant c that one parameter gets,
+    -- keeps only the largest: it says all the others.
+    generic [P: Region]
+    function keepLargestBounds(pending: &![Pending, P]): Unit is
+        let count: Index := bufferLength(codesOf(&pending));
+        var i: Index := 0;
+        while i < count do
+            if nth(boundsListOf(&pending), i) = 1 then
+                case parseDecimal(pendingWord(&pending, i, 2)) of
+                    when Some(value as mine: BigInt) do
+                        var j: Index := 0;
+                        while j < count do
+                            if (j /= i) and (nth(boundsListOf(&pending), j) = 1) then
+                                if equal(pendingWord(&pending, j, 1), pendingWord(&pending, i, 1)) then
+                                    case parseDecimal(pendingWord(&pending, j, 2)) of
+                                        when Some(value as other: BigInt) do
+                                            if compare(&other, &mine) > 0 then
+                                                storeNth(keepMut(&~pending), i, false);
+                                            end if;
+                                            destroyBigInt(other);
+                                        when None do
+                                            skip;
+                                    end case;
+                                end if;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        destroyBigInt(mine);
+                    when None do
+                        skip;
+                end case;
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The literal a return returns; 0 for any other value.
+    generic [R: Region]
+    function literalOf(a: &[Ast, R], node: Index): Index is
+        if isOf(a, node, AstInt()) or isOf(a, node, AstBool()) then
+            return node;
+        end if;
+        if isOf(a, node, AstTypecast()) then
+            let inner: Index := firstChildOf(a, node);
+            if isOf(a, inner, AstInt()) then
+                return inner;
+            end if;
+        end if;
+        return 0;
+    end;
+
+    -- The hint of a function whose every return returns the same
+    -- literal.
+    generic [R: Region, B: Region, P: Region]
+    function constantHint(ast: &![Ast, R], asking: Asking, inside: &[Body, B], pending: &![Pending, P], statements: Index): Unit is
+        var returned: Buffer[Index] := allocateEmpty();
+        returnsOf(&ast, statements, &!returned);
+        let count: Index := bufferLength(&returned);
+        var literal: Index := 0;
+        var same_all: Bool := count > 0;
+        var i: Index := 0;
+        while i < count do
+            let found: Index := literalOf(&ast, nth(&returned, i));
+            if found = 0 then
+                same_all := false;
+            else if literal = 0 then
+                literal := found;
+            else if not (sameAstKind(kindOf(&ast, found), kindOf(&ast, literal))
+                and (symbolOf(&ast, found, 0) = symbolOf(&ast, literal, 0))) then
+                same_all := false;
+            end if;
+            i := i + 1;
+        end while;
+        destroyFree(returned);
+        if not same_all then
+            return nil;
+        end if;
+        let names: Names := asking.names;
+        let result: Index := variableNode(&~ast, asking.own, names.result_name);
+        let copied: Index := copyTree(&~ast, literal);
+        let condition: Index := comparisonNode(&~ast, names.equal, result, copied);
+        if isStated(&ast, condition, promisedTextsOf(inside)) then
+            return nil;
+        end if;
+        var clause: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!clause, "ensures ");
+        if appendExpression(&ast, condition, &!clause) then
+            addPending(&~pending, 2205, wholeSpan(&clause), nameText(&ast, symbolOf(&ast, literal, 0)), "", "", 0);
+        end if;
+        destroyFree(clause);
+        return nil;
+    end;
+
+    -- What a call hands to the parameters of the function it calls: two
+    -- entries a parameter, its name and the value.
+    generic [R: Region, P: Region, Q: Region]
+    function passedOf(a: &[Ast, R], call: Index, callee_names: &[Buffer[Index], Q], out: &![Buffer[Index], P]): Unit is
+        let first: Index := firstChildOf(a, call);
+        if first = 0 then
+            return nil;
+        end if;
+        if isOf(a, first, AstArgument()) then
+            var child: Index := first;
+            while child /= 0 do
+                if isOf(a, child, AstArgument()) then
+                    insertBack(&~out, symbolOf(a, child, 0));
+                    insertBack(&~out, firstChildOf(a, child));
+                end if;
+                child := nextSiblingOf(a, child);
+            end while;
+            return nil;
+        end if;
+        var count: Index := 0;
+        var child: Index := first;
+        while child /= 0 do
+            count := count + 1;
+            child := nextSiblingOf(a, child);
+        end while;
+        let wanted: Index := bufferLength(callee_names);
+        if count /= (wanted + 1) then
+            return nil;
+        end if;
+        child := first;
+        var i: Index := 0;
+        while i < wanted do
+            insertBack(&~out, nth(callee_names, i));
+            insertBack(&~out, child);
+            child := nextSiblingOf(a, child);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The value a call hands to a parameter by its name; 0 for none.
+    generic [P: Region]
+    function passedValue(passed: &[Buffer[Index], P], name: Index): Index is
+        let count: Index := bufferLength(passed);
+        var i: Index := 0;
+        while i < count do
+            if nth(passed, i) = name then
+                return nth(passed, i + 1);
+            end if;
+            i := i + 2;
+        end while;
+        return 0;
+    end;
+
+    -- Whether a value is a parameter of the caller its body leaves
+    -- alone.
+    generic [R: Region, B: Region]
+    function isCallerParameter(a: &[Ast, R], inside: &[Body, B], node: Index): Bool is
+        if node = 0 then
+            return false;
+        end if;
+        if not isOf(a, node, AstVariable()) then
+            return false;
+        end if;
+        return usableType(a, inside, symbolOf(a, node, 2)) /= 0;
+    end;
+
+    -- What a lifting knows of the call: the module of the function
+    -- called, whether that is the caller's, and the names of the
+    -- pervasive module.
+    record Lift: Free is
+        same_module: Bool;
+        pervasive: Index;
+    end;
+
+    -- Whether the caller can write a name of a condition: a name of the
+    -- pervasive module, or any name when both functions are of one
+    -- module.
+    function isReachable(lift: Lift, source: Index): Bool is
+        return lift.same_module or (source = lift.pervasive);
+    end;
+
+    -- Says a condition of the function called again with the caller's
+    -- parameters, in place.  mapped gets the names of the parameters of
+    -- the caller it then reads.  The answer is false when the condition
+    -- reads something the caller cannot write.
+    generic [R: Region, B: Region, Q: Region, S: Region, M: Region]
+    function substituted(ast: &![Ast, R], inside: &[Body, B], lift: Lift, callee_names: &[Buffer[Index], Q],
+        passed: &[Buffer[Index], S], node: Index, mapped: &![Buffer[Index], M]): Bool is
+        let named: Bool := isOf(&ast, node, AstVariable()) or isOf(&ast, node, AstBorrowExpr());
+        if named or isOf(&ast, node, AstPath()) then
+            let name: Index := symbolOf(&ast, node, 2);
+            if holds(callee_names, name) then
+                let value: Index := passedValue(passed, name);
+                if not isCallerParameter(&ast, inside, value) then
+                    return false;
+                end if;
+                let source: Index := symbolOf(&ast, value, 0);
+                let original: Index := symbolOf(&ast, value, 1);
+                let local: Index := symbolOf(&ast, value, 2);
+                setSymbol(&~ast, node, 0, source);
+                setSymbol(&~ast, node, 1, original);
+                setSymbol(&~ast, node, 2, local);
+                insertBack(&~mapped, local);
+                return true;
+            end if;
+            if named then
+                return isReachable(lift, symbolOf(&ast, node, 0));
+            end if;
+        end if;
+        if isOf(&ast, node, AstCall()) then
+            if not isReachable(lift, symbolOf(&ast, node, 0)) then
+                return false;
+            end if;
+        end if;
+        var parts: Buffer[Index] := allocateEmpty();
+        operandsOf(&ast, node, &!parts);
+        let count: Index := bufferLength(&parts);
+        var fine: Bool := true;
+        var i: Index := 0;
+        while fine and (i < count) do
+            fine := substituted(&~ast, inside, lift, callee_names, passed, nth(&parts, i), &~mapped);
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        return fine;
+    end;
+
+    -- Appends the names, sorted and each once, with a comma between.
+    generic [R: Region, M: Region, P: Region]
+    function appendSortedNames(a: &[Ast, R], mapped: &[Buffer[Index], M], out: &![Buffer[Nat8], P]): Unit is
+        var sorted: Buffer[Index] := allocateEmpty();
+        let count: Index := bufferLength(mapped);
+        var i: Index := 0;
+        while i < count do
+            let name: Index := nth(mapped, i);
+            if not holds(&sorted, name) then
+                insertBack(&!sorted, name);
+                var at: Index := bufferLength(&sorted) - 1;
+                while (at > 0) and textBefore(nameText(a, nth(&sorted, at)), nameText(a, nth(&sorted, at - 1))) do
+                    swapNth(&!sorted, at, at - 1);
+                    at := at - 1;
+                end while;
+            end if;
+            i := i + 1;
+        end while;
+        let total: Index := bufferLength(&sorted);
+        i := 0;
+        while i < total do
+            if i > 0 then
+                appendSpan(&~out, ", ");
+            end if;
+            appendSpan(&~out, nameText(a, nth(&sorted, i)));
+            i := i + 1;
+        end while;
+        destroyFree(sorted);
+        return nil;
+    end;
+
+    -- Whether one text comes before another, byte by byte.
+    generic [X: Region, Y: Region]
+    function textBefore(x: Span[Nat8, X], y: Span[Nat8, Y]): Bool is
+        let x_length: Index := spanLength(x);
+        let y_length: Index := spanLength(y);
+        var i: Index := 0;
+        while (i < x_length) and (i < y_length) do
+            if x[i] /= y[i] then
+                return x[i] < y[i];
+            end if;
+            i := i + 1;
+        end while;
+        return x_length < y_length;
+    end;
+
+    -- The hints of the requires of the functions a call reaches, said
+    -- again with the caller's parameters where it passes its own.
+    generic [R: Region, W: Region, B: Region, P: Region, H: Region]
+    function liftedOf(ast: &![Ast, R], work: &[Work, W], asking: Asking, inside: &[Body, B], pending: &![Pending, P],
+        hints: &[Hints, H], call: Index): Unit is
+        if not (hasSymbol(&ast, call, 0) and hasSymbol(&ast, call, 1)) then
+            return nil;
+        end if;
+        let callee_module: Index := symbolOf(&ast, call, 0);
+        let callee_name: Index := symbolOf(&ast, call, 1);
+        let row: Index := rowOf(hints, callee_module, callee_name);
+        if row = 0 then
+            return nil;
+        end if;
+        if (callee_module = asking.own) and (callee_name = asking.function_name) then
+            return nil;
+        end if;
+        let at: Index := (row - 1) * 6;
+        let callee: Index := nth(tableOf(hints), at + 2);
+        let first: Index := nth(tableOf(hints), at + 3);
+        let after: Index := nth(tableOf(hints), at + 4);
+        if first = after then
+            return nil;
+        end if;
+        let names: Names := asking.names;
+        var callee_names: Buffer[Index] := allocateEmpty();
+        var child: Index := firstChildOf(&ast, callee);
+        while child /= 0 do
+            if isOf(&ast, child, AstParameter()) then
+                if symbolOf(&ast, child, 0) /= names.site then
+                    insertBack(&!callee_names, symbolOf(&ast, child, 0));
+                end if;
+            end if;
+            child := nextSiblingOf(&ast, child);
+        end while;
+        var passed: Buffer[Index] := allocateEmpty();
+        passedOf(&ast, call, &callee_names, &!passed);
+        let lift: Lift := Lift(same_module => callee_module = asking.own, pervasive => names.pervasive);
+        var conjuncts: Buffer[Index] := allocateEmpty();
+        var k: Index := first;
+        while k < after do
+            conjunctsOf(&ast, nth(heldOf(hints), k), &!conjuncts);
+            k := k + 1;
+        end while;
+        let count: Index := bufferLength(&conjuncts);
+        var i: Index := 0;
+        while i < count do
+            let original: Index := nth(&conjuncts, i);
+            let copied: Index := copyTree(&~ast, original);
+            var mapped: Buffer[Index] := allocateEmpty();
+            var lifts: Bool := substituted(&~ast, inside, lift, &callee_names, &passed, copied, &!mapped);
+            if lifts then
+                lifts := bufferLength(&mapped) > 0;
+            end if;
+            var m: Index := 0;
+            while lifts and (m < bufferLength(&mapped)) do
+                if not isFree(inside, nth(&mapped, m)) then
+                    lifts := false;
+                end if;
+                m := m + 1;
+            end while;
+            if lifts then
+                lifts := truth(&ast, work, names, copied, 0) /= 1;
+            end if;
+            if lifts then
+                lifts := not isStated(&ast, copied, statedOf(inside));
+            end if;
+            if lifts then
+                var clause: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!clause, "requires ");
+                var said: Buffer[Nat8] := allocateEmpty();
+                if appendExpression(&ast, copied, &!clause) and appendExpression(&ast, original, &!said) then
+                    var given: Buffer[Nat8] := allocateEmpty();
+                    appendSortedNames(&ast, &mapped, &!given);
+                    var key: Buffer[Nat8] := allocateEmpty();
+                    appendSpan(&!key, nameText(&ast, callee_module));
+                    insertBack(&!key, '.');
+                    appendSpan(&!key, nameText(&ast, callee_name));
+                    addPending(&~pending, 2206, wholeSpan(&clause), wholeSpan(&given), wholeSpan(&key), wholeSpan(&said), 0);
+                    destroyFree(given);
+                    destroyFree(key);
+                end if;
+                destroyFree(clause);
+                destroyFree(said);
+            end if;
+            destroyFree(mapped);
+            i := i + 1;
+        end while;
+        destroyFree(conjuncts);
+        destroyFree(passed);
+        destroyFree(callee_names);
+        return nil;
+    end;
+
+    -- Sets the place of a hint to that of a node.
+    generic [R: Region, F: Region]
+    function placeHint(a: &[Ast, R], node: Index, fault: &![Fault, F]): Unit is
+        let file: Index := fileOf(a, node);
+        let first: Index := placeFirst(a, node);
+        let after: Index := placeAfter(a, node);
+        setFaultPlace(&~fault, filePath(a, file), lineIn(a, file, first), columnIn(a, file, first), lineIn(a, file, after),
+            columnIn(a, file, after));
+        return nil;
+    end;
+
+    -- Keeps a hint: its fault, its paths and its lines.
+    generic [R: Region, H: Region, F: Region]
+    function keepHint(a: &[Ast, R], hints: &![Hints, H], fault: &[Fault, F], at: Index, definition: Index, waives: Bool): Unit is
+        var encoded: Buffer[Nat8] := allocateEmpty();
+        appendEncoded(fault, &!encoded);
+        insertBack(faultsMut(&~hints), fromSpan(wholeSpan(&encoded)));
+        destroyFree(encoded);
+        let at_file: Index := fileOf(a, at);
+        let definition_file: Index := fileOf(a, definition);
+        insertBack(pathsMut(&~hints), fromSpan(filePath(a, at_file)));
+        insertBack(pathsMut(&~hints), fromSpan(filePath(a, definition_file)));
+        insertBack(rowsMut(&~hints), lineIn(a, at_file, placeFirst(a, at)));
+        insertBack(rowsMut(&~hints), lineIn(a, at_file, placeAfter(a, at)));
+        insertBack(rowsMut(&~hints), lineIn(a, definition_file, placeFirst(a, definition)));
+        insertBack(rowsMut(&~hints), lineIn(a, definition_file, placeAfter(a, definition)));
+        var flag: Index := 0;
+        if waives then
+            flag := 1;
+        end if;
+        insertBack(rowsMut(&~hints), flag);
+        return nil;
+    end;
+
+    -- Says the reason of a hint, the words of the function and of the
+    -- hint.
+    generic [P: Region, F: Region, N: Region]
+    function sayReason(pending: &[Pending, P], hint: Index, function_text: Span[Nat8, N], fault: &![Fault, F]): Unit is
+        let code: Index := nth(codesOf(pending), hint);
+        if code = 2205 then
+            sayText(&~fault, "Every return of the function ");
+            sayCode(&~fault, function_text);
+            sayText(&~fault, " returns ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, ".");
+            return nil;
+        end if;
+        sayText(&~fault, "The function ");
+        sayCode(&~fault, function_text);
+        if code = 2201 then
+            sayText(&~fault, " divides by its parameter ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, ", which may be 0.");
+        else if code = 2202 then
+            sayText(&~fault, " takes the remainder by its parameter ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, ", which may be 0.");
+        else if code = 2203 then
+            sayText(&~fault, " reads the span ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, " at its parameter ");
+            sayCode(&~fault, pendingWord(pending, hint, 2));
+            sayText(&~fault, ", which may lie past its end.");
+        else if code = 2204 then
+            sayText(&~fault, " subtracts from its parameter ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, " of a natural type, which falls below 0 when the parameter is the smaller.");
+        else
+            sayText(&~fault, " passes its parameter ");
+            sayCode(&~fault, pendingWord(pending, hint, 1));
+            sayText(&~fault, " to ");
+            sayCode(&~fault, pendingWord(pending, hint, 2));
+            sayText(&~fault, ", whose contract requires ");
+            sayCode(&~fault, pendingWord(pending, hint, 3));
+            sayText(&~fault, ", and states nothing about it.");
+        end if;
+        return nil;
+    end;
+
+    -- The functions the rule of mandatory contracts leaves out: the
+    -- state of an arena lives in the runtime, which checks it, and each
+    -- function of Decimal checks its limit itself.
+    generic [T: Region]
+    function isExempt(module_text: Span[Nat8, T]): Bool is
+        return equal(module_text, "Standard.Arena") or equal(module_text, "Standard.Decimal");
+    end;
+
+    -- The declaration of a public function and whether it has a
+    -- definition: two entries, 0 and 1 when it is none.
+    generic [H: Region]
+    function declarationOf(hints: &[Hints, H], node: Index, which: Index): Index is
+        let count: Index := bufferLength(declaredOf(hints));
+        var i: Index := 0;
+        while i < count do
+            if nth(declaredOf(hints), i) = node then
+                return nth(declaredOf(hints), i + 1 + which);
+            end if;
+            i := i + 3;
+        end while;
+        if which = 1 then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    -- The hints of one function, written as faults.
+    generic [R: Region, W: Region, H: Region]
+    function hintFunction(ast: &![Ast, R], work: &![Work, W], hints: &![Hints, H], asking: Asking): Unit is
+        let names: Names := asking.names;
+        let node: Index := asking.function_node;
+        if declarationOf(&hints, node, 1) = 0 then
+            return nil;
+        end if;
+        var parameters: Buffer[Index] := allocateEmpty();
+        var requires_list: Buffer[Index] := allocateEmpty();
+        var ensures_list: Buffer[Index] := allocateEmpty();
+        var statements: Index := 0;
+        var waives: Bool := false;
+        var child: Index := firstChildOf(&ast, node);
+        while child /= 0 do
+            if isOf(&ast, child, AstParameter()) then
+                if symbolOf(&ast, child, 0) /= names.site then
+                    insertBack(&!parameters, child);
+                end if;
+            else if isOf(&ast, child, AstRequires()) then
+                insertBack(&!requires_list, firstChildOf(&ast, child));
+            else if isOf(&ast, child, AstEnsures()) then
+                insertBack(&!ensures_list, firstChildOf(&ast, child));
+            else if isOf(&ast, child, AstDoc()) then
+                if contains(textOf(&ast, child), "No contract") then
+                    waives := true;
+                end if;
+            end if;
+            statements := 0;
+            if isStatement(&ast, child) then
+                statements := child;
+            end if;
+            child := nextSiblingOf(&ast, child);
+        end while;
+        if statements = 0 then
+            destroyFree(parameters);
+            destroyFree(requires_list);
+            destroyFree(ensures_list);
+            return nil;
+        end if;
+        let public: Bool := asking.interfaced and (symbolOf(&ast, node, 1) = names.vis_public);
+        var at: Index := node;
+        if public then
+            let declaration: Index := declarationOf(&hints, node, 0);
+            if declaration /= 0 then
+                at := declaration;
+            end if;
+        end if;
+        nextFunction(&~work);
+        let requires_count: Index := bufferLength(&requires_list);
+        var i: Index := 0;
+        while i < requires_count do
+            insertBack(neededMut(&~work), 0);
+            insertBack(neededMut(&~work), nth(&requires_list, i));
+            i := i + 1;
+        end while;
+        enter(&ast, &~work, names, &parameters, statements);
+        var changed: Buffer[Index] := allocateEmpty();
+        changedNames(&ast, statements, &!changed);
+        var tops: Buffer[Index] := allocateEmpty();
+        statementExpressions(&ast, statements, &!tops);
+        var subs: Buffer[Index] := allocateEmpty();
+        i := 0;
+        while i < bufferLength(&tops) do
+            subexpressionsOf(&ast, nth(&tops, i), &!subs);
+            i := i + 1;
+        end while;
+        var tested: Buffer[Index] := allocateEmpty();
+        let sub_count: Index := bufferLength(&subs);
+        i := 0;
+        while i < sub_count do
+            if isOf(&ast, nth(&subs, i), AstComparison()) then
+                freeNamesOf(&ast, nth(&subs, i), &!tested);
+            end if;
+            i := i + 1;
+        end while;
+        var conditions: Buffer[Index] := allocateEmpty();
+        statementConditions(&ast, statements, &!conditions);
+        i := 0;
+        while i < bufferLength(&conditions) do
+            freeNamesOf(&ast, nth(&conditions, i), &!tested);
+            i := i + 1;
+        end while;
+        destroyFree(conditions);
+        var stated: Buffer[String] := allocateEmpty();
+        var promised: Buffer[String] := allocateEmpty();
+        var parts: Buffer[Index] := allocateEmpty();
+        i := 0;
+        while i < requires_count do
+            conjunctsOf(&ast, nth(&requires_list, i), &!parts);
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < bufferLength(&parts) do
+            addSpellings(&ast, nth(&parts, i), &!stated);
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        var promises: Buffer[Index] := allocateEmpty();
+        let ensures_count: Index := bufferLength(&ensures_list);
+        i := 0;
+        while i < ensures_count do
+            conjunctsOf(&ast, nth(&ensures_list, i), &!promises);
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < bufferLength(&promises) do
+            addSpellings(&ast, nth(&promises, i), &!promised);
+            i := i + 1;
+        end while;
+        destroyFree(promises);
+        let inside: Body := Body(parameters => parameters, changed => changed, tested => tested, stated => stated,
+            promised => promised);
+        var pending: Pending := Pending(codes => allocateEmpty(), words => allocateEmpty(), bounds => allocateEmpty(),
+            keep => allocateEmpty());
+        i := 0;
+        while i < sub_count do
+            deriveOne(&~ast, &work, asking, &inside, &!pending, nth(&subs, i));
+            i := i + 1;
+        end while;
+        keepLargestBounds(&!pending);
+        constantHint(&~ast, asking, &inside, &!pending, statements);
+        i := 0;
+        while i < sub_count do
+            if isOf(&ast, nth(&subs, i), AstCall()) then
+                liftedOf(&~ast, &work, asking, &inside, &!pending, &hints, nth(&subs, i));
+            end if;
+            i := i + 1;
+        end while;
+        destroyFree(tops);
+        destroyFree(subs);
+        let function_text: String := fromSpan(nameText(&ast, asking.function_name));
+        let module_text: String := fromSpan(nameText(&ast, asking.own));
+        let count: Index := bufferLength(codesOf(&pending));
+        var seen: Buffer[String] := allocateEmpty();
+        i := 0;
+        while i < count do
+            if nth(keepOf(&pending), i) and (not holdsText(&seen, pendingWord(&pending, i, 0))) then
+                insertBack(&!seen, fromSpan(pendingWord(&pending, i, 0)));
+                var fault: Fault := makeFault(nth(codesOf(&pending), i));
+                setKind(&!fault, kindHint());
+                setModule(&!fault, asSpan(&module_text));
+                placeHint(&ast, at, &!fault);
+                sayReason(&pending, i, asSpan(&function_text), &!fault);
+                sayBreak(&!fault);
+                var line: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!line, "Add the clause ");
+                appendSpan(&!line, pendingWord(&pending, i, 0));
+                appendSpan(&!line, " to the contract of ");
+                sayText(&!fault, wholeSpan(&line));
+                destroyFree(line);
+                sayCode(&!fault, asSpan(&function_text));
+                if public then
+                    sayText(&!fault, " in its interface");
+                else
+                    sayText(&!fault, "");
+                end if;
+                sayText(&!fault, ", after the return type, or write a line No contract: and the reason in its docstring.");
+                saySuggestion(&!fault, pendingWord(&pending, i, 0), false);
+                keepHint(&ast, &~hints, &fault, at, node, waives);
+                destroyFault(fault);
+            end if;
+            i := i + 1;
+        end while;
+        dropStrings(seen);
+        dropPending(pending);
+        dropBody(inside);
+        if public and (requires_count = 0) and (ensures_count = 0) and (not isExempt(asSpan(&module_text))) then
+            var fault: Fault := makeFault(2207);
+            setKind(&!fault, kindHint());
+            setModule(&!fault, asSpan(&module_text));
+            placeHint(&ast, at, &!fault);
+            sayText(&!fault, "The public function ");
+            sayCode(&!fault, asSpan(&function_text));
+            sayText(&!fault, " has no contract.");
+            sayBreak(&!fault);
+            sayText(&!fault,
+                "Write its requires and ensures in its interface, after the return type, or a line No contract: and the reason in its docstring.");
+            keepHint(&ast, &~hints, &fault, at, node, waives);
+            destroyFault(fault);
+        end if;
+        destroyString(function_text);
+        destroyString(module_text);
+        destroyFree(requires_list);
+        destroyFree(ensures_list);
+        return nil;
+    end;
+
+    generic [R: Region, H: Region]
+    function gatherHints(ast: &![Ast, R], hints: &![Hints, H], combined: Index, interfaced: Bool): Unit is
+        if not hints->on then
+            return nil;
+        end if;
+        let names: Names := makeNames(&~ast);
+        let own: Index := symbolOf(&ast, combined, 0);
+        var node: Index := firstChildOf(&ast, combined);
+        while node /= 0 do
+            if isOf(&ast, node, AstFunction()) then
+                recordFunction(&ast, &~hints, own, node);
+            end if;
+            node := nextSiblingOf(&ast, node);
+        end while;
+        let span_length: Index := internName(&~ast, "spanLength");
+        let zero: Index := internName(&~ast, "0");
+        var work: Work := Work(counter => 0, report => allocateEmpty(), known => allocateEmpty(), range_names => allocateEmpty(),
+            bounds => allocateEmpty(), relations => allocateEmpty(), olds => allocateEmpty(), needed => allocateEmpty(),
+            promised => allocateEmpty(), targets => allocateEmpty(), conditions => allocateEmpty());
+        node := firstChildOf(&ast, combined);
+        while node /= 0 do
+            if isOf(&ast, node, AstFunction()) then
+                if isWanted(&ast, &hints, node) then
+                    let asking: Asking := Asking(names => names, own => own, function_node => node,
+                        function_name => symbolOf(&ast, node, 0), span_length => span_length, zero => zero,
+                        interfaced => interfaced);
+                    hintFunction(&~ast, &!work, &~hints, asking);
+                end if;
+            end if;
+            node := nextSiblingOf(&ast, node);
+        end while;
+        nextFunction(&!work);
+        let { counter as ignored_counter: Index, report as written: Buffer[Nat8], known: Buffer[Index],
+            range_names: Buffer[Index], bounds: Buffer[BigInt], relations: Buffer[Index], olds: Buffer[Index],
+            needed: Buffer[Index], promised: Buffer[Index], targets: Buffer[Index], conditions: Buffer[Index] } := work;
+        destroyFree(written);
+        destroyFree(known);
+        destroyFree(range_names);
+        destroyEmpty(bounds);
+        destroyFree(relations);
+        destroyFree(olds);
+        destroyFree(needed);
+        destroyFree(promised);
+        destroyFree(targets);
+        destroyFree(conditions);
+        return nil;
+    end;
+end module body.

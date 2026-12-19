@@ -1,0 +1,3228 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A module is combined in three steps.  The first reads the two files
+-- and finds the first fault, in the order the compiler finds faults in,
+-- and writes a plan: eight entries for each declaration of the module
+-- made.  The second moves the nodes of the two files under the node of
+-- the module, by the plan.  The third gives the names of the module to
+-- the scope.  Only the second and third change the tree and the
+-- combiner, so a module that is refused leaves both as they were, but
+-- for the nodes of its imports.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length as bufferLength,
+    nth,
+    storeNth,
+    insertBack,
+    removeLast,
+    appendSpan,
+    wholeSpan
+);
+import Standard.Text (
+    startsWith
+);
+import Standard.SyntaxAst (
+    Ast,
+    AstKind,
+    AstDoc,
+    AstTargets,
+    AstInterface,
+    AstInstead,
+    AstPragma,
+    AstWord,
+    AstQuoted,
+    AstTypeParameter,
+    AstParameter,
+    AstSlot,
+    AstThreadBound,
+    AstUnionCase,
+    AstBinding,
+    AstArgument,
+    AstNamedType,
+    AstReadRef,
+    AstWriteRef,
+    AstSpanType,
+    AstSpanWriteType,
+    AstConstantDeclaration,
+    AstOpaqueType,
+    AstRecord,
+    AstUnion,
+    AstFunctionDeclaration,
+    AstTypeclass,
+    AstMethodDeclaration,
+    AstInstanceDeclaration,
+    AstConstantDefinition,
+    AstFunctionDefinition,
+    AstInstanceDefinition,
+    AstMethodDefinition,
+    AstRequires,
+    AstEnsures,
+    AstInvariant,
+    AstRaises,
+    AstLet,
+    AstFor,
+    AstBorrow,
+    AstDiscarding,
+    AstReturn,
+    AstLetTmp,
+    AstString,
+    AstVariable,
+    AstCall,
+    AstArithmetic,
+    AstComparison,
+    AstConjunction,
+    AstDisjunction,
+    AstNegation,
+    AstArithNegation,
+    AstIfExpression,
+    AstPath,
+    AstRefPath,
+    AstEmbed,
+    AstDeref,
+    AstTypecast,
+    AstBorrowExpr,
+    AstReborrow,
+    AstQuestion,
+    AstPointerSlotAccessor,
+    AstArrayIndex,
+    AstPVar,
+    AstCombined,
+    AstInterfaceDoc,
+    AstBodyDoc,
+    AstInterfaceImports,
+    AstBodyImports,
+    AstImportedName,
+    AstConstant,
+    AstFunction,
+    AstInstance,
+    sameAstKind,
+    internName,
+    nameText,
+    addNode,
+    appendChild,
+    setSymbol,
+    setText,
+    setPlace,
+    noteOrigin,
+    kindOf,
+    firstChildOf,
+    nextSiblingOf,
+    hasSymbol,
+    symbolOf,
+    textOf,
+    placeFirst,
+    placeAfter,
+    lineIn,
+    filePath,
+    currentFile,
+    selectFile,
+    fileOf,
+    appendPlaceIn,
+    takeChildren,
+    setKind,
+    copyNode,
+    copyTree,
+    nodeTotal,
+    isInlineKind,
+    appendLinesUpTo,
+    appendNodeLine
+);
+import Standard.SyntaxFault (
+    Fault,
+    sayText,
+    sayCode,
+    sayBreak,
+    saySuggestion
+);
+import Standard.SyntaxAbstraction (
+    Refusal,
+    Programme,
+    programmeAst,
+    programmeAstMut,
+    headRefusal,
+    partRefusal,
+    appendLinePlace
+);
+import Standard.SyntaxImports (
+    Scope,
+    makeScope,
+    destroyScope,
+    addModule,
+    addName,
+    addInstance,
+    markTargets,
+    addTarget,
+    resolveImports,
+    moduleTotal as scopeTotal,
+    moduleName as scopeModule
+);
+import Standard.SyntaxContracts (
+    Hints,
+    makeHints,
+    destroyHints,
+    setHintsOn,
+    addHintsFile,
+    noteDeclared,
+    siteContracts,
+    gatherHints,
+    rewriteContracts
+);
+
+module body Standard.SyntaxCombine is
+    -- A slot has four entries in slots: its module, its name, the node
+    -- that holds copies of the clauses of its contract, and whether it
+    -- has a body of its own.  A slot that is implemented has four entries
+    -- in implemented: its module and its name, then the module and the
+    -- name of the function that implements it.  temporaries counts the
+    -- temporaries the contracts of all modules were given, and report
+    -- holds a line for every clause that is checked while the programme
+    -- runs.  A type that is marked as bound to its thread, where it is
+    -- declared or where it is defined, has two entries in bound: its
+    -- module and its name.  hints are those of a check that asks for
+    -- them.
+    record Combiner: Linear is
+        scope: Scope;
+        slots: Buffer[Index];
+        implemented: Buffer[Index];
+        count: Index;
+        temporaries: Index;
+        report: Buffer[Nat8];
+        conditions: Buffer[Index];
+        bound: Buffer[Index];
+        hints: Hints;
+        -- Whether a module combined may import a module that binds C from
+        -- outside the standard library.
+        open_bindings: Bool;
+        invariant (bufferLength(&slots) % 4) = 0;
+        invariant (bufferLength(&implemented) % 4) = 0;
+    end;
+
+    generic [R: Region]
+    function scopeRead(combiner: &[Combiner, R]): &[Scope, R] is
+        return &(combiner->scope);
+    end;
+
+    generic [R: Region]
+    function scopeMut(combiner: &![Combiner, R]): &![Scope, R] is
+        return &!(combiner->scope);
+    end;
+
+    generic [R: Region]
+    function slotsRead(combiner: &[Combiner, R]): &[Buffer[Index], R] is
+        return &(combiner->slots);
+    end;
+
+    generic [R: Region]
+    function slotsMut(combiner: &![Combiner, R]): &![Buffer[Index], R] is
+        return &!(combiner->slots);
+    end;
+
+    generic [R: Region]
+    function boundRead(combiner: &[Combiner, R]): &[Buffer[Index], R] is
+        return &(combiner->bound);
+    end;
+
+    generic [R: Region]
+    function boundMut(combiner: &![Combiner, R]): &![Buffer[Index], R] is
+        return &!(combiner->bound);
+    end;
+
+    generic [R: Region]
+    function implementedRead(combiner: &[Combiner, R]): &[Buffer[Index], R] is
+        return &(combiner->implemented);
+    end;
+
+    generic [R: Region]
+    function implementedMut(combiner: &![Combiner, R]): &![Buffer[Index], R] is
+        return &!(combiner->implemented);
+    end;
+
+    generic [R: Region]
+    function reportRead(combiner: &[Combiner, R]): &[Buffer[Nat8], R] is
+        return &(combiner->report);
+    end;
+
+    generic [R: Region]
+    function reportMut(combiner: &![Combiner, R]): &![Buffer[Nat8], R] is
+        return &!(combiner->report);
+    end;
+
+    function makeCombiner(): Combiner is
+        let scope: Scope := makeScope();
+        let slots: Buffer[Index] := allocateEmpty();
+        let implemented: Buffer[Index] := allocateEmpty();
+        let report: Buffer[Nat8] := allocateEmpty();
+        let conditions: Buffer[Index] := allocateEmpty();
+        let bound: Buffer[Index] := allocateEmpty();
+        return Combiner(scope => scope, slots => slots, implemented => implemented, count => 0, temporaries => 0, report => report,
+            conditions => conditions, bound => bound, hints => makeHints(), open_bindings => false);
+    end;
+
+    function destroyCombiner(combiner: Combiner): Unit is
+        let { scope: Scope, slots: Buffer[Index], implemented: Buffer[Index], count: Index, temporaries: Index,
+            report: Buffer[Nat8], conditions: Buffer[Index], bound: Buffer[Index], hints: Hints, open_bindings: Bool } := combiner;
+        destroyHints(hints);
+        destroyFree(conditions);
+        destroyFree(bound);
+        destroyScope(scope);
+        destroyFree(slots);
+        destroyFree(implemented);
+        destroyFree(report);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function combinedTotal(combiner: &[Combiner, R]): Index is
+        return combiner->count;
+    end;
+
+    generic [R: Region]
+    function hintsMut(combiner: &![Combiner, R]): &![Hints, R] is
+        return &!(combiner->hints);
+    end;
+
+    generic [R: Region]
+    function combinerHints(combiner: &[Combiner, R]): &[Hints, R] is
+        return &(combiner->hints);
+    end;
+
+    generic [R: Region]
+    function setCombinerHinting(combiner: &![Combiner, R], on: Bool): Unit is
+        setHintsOn(hintsMut(&~combiner), on);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setOpenBindings(combiner: &![Combiner, R], on: Bool): Unit is
+        combiner->open_bindings := on;
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function addCombinerHintFile(combiner: &![Combiner, R], path: Span[Nat8, P]): Unit is
+        addHintsFile(hintsMut(&~combiner), path);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function contractReport(combiner: &[Combiner, R]): Span[Nat8, R] is
+        return wholeSpan(reportRead(combiner));
+    end;
+
+    generic [R: Region]
+    function conditionsRead(combiner: &[Combiner, R]): &[Buffer[Index], R] is
+        return &(combiner->conditions);
+    end;
+
+    generic [R: Region]
+    function conditionsMut(combiner: &![Combiner, R]): &![Buffer[Index], R] is
+        return &!(combiner->conditions);
+    end;
+
+    generic [R: Region]
+    function conditionTotal(combiner: &[Combiner, R]): Index is
+        return bufferLength(conditionsRead(combiner)) / 3;
+    end;
+
+    generic [R: Region]
+    function conditionEntry(combiner: &[Combiner, R], condition: Index, entry: Index): Index is
+        return nth(conditionsRead(combiner), (condition * 3) + entry);
+    end;
+
+    generic [R: Region]
+    function isSlot(combiner: &[Combiner, R], member: Index, name: Index): Bool is
+        let rows: &[Buffer[Index], R] := slotsRead(combiner);
+        let count: Index := bufferLength(rows);
+        var at: Index := 0;
+        while (at + 1) < count do
+            if (nth(rows, at) = member) and (nth(rows, at + 1) = name) then
+                return true;
+            end if;
+            at := at + 4;
+        end while;
+        return false;
+    end;
+
+    generic [R: Region]
+    function slotTotal(combiner: &[Combiner, R]): Index is
+        return bufferLength(slotsRead(combiner)) / 4;
+    end;
+
+    generic [R: Region]
+    function slotEntry(combiner: &[Combiner, R], slot: Index, entry: Index): Index is
+        var place: Index := entry;
+        if entry = 2 then
+            place := 3;
+        end if;
+        return nth(slotsRead(combiner), (slot * 4) + place);
+    end;
+
+    generic [R: Region]
+    function isThreadBound(combiner: &[Combiner, R], member: Index, name: Index): Bool is
+        let rows: &[Buffer[Index], R] := boundRead(combiner);
+        let count: Index := bufferLength(rows);
+        var at: Index := 0;
+        while (at + 1) < count do
+            if (nth(rows, at) = member) and (nth(rows, at + 1) = name) then
+                return true;
+            end if;
+            at := at + 2;
+        end while;
+        return false;
+    end;
+
+    generic [R: Region]
+    function implementationTotal(combiner: &[Combiner, R]): Index is
+        return bufferLength(implementedRead(combiner)) / 4;
+    end;
+
+    generic [R: Region]
+    function implementationEntry(combiner: &[Combiner, R], implementation: Index, entry: Index): Index is
+        return nth(implementedRead(combiner), (implementation * 4) + entry);
+    end;
+
+    -- The names the combining writes or asks for, each by its number in
+    -- the tree.
+    record Names: Free is
+        vis_public: Index;
+        vis_private: Index;
+        vis_opaque: Index;
+        slot: Index;
+        implements: Index;
+        foreign: Index;
+        old_name: Index;
+        result_name: Index;
+        never: Index;
+        site: Index;
+        record_param: Index;
+        region_param: Index;
+        bool_name: Index;
+        abort_name: Index;
+        nat8: Index;
+        static_name: Index;
+        pervasive: Index;
+        region: Index;
+        read: Index;
+    end;
+
+    generic [R: Region]
+    function makeNames(ast: &![Ast, R]): Names is
+        let vis_public: Index := internName(&~ast, "public");
+        let vis_private: Index := internName(&~ast, "private");
+        let vis_opaque: Index := internName(&~ast, "opaque");
+        let slot: Index := internName(&~ast, "Slot");
+        let implements: Index := internName(&~ast, "Implements");
+        let foreign: Index := internName(&~ast, "Foreign_Import");
+        let old_name: Index := internName(&~ast, "old");
+        let result_name: Index := internName(&~ast, "result");
+        let never: Index := internName(&~ast, "Never");
+        let site: Index := internName(&~ast, "_hilde_site");
+        let record_param: Index := internName(&~ast, "_hilde_record");
+        let region_param: Index := internName(&~ast, "_HildeQ");
+        let bool_name: Index := internName(&~ast, "Bool");
+        let abort_name: Index := internName(&~ast, "abort");
+        let nat8: Index := internName(&~ast, "Nat8");
+        let static_name: Index := internName(&~ast, "Static");
+        let pervasive: Index := internName(&~ast, "Hilde.Pervasive");
+        let region: Index := internName(&~ast, "Region");
+        let read: Index := internName(&~ast, "read");
+        return Names(vis_public => vis_public, vis_private => vis_private, vis_opaque => vis_opaque, slot => slot,
+            implements => implements, foreign => foreign, old_name => old_name, result_name => result_name, never => never,
+            site => site, record_param => record_param, region_param => region_param, bool_name => bool_name,
+            abort_name => abort_name, nat8 => nat8, static_name => static_name, pervasive => pervasive, region => region,
+            read => read);
+    end;
+
+    ---
+    --- Faults
+    ---
+
+    function noFault(): Combining is
+        return Combining(refused => false, node => 0, code => 0, placed => false, file => 0, first => 0, after => 0, line => 0,
+            column => 0, subject => 0, other => 0, variant => 0, told => 0, also => 0);
+    end;
+
+    -- A fault that names no place.
+    function bare(code: Index): Combining is
+        return Combining(refused => true, node => 0, code => code % 10000, placed => false, file => 0, first => 0, after => 0,
+            line => 0, column => 0, subject => 0, other => 0, variant => 0, told => 0, also => 0);
+    end;
+
+    -- A fault that names no place, about a node: its subject, another
+    -- node and a variant of its text.
+    function bareAbout(code: Index, subject: Index, other: Index, variant: Index): Combining is
+        return Combining(refused => true, node => 0, code => code % 10000, placed => false, file => 0, first => 0, after => 0,
+            line => 0, column => 0, subject => subject, other => other, variant => variant, told => 0, also => 0);
+    end;
+
+    -- A fault at the place of a node.
+    generic [R: Region]
+    function atNode(a: &[Ast, R], code: Index, node: Index): Combining is
+        let first: Index := placeFirst(a, node);
+        var after: Index := placeAfter(a, node);
+        if after < first then
+            after := first;
+        end if;
+        return Combining(refused => true, node => 0, code => code % 10000, placed => true, file => fileOf(a, node), first => first,
+            after => after, line => 0, column => 0, subject => 0, other => 0, variant => 0, told => 0, also => 0);
+    end;
+
+    -- The number of single-byte insertions, deletions and replacements
+    -- that turn one text into another.
+    generic [A: Region, B: Region]
+    function editDistance(left: Span[Nat8, A], right: Span[Nat8, B]): Index is
+        let left_length: Index := spanLength(left);
+        let right_length: Index := spanLength(right);
+        var row: Buffer[Index] := allocateEmpty();
+        var j: Index := 0;
+        while j <= right_length do
+            insertBack(&!row, j);
+            j := j + 1;
+        end while;
+        var i: Index := 1;
+        while i <= left_length do
+            var diagonal: Index := nth(&row, 0);
+            storeNth(&!row, 0, i);
+            j := 1;
+            while j <= right_length do
+                let above: Index := nth(&row, j);
+                var cost: Index := 1;
+                if left[i - 1] = right[j - 1] then
+                    cost := 0;
+                end if;
+                var best: Index := above + 1;
+                let beside: Index := nth(&row, j - 1) + 1;
+                if beside < best then
+                    best := beside;
+                end if;
+                if (diagonal + cost) < best then
+                    best := diagonal + cost;
+                end if;
+                storeNth(&!row, j, best);
+                diagonal := above;
+                j := j + 1;
+            end while;
+            i := i + 1;
+        end while;
+        let distance: Index := nth(&row, right_length);
+        destroyFree(row);
+        return distance;
+    end;
+
+    -- The name of the known module nearest to a name that is not known,
+    -- plus one: at most a third of the length of the name apart, and at
+    -- least one; 0 when none is near or two are as near.
+    generic [C: Region, A: Region]
+    function nearModule(scope: &[Scope, C], a: &[Ast, A], wanted: Index): Index is
+        let text: Span[Nat8, A] := nameText(a, wanted);
+        var limit: Index := spanLength(text) / 3;
+        if limit < 1 then
+            limit := 1;
+        end if;
+        var best: Index := 0;
+        var best_distance: Index := 0;
+        var tied: Bool := false;
+        let total: Index := scopeTotal(scope);
+        var member: Index := 0;
+        while member < total do
+            let candidate: Index := scopeModule(scope, member);
+            let distance: Index := editDistance(text, nameText(a, candidate));
+            if (distance > 0) and (distance <= limit) then
+                if (best = 0) or (distance < best_distance) then
+                    best := candidate + 1;
+                    best_distance := distance;
+                    tied := false;
+                else if (distance = best_distance) and (candidate + 1 /= best) then
+                    tied := true;
+                end if;
+            end if;
+            member := member + 1;
+        end while;
+        if tied then
+            return 0;
+        end if;
+        return best;
+    end;
+
+    -- The fault of an import: the module it is about plus one and the
+    -- name, which resolveImports left at made, and for an unknown module
+    -- the known one nearest to it.
+    generic [C: Region, A: Region]
+    function importFault(scope: &[Scope, C], a: &[Ast, A], code: Index, made: Index, target: Index): Combining is
+        var source: Index := 0;
+        var name: Index := 0;
+        if hasSymbol(a, made, 0) then
+            source := symbolOf(a, made, 0) + 1;
+            name := symbolOf(a, made, 1);
+        end if;
+        var near: Index := 0;
+        if (code = 2017) and (source /= 0) then
+            near := nearModule(scope, a, source - 1);
+        end if;
+        if code = 2073 then
+            near := target + 1;
+        end if;
+        return Combining(refused => true, node => 0, code => code % 10000, placed => false, file => 0, first => 0, after => 0,
+            line => 0, column => 0, subject => source, other => name, variant => near, told => 0, also => 0);
+    end;
+
+    -- A fault at the place of a node whose text names subject and other,
+    -- in the form variant picks.
+    generic [R: Region]
+    function about(a: &[Ast, R], code: Index, node: Index, subject: Index, other: Index, variant: Index): Combining is
+        let at: Combining := atNode(a, code, node);
+        return Combining(refused => true, node => 0, code => at.code, placed => true, file => at.file, first => at.first,
+            after => at.after, line => 0, column => 0, subject => subject, other => other, variant => variant, told => 0, also => 0);
+    end;
+
+    -- A fault that was kept with a node, in the file of that node.  One
+    -- in a migration keeps its line and column there.  One that names no
+    -- place takes the place of the declaration of the interface, when
+    -- there is one.
+    generic [R: Region]
+    function keptFault(a: &[Ast, R], kept: Refusal, node: Index, declaration: Index): Combining is
+        if kept.line > 0 then
+            return Combining(refused => true, node => 0, code => kept.code, placed => false, file => 0, first => 0, after => 0,
+                line => kept.line, column => kept.column, subject => 0, other => 0, variant => 0, told => kept.told, also => 0);
+        end if;
+        if kept.placed then
+            return Combining(refused => true, node => 0, code => kept.code, placed => true, file => fileOf(a, node),
+                first => kept.first, after => kept.after, line => 0, column => 0, subject => 0, other => 0, variant => 0, told => kept.told, also => 0);
+        end if;
+        if declaration /= 0 then
+            let at: Combining := atNode(a, kept.code, declaration);
+            return Combining(refused => true, node => 0, code => at.code, placed => true, file => at.file, first => at.first,
+                after => at.after, line => 0, column => 0, subject => 0, other => 0, variant => 0, told => kept.told, also => 0);
+        end if;
+        return Combining(refused => true, node => 0, code => kept.code % 10000, placed => false, file => 0, first => 0, after => 0,
+            line => 0, column => 0, subject => 0, other => 0, variant => 0, told => kept.told, also => 0);
+    end;
+
+    ---
+    --- Reading the tree
+    ---
+
+    generic [R: Region]
+    function isOf(a: &[Ast, R], node: Index, kind: AstKind): Bool is
+        return sameAstKind(kindOf(a, node), kind);
+    end;
+
+    generic [R: Region]
+    function isTypeNode(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstNamedType()) or isOf(a, node, AstReadRef()) or isOf(a, node, AstWriteRef())
+            or isOf(a, node, AstSpanType()) or isOf(a, node, AstSpanWriteType());
+    end;
+
+    generic [R: Region]
+    function isClause(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstRequires()) or isOf(a, node, AstEnsures()) or isOf(a, node, AstRaises());
+    end;
+
+    -- The first child of a kind, 0 when there is none.
+    generic [R: Region]
+    function childOf(a: &[Ast, R], node: Index, kind: AstKind): Index is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isOf(a, child, kind) then
+                return child;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The first child of a kind from a node on, the node itself counted;
+    -- 0 when there is none.
+    generic [R: Region]
+    function fromOf(a: &[Ast, R], node: Index, kind: AstKind): Index is
+        var at: Index := node;
+        while at /= 0 do
+            if isOf(a, at, kind) then
+                return at;
+            end if;
+            at := nextSiblingOf(a, at);
+        end while;
+        return 0;
+    end;
+
+    -- The first child that is a type: the type of a constant, the result
+    -- type of a function, the argument of an instance.
+    generic [R: Region]
+    function typeChild(a: &[Ast, R], node: Index): Index is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isTypeNode(a, child) then
+                return child;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The first clause of a contract below a node.
+    generic [R: Region]
+    function firstClause(a: &[Ast, R], node: Index): Index is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isClause(a, child) then
+                return child;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The pragma of a name at a declaration, 0 when it has none.
+    generic [R: Region]
+    function pragmaOf(a: &[Ast, R], node: Index, name: Index): Index is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isOf(a, child, AstPragma()) then
+                if symbolOf(a, child, 0) = name then
+                    return child;
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- Whether two trees are written the same: the same kinds, the same
+    -- names, the same children.  A type is known by the name it has in
+    -- its file.
+    generic [R: Region]
+    function sameShape(a: &[Ast, R], left: Index, right: Index): Bool is
+        if not sameAstKind(kindOf(a, left), kindOf(a, right)) then
+            return false;
+        end if;
+        if isOf(a, left, AstNamedType()) then
+            if symbolOf(a, left, 2) /= symbolOf(a, right, 2) then
+                return false;
+            end if;
+        else
+            var slot: Index := 0;
+            while slot < 4 do
+                let has_left: Bool := hasSymbol(a, left, slot);
+                let has_right: Bool := hasSymbol(a, right, slot);
+                if has_left /= has_right then
+                    return false;
+                end if;
+                if has_left then
+                    if symbolOf(a, left, slot) /= symbolOf(a, right, slot) then
+                        return false;
+                    end if;
+                end if;
+                slot := slot + 1;
+            end while;
+        end if;
+        var below_left: Index := firstChildOf(a, left);
+        var below_right: Index := firstChildOf(a, right);
+        while (below_left /= 0) and (below_right /= 0) do
+            if not sameShape(a, below_left, below_right) then
+                return false;
+            end if;
+            below_left := nextSiblingOf(a, below_left);
+            below_right := nextSiblingOf(a, below_right);
+        end while;
+        return below_left = below_right;
+    end;
+
+    -- Whether the children of one kind of two nodes are written the same,
+    -- one by one.
+    generic [R: Region]
+    function sameRun(a: &[Ast, R], left: Index, right: Index, kind: AstKind): Bool is
+        var below_left: Index := fromOf(a, firstChildOf(a, left), kind);
+        var below_right: Index := fromOf(a, firstChildOf(a, right), kind);
+        while (below_left /= 0) and (below_right /= 0) do
+            if not sameShape(a, below_left, below_right) then
+                return false;
+            end if;
+            below_left := fromOf(a, nextSiblingOf(a, below_left), kind);
+            below_right := fromOf(a, nextSiblingOf(a, below_right), kind);
+        end while;
+        return below_left = below_right;
+    end;
+
+    -- Whether a declaration has a name: every one but an instance.
+    generic [R: Region]
+    function isNamedDeclaration(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstConstantDeclaration()) or isOf(a, node, AstOpaqueType()) or isOf(a, node, AstRecord())
+            or isOf(a, node, AstUnion()) or isOf(a, node, AstFunctionDeclaration()) or isOf(a, node, AstTypeclass());
+    end;
+
+    generic [R: Region]
+    function isNamedDefinition(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstConstantDefinition()) or isOf(a, node, AstRecord()) or isOf(a, node, AstUnion())
+            or isOf(a, node, AstFunctionDefinition()) or isOf(a, node, AstTypeclass());
+    end;
+
+    -- The first definition of a body with a name, 0 when it has none.
+    generic [R: Region]
+    function definitionNamed(a: &[Ast, R], body_node: Index, name: Index): Index is
+        var child: Index := firstChildOf(a, body_node);
+        while child /= 0 do
+            if isNamedDefinition(a, child) then
+                if symbolOf(a, child, 0) = name then
+                    return child;
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- The first declaration of an interface with a name.
+    generic [R: Region]
+    function declarationNamed(a: &[Ast, R], interface_node: Index, name: Index): Index is
+        var child: Index := firstChildOf(a, interface_node);
+        while child /= 0 do
+            if isNamedDeclaration(a, child) then
+                if symbolOf(a, child, 0) = name then
+                    return child;
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- Whether two instances are of the same type class, with the same
+    -- type parameters and the same argument.
+    generic [R: Region]
+    function sameInstance(a: &[Ast, R], left: Index, right: Index): Bool is
+        if symbolOf(a, left, 0) /= symbolOf(a, right, 0) then
+            return false;
+        end if;
+        if not sameRun(a, left, right, AstTypeParameter()) then
+            return false;
+        end if;
+        let argument_left: Index := typeChild(a, left);
+        let argument_right: Index := typeChild(a, right);
+        if (argument_left = 0) or (argument_right = 0) then
+            return argument_left = argument_right;
+        end if;
+        return sameShape(a, argument_left, argument_right);
+    end;
+
+    -- The first type parameter of a list below a node whose name an
+    -- earlier one of the list has; 0 when there is none.
+    generic [R: Region]
+    function doubledIn(a: &[Ast, R], node: Index): Index is
+        var later: Index := firstChildOf(a, node);
+        while later /= 0 do
+            if isOf(a, later, AstTypeParameter()) then
+                var earlier: Index := firstChildOf(a, node);
+                while earlier /= later do
+                    if isOf(a, earlier, AstTypeParameter()) then
+                        if symbolOf(a, earlier, 0) = symbolOf(a, later, 0) then
+                            return later;
+                        end if;
+                    end if;
+                    earlier := nextSiblingOf(a, earlier);
+                end while;
+            end if;
+            later := nextSiblingOf(a, later);
+        end while;
+        return 0;
+    end;
+
+    -- The first type parameter of a declaration of a file, or of a
+    -- method in one, that another of the same list names already; 0 when
+    -- there is none or no file.
+    generic [R: Region]
+    function doubledParameter(a: &[Ast, R], file_node: Index): Index is
+        if file_node = 0 then
+            return 0;
+        end if;
+        var declaration: Index := firstChildOf(a, file_node);
+        while declaration /= 0 do
+            var found: Index := doubledIn(a, declaration);
+            var inner: Index := firstChildOf(a, declaration);
+            while (inner /= 0) and (found = 0) do
+                if isOf(a, inner, AstMethodDeclaration()) or isOf(a, inner, AstMethodDefinition()) then
+                    found := doubledIn(a, inner);
+                end if;
+                inner := nextSiblingOf(a, inner);
+            end while;
+            if found /= 0 then
+                return found;
+            end if;
+            declaration := nextSiblingOf(a, declaration);
+        end while;
+        return 0;
+    end;
+
+    -- The first instance of a file that is the one given, by a kind.
+    generic [R: Region]
+    function instanceLike(a: &[Ast, R], file_node: Index, like: Index, kind: AstKind): Index is
+        var child: Index := firstChildOf(a, file_node);
+        while child /= 0 do
+            if isOf(a, child, kind) then
+                if sameInstance(a, child, like) then
+                    return child;
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- Whether a function is generic over anything but regions.
+    generic [R: Region]
+    function genericBeyondRegions(a: &[Ast, R], node: Index, region: Index): Bool is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if isOf(a, child, AstTypeParameter()) then
+                if symbolOf(a, child, 1) /= region then
+                    return true;
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return false;
+    end;
+
+    generic [R: Region]
+    function holds(list: &[Buffer[Index], R], wanted: Index): Bool is
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            if nth(list, i) = wanted then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- Whether a text is the name of a module, a period and a name.
+    generic [R: Region, T: Region]
+    function isFullName(a: &[Ast, R], text: Span[Nat8, T], member: Index, name: Index): Bool is
+        let left: Span[Nat8, R] := nameText(a, member);
+        let right: Span[Nat8, R] := nameText(a, name);
+        let left_length: Index := spanLength(left);
+        let right_length: Index := spanLength(right);
+        if spanLength(text) /= (left_length + right_length + 1) then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < left_length do
+            if text[i] /= left[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        if text[left_length] /= '.' then
+            return false;
+        end if;
+        i := 0;
+        while i < right_length do
+            if text[left_length + i + 1] /= right[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    ---
+    --- The slots
+    ---
+
+    -- Where a slot stands, by the text a pragma names it with: the rows
+    -- of the modules before, four entries each, or the rows of this
+    -- module, three entries each.
+    record Found: Free is
+        found: Bool;
+        member: Index;
+        name: Index;
+        holder: Index;
+    end;
+
+    generic [R: Region, T: Region, C: Region, P: Region]
+    function findSlot(a: &[Ast, R], text: Span[Nat8, T], known: &[Combiner, C], pending: &[Buffer[Index], P]): Found is
+        let own_count: Index := bufferLength(pending);
+        var at: Index := 0;
+        while at < own_count do
+            if isFullName(a, text, nth(pending, at), nth(pending, at + 1)) then
+                return Found(found => true, member => nth(pending, at), name => nth(pending, at + 1), holder => nth(pending, at + 2));
+            end if;
+            at := at + 3;
+        end while;
+        let rows: &[Buffer[Index], C] := slotsRead(known);
+        let count: Index := bufferLength(rows);
+        at := 0;
+        while at < count do
+            if isFullName(a, text, nth(rows, at), nth(rows, at + 1)) then
+                return Found(found => true, member => nth(rows, at), name => nth(rows, at + 1), holder => nth(rows, at + 2));
+            end if;
+            at := at + 4;
+        end while;
+        return Found(found => false, member => 0, name => 0, holder => 0);
+    end;
+
+    -- An entry of the first row of a width that starts with a pair, or 0
+    -- when no row does.
+    generic [R: Region]
+    function pairEntry(rows: &[Buffer[Index], R], width: Index, member: Index, name: Index, entry: Index): Index is
+        let count: Index := bufferLength(rows);
+        var at: Index := 0;
+        while (at + width) <= count do
+            if (nth(rows, at) = member) and (nth(rows, at + 1) = name) then
+                return nth(rows, at + entry);
+            end if;
+            at := at + width;
+        end while;
+        return 0;
+    end;
+
+    -- The fault of a function that implements a slot another function
+    -- implements already: node is the function, quoted the name of the
+    -- slot as written, and the earlier function is named by its module
+    -- and its own name.
+    generic [R: Region]
+    function twice(a: &[Ast, R], node: Index, quoted: Index, earlier_module: Index, earlier_name: Index): Combining is
+        let at: Combining := atNode(a, 2064, node);
+        return Combining(refused => true, node => 0, code => at.code, placed => true, file => at.file, first => at.first,
+            after => at.after, line => 0, column => 0, subject => node, other => earlier_module, variant => earlier_name, told => 0,
+            also => quoted);
+    end;
+
+    -- Whether a pair stands at the head of rows of a width.
+    generic [R: Region]
+    function holdsPair(rows: &[Buffer[Index], R], width: Index, member: Index, name: Index): Bool is
+        let count: Index := bufferLength(rows);
+        var at: Index := 0;
+        while (at + 1) < count do
+            if (nth(rows, at) = member) and (nth(rows, at + 1) = name) then
+                return true;
+            end if;
+            at := at + width;
+        end while;
+        return false;
+    end;
+
+    ---
+    --- The plan
+    ---
+
+    -- What a row of the plan is for.
+    constant plan_type: Index := 1;
+    constant plan_constant: Index := 2;
+    constant plan_opaque: Index := 3;
+    constant plan_function: Index := 4;
+    constant plan_instance: Index := 5;
+    constant plan_private: Index := 6;
+    constant plan_private_function: Index := 7;
+    constant plan_checker: Index := 8;
+
+    -- The entries of a row: what it is for, the declaration of the
+    -- interface, the definition of the body, the node the contract of a
+    -- function is read from, its flags, the module and the name of the
+    -- slot it implements, and the number of a checker.
+    constant row_width: Index := 8;
+
+    -- The flags of a function: it is a slot, its contract is that of the
+    -- slot it implements, it implements a slot.
+    constant flag_slot: Index := 1;
+    constant flag_inherited: Index := 2;
+    constant flag_implements: Index := 4;
+
+    generic [Q: Region]
+    function planRow(plan: &![Buffer[Index], Q], purpose: Index, declaration: Index, definition: Index, source: Index, flags: Index,
+        slot_module: Index, slot_name: Index, number: Index): Unit is
+        insertBack(&~plan, purpose);
+        insertBack(&~plan, declaration);
+        insertBack(&~plan, definition);
+        insertBack(&~plan, source);
+        insertBack(&~plan, flags);
+        insertBack(&~plan, slot_module);
+        insertBack(&~plan, slot_name);
+        insertBack(plan, number);
+        return nil;
+    end;
+
+    ---
+    --- The faults of a contract
+    ---
+
+    -- Whether a call of old stands at a node or below it.
+    generic [R: Region]
+    function holdsOld(a: &[Ast, R], node: Index, old_name: Index): Bool is
+        if node = 0 then
+            return false;
+        end if;
+        if isOf(a, node, AstCall()) then
+            if symbolOf(a, node, 2) = old_name then
+                return true;
+            end if;
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            if holdsOld(a, child, old_name) then
+                return true;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return false;
+    end;
+
+    -- Whether an old is written wrongly at a node or below it: with a
+    -- named value, with more or less than one, or inside another old.
+    generic [R: Region]
+    function oldMisuse(a: &[Ast, R], node: Index, old_name: Index): Index is
+        if node = 0 then
+            return 0;
+        end if;
+        if isOf(a, node, AstCall()) then
+            if symbolOf(a, node, 2) = old_name then
+                let inner: Index := firstChildOf(a, node);
+                if inner = 0 then
+                    return 2;
+                end if;
+                if (nextSiblingOf(a, inner) /= 0) or isOf(a, inner, AstArgument()) then
+                    return 2;
+                end if;
+                if holdsOld(a, inner, old_name) then
+                    return 3;
+                end if;
+                return 0;
+            end if;
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            let found: Index := oldMisuse(a, child, old_name);
+            if found /= 0 then
+                return found;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- Whether a node names a variable, a function or a path by the name
+    -- it has in its file.
+    generic [R: Region]
+    function namesValue(a: &[Ast, R], node: Index): Bool is
+        return isOf(a, node, AstVariable()) or isOf(a, node, AstBorrowExpr()) or isOf(a, node, AstReborrow())
+            or isOf(a, node, AstCall()) or isOf(a, node, AstPath()) or isOf(a, node, AstRefPath());
+    end;
+
+    -- The first node of a condition that reads, outside an old, a name
+    -- the body declares that is not a parameter; 0 for none.
+    generic [R: Region, P: Region, Q: Region]
+    function readsBodyName(a: &[Ast, R], node: Index, old_name: Index, declared: &[Buffer[Index], P],
+        parameters: &[Buffer[Index], Q]): Index is
+        if node = 0 then
+            return 0;
+        end if;
+        if namesValue(a, node) then
+            let local: Index := symbolOf(a, node, 2);
+            if isOf(a, node, AstCall()) and (local = old_name) then
+                return 0;
+            end if;
+            if holds(declared, local) and (not holds(parameters, local)) then
+                return node;
+            end if;
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            let found: Index := readsBodyName(a, child, old_name, declared, parameters);
+            if found /= 0 then
+                return found;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return 0;
+    end;
+
+    -- Every name the statements at a node and below it declare.
+    generic [R: Region, P: Region]
+    function declaredNames(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        if isOf(a, node, AstLet()) or isOf(a, node, AstFor()) or isOf(a, node, AstPVar()) or isOf(a, node, AstLetTmp()) then
+            insertBack(&~out, symbolOf(a, node, 0));
+        else if isOf(a, node, AstBinding()) or isOf(a, node, AstBorrow()) then
+            insertBack(&~out, symbolOf(a, node, 1));
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            declaredNames(a, child, &~out);
+            child := nextSiblingOf(a, child);
+        end while;
+        return nil;
+    end;
+
+    -- Whether a child is one of the statements of a function, and not
+    -- what stands at its head.
+    generic [R: Region]
+    function isBodyPart(a: &[Ast, R], node: Index, result_type: Index): Bool is
+        if node = result_type then
+            return false;
+        end if;
+        return not (isOf(a, node, AstDoc()) or isOf(a, node, AstPragma()) or isOf(a, node, AstTypeParameter())
+            or isOf(a, node, AstParameter()) or isClause(a, node));
+    end;
+
+    -- The first fault of a function, in the order the compiler finds
+    -- them in: the pragmas of slots, a contract written again in the
+    -- body, the body, then the contract.  declaration is 0 for a private
+    -- function, definition 0 for a slot without a body.  A row of the
+    -- plan is written when there is no fault.
+    generic [S: Region, C: Region, P: Region, T: Region, Q: Region]
+    function functionFault(programme: &[Programme, S], known: &[Combiner, C], names: Names, own: Index, declaration: Index,
+        definition: Index, pending: &![Buffer[Index], P], taken: &![Buffer[Index], T], plan: &![Buffer[Index], Q]): Combining is
+        let a: &[Ast, S] := programmeAst(programme);
+        let public: Bool := declaration /= 0;
+        var at: Index := definition;
+        var head: Index := definition;
+        if definition = 0 then
+            at := declaration;
+        end if;
+        if public then
+            head := declaration;
+        end if;
+        if definition /= 0 then
+            if pragmaOf(a, definition, names.slot) /= 0 then
+                return about(a, 2067, at, 0, 0, 1);
+            end if;
+        end if;
+        var slot: Bool := false;
+        if public then
+            if pragmaOf(a, declaration, names.implements) /= 0 then
+                return about(a, 2067, at, 0, 0, 2);
+            end if;
+            slot := pragmaOf(a, declaration, names.slot) /= 0;
+        end if;
+        var target: Index := 0;
+        if definition /= 0 then
+            target := pragmaOf(a, definition, names.implements);
+        end if;
+        if (slot or (target /= 0)) and genericBeyondRegions(a, head, names.region) then
+            return about(a, 2067, at, 0, 0, 3);
+        end if;
+        if slot and (target /= 0) then
+            return about(a, 2067, at, 0, 0, 4);
+        end if;
+        var source: Index := head;
+        var flags: Index := 0;
+        var slot_module: Index := 0;
+        var slot_name: Index := 0;
+        if slot then
+            insertBack(&~pending, own);
+            insertBack(&~pending, symbolOf(a, declaration, 0));
+            insertBack(&~pending, declaration);
+            flags := flag_slot;
+        end if;
+        if target /= 0 then
+            let found: Found := findSlot(a, textOf(a, childOf(a, target, AstQuoted())), known, &pending);
+            if not found.found then
+                return about(a, 2066, at, at, childOf(a, target, AstQuoted()), 0);
+            end if;
+            let quoted: Index := childOf(a, target, AstQuoted());
+            if holdsPair(implementedRead(known), 4, found.member, found.name) then
+                let earlier_module: Index := pairEntry(implementedRead(known), 4, found.member, found.name, 2);
+                let earlier_name: Index := pairEntry(implementedRead(known), 4, found.member, found.name, 3);
+                return twice(a, at, quoted, earlier_module, earlier_name);
+            end if;
+            if holdsPair(&taken, 3, found.member, found.name) then
+                let earlier_name: Index := pairEntry(&taken, 3, found.member, found.name, 2);
+                return twice(a, at, quoted, own, earlier_name);
+            end if;
+            insertBack(&~taken, found.member);
+            insertBack(&~taken, found.name);
+            insertBack(&~taken, symbolOf(a, at, 0));
+            slot_module := found.member;
+            slot_name := found.name;
+            flags := flags + flag_implements;
+            if (firstClause(a, head) = 0) and (firstClause(a, found.holder) /= 0) then
+                source := found.holder;
+                flags := flags + flag_inherited;
+            end if;
+        end if;
+        if public and (definition /= 0) then
+            let again: Index := firstClause(a, definition);
+            if again /= 0 then
+                let written: Index := firstClause(a, declaration);
+                if written /= 0 then
+                    return about(a, 2051, again, declaration, written, 1);
+                end if;
+                return about(a, 2051, again, declaration, declaration, 2);
+            end if;
+        end if;
+        if definition /= 0 then
+            let inner: Refusal := partRefusal(programme, definition, 0);
+            if inner.refused then
+                return keptFault(a, inner, definition, declaration);
+            end if;
+        end if;
+        var purpose: Index := plan_private_function;
+        if public then
+            purpose := plan_function;
+        end if;
+        if firstClause(a, source) = 0 then
+            planRow(&~plan, purpose, declaration, definition, source, flags, slot_module, slot_name, 0);
+            return noFault();
+        end if;
+        if definition /= 0 then
+            if pragmaOf(a, definition, names.foreign) /= 0 then
+                return about(a, 2052, at, at, 0, 0);
+            end if;
+        end if;
+        var clause: Index := 0;
+        if source = head then
+            clause := fromOf(a, firstChildOf(a, source), AstRequires());
+            while clause /= 0 do
+                let kept: Refusal := partRefusal(programme, head, clause);
+                if kept.refused then
+                    return keptFault(a, kept, clause, declaration);
+                end if;
+                clause := fromOf(a, nextSiblingOf(a, clause), AstRequires());
+            end while;
+            clause := fromOf(a, firstChildOf(a, source), AstEnsures());
+            while clause /= 0 do
+                let kept: Refusal := partRefusal(programme, head, clause);
+                if kept.refused then
+                    return keptFault(a, kept, clause, declaration);
+                end if;
+                clause := fromOf(a, nextSiblingOf(a, clause), AstEnsures());
+            end while;
+        end if;
+        clause := fromOf(a, firstChildOf(a, source), AstRequires());
+        while clause /= 0 do
+            if holdsOld(a, firstChildOf(a, clause), names.old_name) then
+                return about(a, 2055, clause, 0, 0, 1);
+            end if;
+            clause := fromOf(a, nextSiblingOf(a, clause), AstRequires());
+        end while;
+        let first_ensures: Index := fromOf(a, firstChildOf(a, source), AstEnsures());
+        if first_ensures = 0 then
+            planRow(&~plan, purpose, declaration, definition, source, flags, slot_module, slot_name, 0);
+            return noFault();
+        end if;
+        let result_type: Index := typeChild(a, head);
+        if isOf(a, result_type, AstNamedType()) and (firstChildOf(a, result_type) = 0) then
+            if symbolOf(a, result_type, 1) = names.never then
+                return about(a, 2062, at, at, 0, 0);
+            end if;
+        end if;
+        var parameters: Buffer[Index] := allocateEmpty();
+        var parameter: Index := fromOf(a, firstChildOf(a, head), AstParameter());
+        while parameter /= 0 do
+            insertBack(&!parameters, symbolOf(a, parameter, 0));
+            parameter := fromOf(a, nextSiblingOf(a, parameter), AstParameter());
+        end while;
+        if holds(&parameters, names.result_name) then
+            destroyFree(parameters);
+            return about(a, 2054, at, at, 0, 0);
+        end if;
+        clause := first_ensures;
+        while clause /= 0 do
+            let misuse: Index := oldMisuse(a, firstChildOf(a, clause), names.old_name);
+            if misuse /= 0 then
+                destroyFree(parameters);
+                return about(a, 2055, clause, 0, 0, misuse);
+            end if;
+            clause := fromOf(a, nextSiblingOf(a, clause), AstEnsures());
+        end while;
+        var declared: Buffer[Index] := allocateEmpty();
+        if definition /= 0 then
+            let own_type: Index := typeChild(a, definition);
+            var part: Index := firstChildOf(a, definition);
+            while part /= 0 do
+                if isBodyPart(a, part, own_type) then
+                    declaredNames(a, part, &!declared);
+                end if;
+                part := nextSiblingOf(a, part);
+            end while;
+        end if;
+        var captured: Index := 0;
+        var reader: Index := 0;
+        clause := first_ensures;
+        while (clause /= 0) and (captured = 0) do
+            reader := readsBodyName(a, firstChildOf(a, clause), names.old_name, &declared, &parameters);
+            if reader /= 0 then
+                captured := clause;
+            end if;
+            clause := fromOf(a, nextSiblingOf(a, clause), AstEnsures());
+        end while;
+        destroyFree(parameters);
+        destroyFree(declared);
+        if captured /= 0 then
+            return about(a, 2053, captured, at, reader, 0);
+        end if;
+        planRow(&~plan, purpose, declaration, definition, source, flags, slot_module, slot_name, 0);
+        return noFault();
+    end;
+
+    -- The first fault of the methods of an instance: a clause, which
+    -- stands at the type class, or a fault of the body.
+    generic [S: Region]
+    function methodsFault(programme: &[Programme, S], definition: Index, declaration: Index): Combining is
+        let a: &[Ast, S] := programmeAst(programme);
+        var method_node: Index := fromOf(a, firstChildOf(a, definition), AstMethodDefinition());
+        while method_node /= 0 do
+            let clause: Index := firstClause(a, method_node);
+            if clause /= 0 then
+                return about(a, 2058, clause, method_node, 0, 0);
+            end if;
+            let inner: Refusal := partRefusal(programme, method_node, 0);
+            if inner.refused then
+                return keptFault(a, inner, method_node, declaration);
+            end if;
+            method_node := fromOf(a, nextSiblingOf(a, method_node), AstMethodDefinition());
+        end while;
+        return noFault();
+    end;
+
+    -- The first fault of a declaration of the interface that needs a
+    -- definition of the body.
+    generic [S: Region, C: Region, P: Region, T: Region, Q: Region]
+    function matchFault(programme: &[Programme, S], known: &[Combiner, C], names: Names, own: Index, declaration: Index,
+        body_node: Index, pending: &![Buffer[Index], P], taken: &![Buffer[Index], T], plan: &![Buffer[Index], Q]): Combining is
+        let a: &[Ast, S] := programmeAst(programme);
+        let definition: Index := definitionNamed(a, body_node, symbolOf(a, declaration, 0));
+        if definition = 0 then
+            if isOf(a, declaration, AstFunctionDeclaration()) then
+                if pragmaOf(a, declaration, names.slot) /= 0 then
+                    return functionFault(programme, known, names, own, declaration, 0, &~pending, &~taken, &~plan);
+                end if;
+            end if;
+            return bareAbout(2004, declaration, 0, 0);
+        end if;
+        if isOf(a, declaration, AstConstantDeclaration()) then
+            if not isOf(a, definition, AstConstantDefinition()) then
+                return about(a, 2001, declaration, declaration, 0, 1);
+            end if;
+            if not sameShape(a, typeChild(a, declaration), typeChild(a, definition)) then
+                return about(a, 2008, declaration, declaration, 0, 0);
+            end if;
+            let value: Refusal := partRefusal(programme, definition, 0);
+            if value.refused then
+                return keptFault(a, value, definition, declaration);
+            end if;
+            planRow(&~plan, plan_constant, declaration, definition, 0, 0, 0, 0, 0);
+            return noFault();
+        end if;
+        if isOf(a, declaration, AstOpaqueType()) then
+            if not (isOf(a, definition, AstRecord()) or isOf(a, definition, AstUnion())) then
+                return about(a, 2001, declaration, declaration, 0, 2);
+            end if;
+            let same_universe: Bool := symbolOf(a, declaration, 1) = symbolOf(a, definition, 1);
+            if not same_universe then
+                return about(a, 2009, declaration, declaration, 0, 0);
+            end if;
+            if not sameRun(a, declaration, definition, AstTypeParameter()) then
+                return about(a, 2008, declaration, declaration, 0, 0);
+            end if;
+            planRow(&~plan, plan_opaque, declaration, definition, 0, 0, 0, 0, 0);
+            return noFault();
+        end if;
+        if not isOf(a, definition, AstFunctionDefinition()) then
+            return about(a, 2001, declaration, declaration, 0, 3);
+        end if;
+        if not sameRun(a, declaration, definition, AstTypeParameter()) then
+            return about(a, 2002, declaration, declaration, 0, 1);
+        end if;
+        if not sameRun(a, declaration, definition, AstParameter()) then
+            return about(a, 2002, declaration, declaration, 0, 2);
+        end if;
+        if not sameShape(a, typeChild(a, declaration), typeChild(a, definition)) then
+            return about(a, 2002, declaration, declaration, 0, 3);
+        end if;
+        return functionFault(programme, known, names, own, declaration, definition, &~pending, &~taken, &~plan);
+    end;
+
+    -- The first record of a file that has an invariant, from a node on.
+    generic [R: Region]
+    function recordWithInvariant(a: &[Ast, R], node: Index): Index is
+        var at: Index := fromOf(a, node, AstRecord());
+        while at /= 0 do
+            if childOf(a, at, AstInvariant()) /= 0 then
+                return at;
+            end if;
+            at := fromOf(a, nextSiblingOf(a, at), AstRecord());
+        end while;
+        return 0;
+    end;
+
+    -- The first fault of a module and, when it has none, its plan.
+    generic [S: Region, C: Region, P: Region, T: Region, Q: Region]
+    function examine(programme: &[Programme, S], known: &[Combiner, C], names: Names, own: Index, interface_node: Index,
+        body_node: Index, pending: &![Buffer[Index], P], taken: &![Buffer[Index], T], plan: &![Buffer[Index], Q]): Combining is
+        let a: &[Ast, S] := programmeAst(programme);
+        var fault: Combining := noFault();
+        let doubled: Index := doubledParameter(a, interface_node);
+        if doubled /= 0 then
+            return about(a, 6047, doubled, doubled, 0, 0);
+        end if;
+        let doubled_below: Index := doubledParameter(a, body_node);
+        if doubled_below /= 0 then
+            return about(a, 6047, doubled_below, doubled_below, 0, 0);
+        end if;
+        if interface_node /= 0 then
+            let shown: Index := recordWithInvariant(a, firstChildOf(a, interface_node));
+            if shown /= 0 then
+                return about(a, 2057, shown, shown, 0, 1);
+            end if;
+            var declaration: Index := firstChildOf(a, interface_node);
+            while declaration /= 0 do
+                if isOf(a, declaration, AstRecord()) or isOf(a, declaration, AstUnion()) or isOf(a, declaration, AstTypeclass()) then
+                    planRow(&~plan, plan_type, declaration, 0, 0, 0, 0, 0, 0);
+                else if isOf(a, declaration, AstInstanceDeclaration()) then
+                    let instance_node: Index := instanceLike(a, body_node, declaration, AstInstanceDefinition());
+                    if instance_node = 0 then
+                        return bareAbout(2005, declaration, 0, 0);
+                    end if;
+                    fault := methodsFault(programme, instance_node, declaration);
+                    if fault.refused then
+                        return fault;
+                    end if;
+                    planRow(&~plan, plan_instance, declaration, instance_node, 0, 0, 0, 0, 0);
+                else if isNamedDeclaration(a, declaration) then
+                    fault := matchFault(programme, known, names, own, declaration, body_node, &~pending, &~taken, &~plan);
+                    if fault.refused then
+                        return fault;
+                    end if;
+                end if;
+                declaration := nextSiblingOf(a, declaration);
+            end while;
+        else
+            let built: Index := recordWithInvariant(a, firstChildOf(a, body_node));
+            if built /= 0 then
+                return about(a, 2057, built, built, 0, 2);
+            end if;
+        end if;
+        var definition: Index := firstChildOf(a, body_node);
+        while definition /= 0 do
+            var private_one: Bool := false;
+            if isNamedDefinition(a, definition) then
+                private_one := true;
+                if interface_node /= 0 then
+                    private_one := declarationNamed(a, interface_node, symbolOf(a, definition, 0)) = 0;
+                end if;
+            else if isOf(a, definition, AstInstanceDefinition()) then
+                private_one := true;
+                if interface_node /= 0 then
+                    private_one := instanceLike(a, interface_node, definition, AstInstanceDeclaration()) = 0;
+                end if;
+            end if;
+            if private_one then
+                if isOf(a, definition, AstFunctionDefinition()) then
+                    fault := functionFault(programme, known, names, own, 0, definition, &~pending, &~taken, &~plan);
+                    if fault.refused then
+                        return fault;
+                    end if;
+                else
+                    if isOf(a, definition, AstConstantDefinition()) then
+                        let value: Refusal := partRefusal(programme, definition, 0);
+                        if value.refused then
+                            return keptFault(a, value, definition, 0);
+                        end if;
+                    else if isOf(a, definition, AstInstanceDefinition()) then
+                        fault := methodsFault(programme, definition, 0);
+                        if fault.refused then
+                            return fault;
+                        end if;
+                    end if;
+                    planRow(&~plan, plan_private, 0, definition, 0, 0, 0, 0, 0);
+                end if;
+            end if;
+            definition := nextSiblingOf(a, definition);
+        end while;
+        if interface_node /= 0 then
+            var checked: Index := recordWithInvariant(a, firstChildOf(a, body_node));
+            while checked /= 0 do
+                var number: Index := 1;
+                var clause: Index := fromOf(a, firstChildOf(a, checked), AstInvariant());
+                while clause /= 0 do
+                    let kept: Refusal := partRefusal(programme, checked, clause);
+                    if kept.refused then
+                        return keptFault(a, kept, clause, 0);
+                    end if;
+                    planRow(&~plan, plan_checker, 0, checked, clause, 0, 0, 0, number);
+                    number := number + 1;
+                    clause := fromOf(a, nextSiblingOf(a, clause), AstInvariant());
+                end while;
+                checked := recordWithInvariant(a, nextSiblingOf(a, checked));
+            end while;
+        end if;
+        return noFault();
+    end;
+
+    ---
+    --- Making nodes
+    ---
+
+    -- The children of a node, in their order.
+    generic [R: Region, P: Region]
+    function listChildren(a: &[Ast, R], node: Index, out: &![Buffer[Index], P]): Unit is
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            insertBack(&~out, child);
+            child := nextSiblingOf(a, child);
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function copyName(a: &[Ast, R], symbol: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendSpan(out, nameText(a, symbol));
+        return nil;
+    end;
+
+    generic [R: Region, P: Region]
+    function copyText(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], P]): Unit is
+        appendSpan(out, textOf(a, node));
+        return nil;
+    end;
+
+    -- The number of the name made of two names with a byte between them.
+    generic [R: Region]
+    function joinedName(ast: &![Ast, R], left: Index, between: Nat8, right: Index): Index is
+        var text: Buffer[Nat8] := allocateEmpty();
+        copyName(&ast, left, &!text);
+        insertBack(&!text, between);
+        copyName(&ast, right, &!text);
+        let made: Index := internName(ast, wholeSpan(&text));
+        destroyFree(text);
+        return made;
+    end;
+
+    -- A word on the line of a node.
+    generic [R: Region]
+    function wordUnder(ast: &![Ast, R], parent: Index, symbol: Index): Unit is
+        let word: Index := addNode(&~ast, AstWord());
+        setSymbol(&~ast, word, 0, symbol);
+        appendChild(ast, parent, word);
+        return nil;
+    end;
+
+    -- Gives a node the place of another, in the file of that one.
+    generic [R: Region]
+    function placeLike(ast: &![Ast, R], node: Index, like: Index): Unit is
+        let before: Index := currentFile(&ast);
+        let first: Index := placeFirst(&ast, like);
+        var after: Index := placeAfter(&ast, like);
+        if after < first then
+            after := first;
+        end if;
+        let file: Index := fileOf(&ast, like);
+        selectFile(&~ast, file);
+        setPlace(&~ast, node, first, after);
+        selectFile(ast, before);
+        return nil;
+    end;
+
+    -- Keeps the place of another node as the origin of a node.
+    generic [R: Region]
+    function originLike(ast: &![Ast, R], node: Index, like: Index): Unit is
+        let before: Index := currentFile(&ast);
+        let first: Index := placeFirst(&ast, like);
+        var after: Index := placeAfter(&ast, like);
+        if after < first then
+            after := first;
+        end if;
+        let file: Index := fileOf(&ast, like);
+        selectFile(&~ast, file);
+        noteOrigin(&~ast, node, first, after);
+        selectFile(ast, before);
+        return nil;
+    end;
+
+    -- The module a name comes from and its name there, by the imports of
+    -- a file: the node of its imports is searched for the name.
+    record Qualified: Free is
+        source: Index;
+        original: Index;
+    end;
+
+    generic [R: Region]
+    function qualify(a: &[Ast, R], imports: Index, own: Index, local: Index): Qualified is
+        var child: Index := firstChildOf(a, imports);
+        while child /= 0 do
+            if isOf(a, child, AstImportedName()) then
+                if symbolOf(a, child, 2) = local then
+                    return Qualified(source => symbolOf(a, child, 0), original => symbolOf(a, child, 1));
+                end if;
+            end if;
+            child := nextSiblingOf(a, child);
+        end while;
+        return Qualified(source => own, original => local);
+    end;
+
+    -- A type that is a name alone, qualified by the imports of a file.
+    generic [R: Region]
+    function namedType(ast: &![Ast, R], imports: Index, own: Index, local: Index): Index is
+        let named: Qualified := qualify(&ast, imports, own, local);
+        let made: Index := addNode(&~ast, AstNamedType());
+        setSymbol(&~ast, made, 0, named.source);
+        setSymbol(&~ast, made, 1, named.original);
+        setSymbol(ast, made, 2, local);
+        return made;
+    end;
+
+    -- Gives every type parameter below a node the name it belongs to and
+    -- qualifies the type classes it is held to.
+    generic [R: Region]
+    function nameTypeParameters(ast: &![Ast, R], holder: Index, imports: Index, own: Index, source: Index, original: Index,
+        local: Index): Unit is
+        var parameter: Index := fromOf(&ast, firstChildOf(&ast, holder), AstTypeParameter());
+        while parameter /= 0 do
+            var classes: Buffer[Index] := allocateEmpty();
+            var word: Index := firstChildOf(&ast, parameter);
+            while word /= 0 do
+                if isOf(&ast, word, AstWord()) then
+                    insertBack(&!classes, symbolOf(&ast, word, 0));
+                end if;
+                word := nextSiblingOf(&ast, word);
+            end while;
+            ignore(takeChildren(&~ast, parameter));
+            wordUnder(&~ast, parameter, source);
+            wordUnder(&~ast, parameter, original);
+            wordUnder(&~ast, parameter, local);
+            let count: Index := bufferLength(&classes);
+            var i: Index := 0;
+            while i < count do
+                let class_name: Qualified := qualify(&ast, imports, own, nth(&classes, i));
+                let joined: Index := joinedName(&~ast, class_name.source, ':', class_name.original);
+                wordUnder(&~ast, parameter, joined);
+                i := i + 1;
+            end while;
+            destroyFree(classes);
+            parameter := fromOf(&ast, nextSiblingOf(&ast, parameter), AstTypeParameter());
+        end while;
+        return nil;
+    end;
+
+    function isBlank(byte: Nat8): Bool is
+        return (byte = ' ') or ((byte >= 9) and (byte <= 13));
+    end;
+
+    -- Adds the kinds one raises clause names to a node, a word each.  The
+    -- text is cut at its commas, and a kind stands without the blanks
+    -- around it.
+    generic [R: Region, P: Region]
+    function raisedKinds(ast: &![Ast, R], made: Index, text: &[Buffer[Nat8], P]): Unit is
+        let count: Index := bufferLength(text);
+        var first: Index := 0;
+        while first <= count do
+            var after: Index := first;
+            while (after < count) and (nth(text, after) /= ',') do
+                after := after + 1;
+            end while;
+            var low: Index := first;
+            var high: Index := after;
+            while (low < high) and isBlank(nth(text, low)) do
+                low := low + 1;
+            end while;
+            while (high > low) and isBlank(nth(text, high - 1)) do
+                high := high - 1;
+            end while;
+            if low < high then
+                var piece: Buffer[Nat8] := allocateEmpty();
+                while low < high do
+                    insertBack(&!piece, nth(text, low));
+                    low := low + 1;
+                end while;
+                let symbol: Index := internName(&~ast, wholeSpan(&piece));
+                destroyFree(piece);
+                wordUnder(&~ast, made, symbol);
+            end if;
+            first := after + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The node that names what a contract raises, made of its raises
+    -- clauses; 0 when they name nothing.
+    generic [R: Region, P: Region]
+    function raisesNode(ast: &![Ast, R], clauses: &[Buffer[Index], P]): Index is
+        let made: Index := addNode(&~ast, AstRaises());
+        let count: Index := bufferLength(clauses);
+        var i: Index := 0;
+        while i < count do
+            let clause: Index := nth(clauses, i);
+            if isOf(&ast, clause, AstRaises()) then
+                var text: Buffer[Nat8] := allocateEmpty();
+                copyText(&ast, clause, &!text);
+                raisedKinds(&~ast, made, &text);
+                destroyFree(text);
+            end if;
+            i := i + 1;
+        end while;
+        if firstChildOf(&ast, made) = 0 then
+            return 0;
+        end if;
+        return made;
+    end;
+
+    -- Qualifies the names of a condition anew, by the imports of another
+    -- file.
+    generic [R: Region]
+    function requalify(ast: &![Ast, R], node: Index, imports: Index, own: Index): Unit is
+        if isOf(&ast, node, AstNamedType()) or namesValue(&ast, node) then
+            let local: Index := symbolOf(&ast, node, 2);
+            let named: Qualified := qualify(&ast, imports, own, local);
+            setSymbol(&~ast, node, 0, named.source);
+            setSymbol(&~ast, node, 1, named.original);
+        end if;
+        var child: Index := firstChildOf(&ast, node);
+        while child /= 0 do
+            requalify(&~ast, child, imports, own);
+            child := nextSiblingOf(&ast, child);
+        end while;
+        return nil;
+    end;
+
+    -- The parameter that takes the place of a call.
+    generic [R: Region]
+    function siteParameter(ast: &![Ast, R], names: Names): Index is
+        let made: Index := addNode(&~ast, AstParameter());
+        setSymbol(&~ast, made, 0, names.site);
+        let span_type: Index := addNode(&~ast, AstSpanType());
+        let element: Index := addNode(&~ast, AstNamedType());
+        setSymbol(&~ast, element, 0, names.pervasive);
+        setSymbol(&~ast, element, 1, names.nat8);
+        setSymbol(&~ast, element, 2, names.nat8);
+        let region: Index := addNode(&~ast, AstNamedType());
+        setSymbol(&~ast, region, 0, names.pervasive);
+        setSymbol(&~ast, region, 1, names.static_name);
+        setSymbol(&~ast, region, 2, names.static_name);
+        appendChild(&~ast, span_type, element);
+        appendChild(&~ast, span_type, region);
+        appendChild(ast, made, span_type);
+        return made;
+    end;
+
+    -- What the building of a module needs everywhere: the names, the
+    -- module, and the nodes of the imports of its two files.
+    record Frame: Free is
+        names: Names;
+        own: Index;
+        interface_imports: Index;
+        body_imports: Index;
+    end;
+
+    -- Appends the nodes of one kind of a list to a node.
+    generic [R: Region, P: Region]
+    function appendOf(ast: &![Ast, R], made: Index, list: &[Buffer[Index], P], kind: AstKind): Unit is
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            let node: Index := nth(list, i);
+            if isOf(&ast, node, kind) then
+                appendChild(&~ast, made, node);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The first type of a list, 0 when it has none.
+    generic [R: Region, P: Region]
+    function typeOf(a: &[Ast, R], list: &[Buffer[Index], P]): Index is
+        let count: Index := bufferLength(list);
+        var i: Index := 0;
+        while i < count do
+            if isTypeNode(a, nth(list, i)) then
+                return nth(list, i);
+            end if;
+            i := i + 1;
+        end while;
+        return 0;
+    end;
+
+    ---
+    --- The slots of a record read through a reference
+    ---
+
+    -- Puts the accessor of a slot before what a path reads.
+    generic [R: Region]
+    function accessorFirst(ast: &![Ast, R], node: Index, slot: Index): Unit is
+        var rest: Index := takeChildren(&~ast, node);
+        let accessor: Index := addNode(&~ast, AstPointerSlotAccessor());
+        setSymbol(&~ast, accessor, 0, slot);
+        appendChild(&~ast, node, accessor);
+        while rest /= 0 do
+            let next: Index := nextSiblingOf(&ast, rest);
+            appendChild(&~ast, node, rest);
+            rest := next;
+        end while;
+        return nil;
+    end;
+
+    -- Rewrites the condition of an invariant so that every slot it names
+    -- is read through the reference the checker is given.
+    generic [R: Region, P: Region]
+    function slotsThrough(ast: &![Ast, R], node: Index, slots: &[Buffer[Index], P], frame: Frame): Unit is
+        let value: Index := frame.names.record_param;
+        let named: Qualified := qualify(&ast, frame.body_imports, frame.own, value);
+        var is_slot: Bool := false;
+        if namesValue(&ast, node) and (not isOf(&ast, node, AstCall())) then
+            is_slot := holds(slots, symbolOf(&ast, node, 2));
+        end if;
+        var below: Bool := false;
+        var elements: Bool := false;
+        if isOf(&ast, node, AstVariable()) then
+            if is_slot then
+                let slot: Index := symbolOf(&ast, node, 2);
+                setKind(&~ast, node, AstPath());
+                setSymbol(&~ast, node, 0, named.source);
+                setSymbol(&~ast, node, 1, named.original);
+                setSymbol(&~ast, node, 2, value);
+                accessorFirst(&~ast, node, slot);
+            end if;
+        else if isOf(&ast, node, AstPath()) then
+            elements := true;
+            if is_slot then
+                let slot: Index := symbolOf(&ast, node, 2);
+                setSymbol(&~ast, node, 0, named.source);
+                setSymbol(&~ast, node, 1, named.original);
+                setSymbol(&~ast, node, 2, value);
+                accessorFirst(&~ast, node, slot);
+            end if;
+        else if isOf(&ast, node, AstBorrowExpr()) then
+            if is_slot and (symbolOf(&ast, node, 3) = frame.names.read) then
+                let slot: Index := symbolOf(&ast, node, 2);
+                setKind(&~ast, node, AstRefPath());
+                setSymbol(&~ast, node, 0, named.source);
+                setSymbol(&~ast, node, 1, named.original);
+                setSymbol(&~ast, node, 2, value);
+                accessorFirst(&~ast, node, slot);
+            end if;
+        else if isOf(&ast, node, AstRefPath()) then
+            if is_slot then
+                let slot: Index := symbolOf(&ast, node, 2);
+                elements := true;
+                setSymbol(&~ast, node, 0, named.source);
+                setSymbol(&~ast, node, 1, named.original);
+                setSymbol(&~ast, node, 2, value);
+                accessorFirst(&~ast, node, slot);
+            end if;
+        else if isOf(&ast, node, AstCall()) or isOf(&ast, node, AstArithmetic()) or isOf(&ast, node, AstComparison())
+            or isOf(&ast, node, AstConjunction()) or isOf(&ast, node, AstDisjunction()) or isOf(&ast, node, AstNegation())
+            or isOf(&ast, node, AstArithNegation()) or isOf(&ast, node, AstIfExpression()) or isOf(&ast, node, AstDeref())
+            or isOf(&ast, node, AstQuestion()) or isOf(&ast, node, AstEmbed()) or isOf(&ast, node, AstArgument()) then
+            below := true;
+        else if isOf(&ast, node, AstTypecast()) then
+            let inner: Index := firstChildOf(&ast, node);
+            if inner /= 0 then
+                slotsThrough(&~ast, inner, slots, frame);
+            end if;
+        end if;
+        if below or elements then
+            var child: Index := firstChildOf(&ast, node);
+            while child /= 0 do
+                let next: Index := nextSiblingOf(&ast, child);
+                if below then
+                    if not isTypeNode(&ast, child) then
+                        slotsThrough(&~ast, child, slots, frame);
+                    end if;
+                else if isOf(&ast, child, AstArrayIndex()) then
+                    let index: Index := firstChildOf(&ast, child);
+                    if index /= 0 then
+                        slotsThrough(&~ast, index, slots, frame);
+                    end if;
+                end if;
+                child := next;
+            end while;
+        end if;
+        return nil;
+    end;
+
+    -- The function that says whether one invariant of a record holds for
+    -- a value read through a reference.  It is made before the record is
+    -- moved, and takes the condition from the invariant.
+    generic [R: Region]
+    function checkerOf(ast: &![Ast, R], frame: Frame, record_node: Index, clause: Index, number: Index): Index is
+        let names: Names := frame.names;
+        let record_name: Index := symbolOf(&ast, record_node, 0);
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, "_hilde_invariant_");
+        copyName(&ast, record_name, &!text);
+        insertBack(&!text, '_');
+        let figures: Span[Nat8, Static] := "0123456789";
+        var digits: Buffer[Nat8] := allocateEmpty();
+        var rest: Index := number;
+        while rest > 0 do
+            insertBack(&!digits, figures[rest % 10]);
+            rest := rest / 10;
+        end while;
+        var digit: Index := bufferLength(&digits);
+        while digit > 0 do
+            digit := digit - 1;
+            insertBack(&!text, nth(&digits, digit));
+        end while;
+        destroyFree(digits);
+        let checker: Index := internName(&~ast, wholeSpan(&text));
+        destroyFree(text);
+        let made: Index := addNode(&~ast, AstFunction());
+        setSymbol(&~ast, made, 0, checker);
+        setSymbol(&~ast, made, 1, names.vis_private);
+        placeLike(&~ast, made, record_node);
+        var slots: Buffer[Index] := allocateEmpty();
+        let record_type: Index := namedType(&~ast, frame.body_imports, frame.own, record_name);
+        var child: Index := firstChildOf(&ast, record_node);
+        while child /= 0 do
+            if isOf(&ast, child, AstTypeParameter()) then
+                let parameter: Index := copyTree(&~ast, child);
+                appendChild(&~ast, made, parameter);
+                let parameter_name: Index := symbolOf(&ast, child, 0);
+                let argument: Index := namedType(&~ast, frame.body_imports, frame.own, parameter_name);
+                appendChild(&~ast, record_type, argument);
+            else if isOf(&ast, child, AstSlot()) then
+                insertBack(&!slots, symbolOf(&ast, child, 0));
+            end if;
+            child := nextSiblingOf(&ast, child);
+        end while;
+        let region_parameter: Index := addNode(&~ast, AstTypeParameter());
+        setSymbol(&~ast, region_parameter, 0, names.region_param);
+        setSymbol(&~ast, region_parameter, 1, names.region);
+        appendChild(&~ast, made, region_parameter);
+        nameTypeParameters(&~ast, made, frame.body_imports, frame.own, frame.own, checker, checker);
+        let parameter: Index := addNode(&~ast, AstParameter());
+        setSymbol(&~ast, parameter, 0, names.record_param);
+        let reference: Index := addNode(&~ast, AstReadRef());
+        appendChild(&~ast, reference, record_type);
+        let region_type: Index := namedType(&~ast, frame.body_imports, frame.own, names.region_param);
+        appendChild(&~ast, reference, region_type);
+        appendChild(&~ast, parameter, reference);
+        appendChild(&~ast, made, parameter);
+        let result_type: Index := namedType(&~ast, frame.body_imports, frame.own, names.bool_name);
+        appendChild(&~ast, made, result_type);
+        let returned: Index := addNode(&~ast, AstReturn());
+        placeLike(&~ast, returned, clause);
+        let condition: Index := takeChildren(&~ast, clause);
+        if condition /= 0 then
+            slotsThrough(&~ast, condition, &slots, frame);
+            appendChild(&~ast, returned, condition);
+        end if;
+        appendChild(&~ast, made, returned);
+        destroyFree(slots);
+        return made;
+    end;
+
+    ---
+    --- Building the declarations
+    ---
+
+    -- A record or a union: its documentation, its type parameters, its
+    -- slots or cases.  made is its node, documented the node its
+    -- documentation is read from, and imports the node of the imports
+    -- of the file it is written in.
+    generic [R: Region]
+    function buildType(ast: &![Ast, R], frame: Frame, made: Index, documented: Index, imports: Index, visibility: Index): Unit is
+        var parts: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, made, &!parts);
+        var docs: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, documented, &!docs);
+        ignore(takeChildren(&~ast, made));
+        if documented /= made then
+            ignore(takeChildren(&~ast, documented));
+        end if;
+        let name: Index := symbolOf(&ast, made, 0);
+        let universe: Index := symbolOf(&ast, made, 1);
+        setSymbol(&~ast, made, 1, visibility);
+        setSymbol(&~ast, made, 2, universe);
+        appendOf(&~ast, made, &docs, AstDoc());
+        appendOf(&~ast, made, &parts, AstTypeParameter());
+        appendOf(&~ast, made, &parts, AstSlot());
+        appendOf(&~ast, made, &parts, AstUnionCase());
+        nameTypeParameters(&~ast, made, imports, frame.own, frame.own, name, name);
+        destroyFree(parts);
+        destroyFree(docs);
+        return nil;
+    end;
+
+    -- The declaration of a method: its documentation, what it raises,
+    -- its type parameters, its parameters, its result type, and after
+    -- them the clauses of its contract.
+    generic [R: Region]
+    function buildMethodDeclaration(ast: &![Ast, R], frame: Frame, made: Index, imports: Index): Unit is
+        var parts: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, made, &!parts);
+        ignore(takeChildren(&~ast, made));
+        let name: Index := symbolOf(&ast, made, 0);
+        appendOf(&~ast, made, &parts, AstDoc());
+        let raised: Index := raisesNode(&~ast, &parts);
+        if raised /= 0 then
+            appendChild(&~ast, made, raised);
+        end if;
+        appendOf(&~ast, made, &parts, AstTypeParameter());
+        appendOf(&~ast, made, &parts, AstParameter());
+        let result_type: Index := typeOf(&ast, &parts);
+        if result_type /= 0 then
+            appendChild(&~ast, made, result_type);
+        end if;
+        appendOf(&~ast, made, &parts, AstRequires());
+        appendOf(&~ast, made, &parts, AstEnsures());
+        nameTypeParameters(&~ast, made, imports, frame.own, frame.own, name, name);
+        destroyFree(parts);
+        return nil;
+    end;
+
+    -- A type class, in the file its node is from.
+    generic [R: Region]
+    function buildTypeclass(ast: &![Ast, R], frame: Frame, made: Index, imports: Index, visibility: Index): Unit is
+        let name: Index := symbolOf(&ast, made, 0);
+        setSymbol(&~ast, made, 1, visibility);
+        nameTypeParameters(&~ast, made, imports, frame.own, frame.own, name, name);
+        var method_node: Index := fromOf(&ast, firstChildOf(&ast, made), AstMethodDeclaration());
+        while method_node /= 0 do
+            buildMethodDeclaration(&~ast, frame, method_node, imports);
+            method_node := fromOf(&ast, nextSiblingOf(&ast, method_node), AstMethodDeclaration());
+        end while;
+        return nil;
+    end;
+
+    -- A constant: the documentation and the type of its declaration, when
+    -- it has one, and the value of its definition.
+    generic [R: Region]
+    function buildConstant(ast: &![Ast, R], declaration: Index, made: Index, visibility: Index): Unit is
+        setKind(&~ast, made, AstConstant());
+        setSymbol(&~ast, made, 1, visibility);
+        if declaration = 0 then
+            return nil;
+        end if;
+        var parts: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, made, &!parts);
+        var shown: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, declaration, &!shown);
+        ignore(takeChildren(&~ast, made));
+        ignore(takeChildren(&~ast, declaration));
+        appendOf(&~ast, made, &shown, AstDoc());
+        let shown_type: Index := typeOf(&ast, &shown);
+        if shown_type /= 0 then
+            appendChild(&~ast, made, shown_type);
+        end if;
+        let own_type: Index := typeOf(&ast, &parts);
+        let count: Index := bufferLength(&parts);
+        var i: Index := 0;
+        while i < count do
+            let part: Index := nth(&parts, i);
+            if (part /= own_type) and (not isOf(&ast, part, AstDoc())) then
+                appendChild(&~ast, made, part);
+            end if;
+            i := i + 1;
+        end while;
+        destroyFree(parts);
+        destroyFree(shown);
+        return nil;
+    end;
+
+    -- An instance: the type class qualified, the documentation and the
+    -- argument of its declaration, when it has one, and its methods.
+    generic [R: Region]
+    function buildInstance(ast: &![Ast, R], frame: Frame, declaration: Index, made: Index, visibility: Index): Unit is
+        var head: Index := made;
+        var head_imports: Index := frame.body_imports;
+        if declaration /= 0 then
+            head := declaration;
+            head_imports := frame.interface_imports;
+        end if;
+        let local: Index := symbolOf(&ast, made, 0);
+        let class_name: Qualified := qualify(&ast, head_imports, frame.own, local);
+        var parts: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, made, &!parts);
+        var shown: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, head, &!shown);
+        ignore(takeChildren(&~ast, made));
+        if head /= made then
+            ignore(takeChildren(&~ast, head));
+        end if;
+        setKind(&~ast, made, AstInstance());
+        setSymbol(&~ast, made, 0, class_name.source);
+        setSymbol(&~ast, made, 1, class_name.original);
+        setSymbol(&~ast, made, 2, local);
+        setSymbol(&~ast, made, 3, visibility);
+        appendOf(&~ast, made, &shown, AstDoc());
+        appendOf(&~ast, made, &parts, AstTypeParameter());
+        let argument: Index := typeOf(&ast, &shown);
+        if argument /= 0 then
+            appendChild(&~ast, made, argument);
+        end if;
+        appendOf(&~ast, made, &parts, AstMethodDefinition());
+        nameTypeParameters(&~ast, made, frame.body_imports, frame.own, class_name.source, class_name.original, local);
+        var method_node: Index := fromOf(&ast, firstChildOf(&ast, made), AstMethodDefinition());
+        while method_node /= 0 do
+            let name: Index := symbolOf(&ast, method_node, 0);
+            nameTypeParameters(&~ast, method_node, frame.body_imports, frame.own, frame.own, name, name);
+            method_node := fromOf(&ast, nextSiblingOf(&ast, method_node), AstMethodDefinition());
+        end while;
+        destroyFree(parts);
+        destroyFree(shown);
+        return nil;
+    end;
+
+    -- The body of a slot that has none: it is never run, since a
+    -- programme with such a slot needs a function that implements it.
+    generic [R: Region]
+    function slotBody(ast: &![Ast, R], frame: Frame, declaration: Index): Index is
+        let made: Index := addNode(&~ast, AstDiscarding());
+        placeLike(&~ast, made, declaration);
+        let called: Qualified := qualify(&ast, frame.body_imports, frame.own, frame.names.abort_name);
+        let call: Index := addNode(&~ast, AstCall());
+        setSymbol(&~ast, call, 0, called.source);
+        setSymbol(&~ast, call, 1, called.original);
+        setSymbol(&~ast, call, 2, frame.names.abort_name);
+        originLike(&~ast, call, declaration);
+        let message: Index := addNode(&~ast, AstString());
+        setText(&~ast, message, "slot without implementation");
+        appendChild(&~ast, call, message);
+        appendChild(&~ast, made, call);
+        return made;
+    end;
+
+    -- A function, by its row of the plan.  The answer is its node.  The
+    -- slots of the combiner are written here: a slot is kept with copies
+    -- of its clauses, and a function that implements one is noted.  A
+    -- function that is written with a requires is added to sited.
+    generic [R: Region, C: Region, P: Region, D: Region]
+    function buildFunction(ast: &![Ast, R], combiner: &![Combiner, C], frame: Frame, plan: &[Buffer[Index], P], row: Index,
+        sited: &![Buffer[Index], D]): Index is
+        let names: Names := frame.names;
+        let declaration: Index := nth(plan, row + 1);
+        let definition: Index := nth(plan, row + 2);
+        let source: Index := nth(plan, row + 3);
+        let flags: Index := nth(plan, row + 4);
+        let public: Bool := declaration /= 0;
+        var head: Index := definition;
+        var head_imports: Index := frame.body_imports;
+        var visibility: Index := names.vis_private;
+        if public then
+            head := declaration;
+            head_imports := frame.interface_imports;
+            visibility := names.vis_public;
+        end if;
+        let name: Index := symbolOf(&ast, head, 0);
+        var made: Index := definition;
+        if definition = 0 then
+            made := copyNode(&~ast, declaration);
+        end if;
+        var shown: Buffer[Index] := allocateEmpty();
+        listChildren(&ast, head, &!shown);
+        var parts: Buffer[Index] := allocateEmpty();
+        if definition /= 0 then
+            listChildren(&ast, definition, &!parts);
+        end if;
+        -- The clauses of the contract: those of the head, or copies of
+        -- those of the slot, read by the imports of this file.
+        var clauses: Buffer[Index] := allocateEmpty();
+        let inherited: Bool := ((flags / flag_inherited) % 2) = 1;
+        var given: Index := firstChildOf(&ast, source);
+        while given /= 0 do
+            if isClause(&ast, given) then
+                if inherited then
+                    let copied: Index := copyTree(&~ast, given);
+                    requalify(&~ast, copied, head_imports, frame.own);
+                    insertBack(&!clauses, copied);
+                else
+                    insertBack(&!clauses, given);
+                end if;
+            end if;
+            given := nextSiblingOf(&ast, given);
+        end while;
+        let clause_count: Index := bufferLength(&clauses);
+        var i: Index := 0;
+        if (flags % 2) = flag_slot then
+            let holder: Index := addNode(&~ast, AstFunctionDeclaration());
+            setSymbol(&~ast, holder, 0, name);
+            i := 0;
+            while i < clause_count do
+                let kept: Index := copyTree(&~ast, nth(&clauses, i));
+                appendChild(&~ast, holder, kept);
+                i := i + 1;
+            end while;
+            var has_body: Index := 0;
+            if definition /= 0 then
+                has_body := 1;
+            end if;
+            insertBack(slotsMut(&~combiner), frame.own);
+            insertBack(slotsMut(&~combiner), name);
+            insertBack(slotsMut(&~combiner), holder);
+            insertBack(slotsMut(&~combiner), has_body);
+        end if;
+        if ((flags / flag_implements) % 2) = 1 then
+            insertBack(implementedMut(&~combiner), nth(plan, row + 5));
+            insertBack(implementedMut(&~combiner), nth(plan, row + 6));
+            insertBack(implementedMut(&~combiner), frame.own);
+            insertBack(implementedMut(&~combiner), name);
+        end if;
+        ignore(takeChildren(&~ast, head));
+        if (definition /= 0) and (definition /= head) then
+            ignore(takeChildren(&~ast, definition));
+        end if;
+        setKind(&~ast, made, AstFunction());
+        setSymbol(&~ast, made, 1, visibility);
+        appendOf(&~ast, made, &shown, AstDoc());
+        let part_count: Index := bufferLength(&parts);
+        i := 0;
+        while i < part_count do
+            let part: Index := nth(&parts, i);
+            if isOf(&ast, part, AstPragma()) then
+                let pragma_name: Index := symbolOf(&ast, part, 0);
+                if (pragma_name /= names.slot) and (pragma_name /= names.implements) then
+                    appendChild(&~ast, made, part);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        let raised: Index := raisesNode(&~ast, &clauses);
+        if raised /= 0 then
+            appendChild(&~ast, made, raised);
+        end if;
+        appendOf(&~ast, made, &shown, AstTypeParameter());
+        appendOf(&~ast, made, &shown, AstParameter());
+        var takes_site: Bool := false;
+        i := 0;
+        while i < clause_count do
+            if isOf(&ast, nth(&clauses, i), AstRequires()) then
+                takes_site := true;
+            end if;
+            i := i + 1;
+        end while;
+        if takes_site then
+            let site: Index := siteParameter(&~ast, names);
+            appendChild(&~ast, made, site);
+            if not inherited then
+                insertBack(&~sited, name);
+            end if;
+        end if;
+        let result_type: Index := typeOf(&ast, &shown);
+        if result_type /= 0 then
+            appendChild(&~ast, made, result_type);
+        end if;
+        appendOf(&~ast, made, &clauses, AstRequires());
+        appendOf(&~ast, made, &clauses, AstEnsures());
+        if definition = 0 then
+            let statements: Index := slotBody(&~ast, frame, declaration);
+            appendChild(&~ast, made, statements);
+        else
+            let own_type: Index := typeOf(&ast, &parts);
+            i := 0;
+            while i < part_count do
+                let part: Index := nth(&parts, i);
+                if isBodyPart(&ast, part, own_type) then
+                    appendChild(&~ast, made, part);
+                end if;
+                i := i + 1;
+            end while;
+        end if;
+        nameTypeParameters(&~ast, made, frame.body_imports, frame.own, frame.own, name, name);
+        if public then
+            noteDeclared(hintsMut(&~combiner), made, declaration, definition /= 0);
+        end if;
+        destroyFree(shown);
+        destroyFree(parts);
+        destroyFree(clauses);
+        return made;
+    end;
+
+    -- Notes a type as bound to its thread when the node it is defined at
+    -- or the node it is declared at carries the mark.
+    generic [R: Region, C: Region]
+    function noteBound(a: &[Ast, R], combiner: &![Combiner, C], own: Index, definition: Index, declaration: Index): Unit is
+        var marked: Bool := fromOf(a, firstChildOf(a, definition), AstThreadBound()) /= 0;
+        if (not marked) and (declaration /= 0) and (declaration /= definition) then
+            marked := fromOf(a, firstChildOf(a, declaration), AstThreadBound()) /= 0;
+        end if;
+        if marked then
+            let name: Index := symbolOf(a, definition, 0);
+            insertBack(boundMut(&~combiner), own);
+            insertBack(boundMut(&~combiner), name);
+        end if;
+        return nil;
+    end;
+
+    -- Builds the declarations of the plan under the node of the module.
+    -- before holds, for each row, the checker made before anything was
+    -- moved, or 0.
+    generic [R: Region, C: Region, P: Region, Q: Region, D: Region]
+    function build(ast: &![Ast, R], combiner: &![Combiner, C], frame: Frame, plan: &[Buffer[Index], P], before: &[Buffer[Index], Q],
+        made: Index, everything_public: Bool, sited: &![Buffer[Index], D]): Unit is
+        let names: Names := frame.names;
+        let count: Index := bufferLength(plan);
+        var private_word: Index := names.vis_private;
+        if everything_public then
+            private_word := names.vis_public;
+        end if;
+        var row: Index := 0;
+        while row < count do
+            let purpose: Index := nth(plan, row);
+            let declaration: Index := nth(plan, row + 1);
+            let definition: Index := nth(plan, row + 2);
+            var node: Index := 0;
+            if purpose = plan_type then
+                node := declaration;
+                if isOf(&ast, node, AstTypeclass()) then
+                    buildTypeclass(&~ast, frame, node, frame.interface_imports, names.vis_public);
+                else
+                    noteBound(&ast, &~combiner, frame.own, node, node);
+                    buildType(&~ast, frame, node, node, frame.interface_imports, names.vis_public);
+                end if;
+            else if purpose = plan_constant then
+                node := definition;
+                buildConstant(&~ast, declaration, node, names.vis_public);
+            else if purpose = plan_opaque then
+                node := definition;
+                noteBound(&ast, &~combiner, frame.own, node, declaration);
+                buildType(&~ast, frame, node, declaration, frame.body_imports, names.vis_opaque);
+            else if (purpose = plan_function) or (purpose = plan_private_function) then
+                node := buildFunction(&~ast, &~combiner, frame, plan, row, &~sited);
+                if everything_public then
+                    setSymbol(&~ast, node, 1, names.vis_public);
+                end if;
+            else if purpose = plan_instance then
+                node := definition;
+                buildInstance(&~ast, frame, declaration, node, names.vis_public);
+            else if purpose = plan_private then
+                node := definition;
+                if isOf(&ast, node, AstConstantDefinition()) then
+                    buildConstant(&~ast, 0, node, private_word);
+                else if isOf(&ast, node, AstTypeclass()) then
+                    buildTypeclass(&~ast, frame, node, frame.body_imports, private_word);
+                else if isOf(&ast, node, AstInstanceDefinition()) then
+                    buildInstance(&~ast, frame, 0, node, private_word);
+                else
+                    noteBound(&ast, &~combiner, frame.own, node, node);
+                    buildType(&~ast, frame, node, node, frame.body_imports, private_word);
+                end if;
+            else
+                node := nth(before, row / row_width);
+            end if;
+            if node /= 0 then
+                appendChild(&~ast, made, node);
+            end if;
+            row := row + row_width;
+        end while;
+        return nil;
+    end;
+
+    ---
+    --- The names of the module for the modules after it
+    ---
+
+    generic [R: Region, C: Region]
+    function register(a: &[Ast, R], combiner: &![Combiner, C], names: Names, made: Index, targets: Index, unsafe_module: Bool): Unit is
+        ignore(addModule(scopeMut(&~combiner), symbolOf(a, made, 0), unsafe_module));
+        var node: Index := firstChildOf(a, made);
+        while node /= 0 do
+            if isOf(a, node, AstConstant()) then
+                addName(scopeMut(&~combiner), symbolOf(a, node, 0), symbolOf(a, node, 1) = names.vis_public, false);
+            else if isOf(a, node, AstRecord()) or isOf(a, node, AstUnion()) then
+                let shown: Bool := symbolOf(a, node, 1) = names.vis_public;
+                addName(scopeMut(&~combiner), symbolOf(a, node, 0), symbolOf(a, node, 1) /= names.vis_private, false);
+                var union_case: Index := fromOf(a, firstChildOf(a, node), AstUnionCase());
+                while union_case /= 0 do
+                    addName(scopeMut(&~combiner), symbolOf(a, union_case, 0), shown, false);
+                    union_case := fromOf(a, nextSiblingOf(a, union_case), AstUnionCase());
+                end while;
+            else if isOf(a, node, AstFunction()) then
+                var takes_site: Bool := false;
+                var parameter: Index := fromOf(a, firstChildOf(a, node), AstParameter());
+                while parameter /= 0 do
+                    if symbolOf(a, parameter, 0) = names.site then
+                        takes_site := true;
+                    end if;
+                    parameter := fromOf(a, nextSiblingOf(a, parameter), AstParameter());
+                end while;
+                addName(scopeMut(&~combiner), symbolOf(a, node, 0), symbolOf(a, node, 1) = names.vis_public, takes_site);
+            else if isOf(a, node, AstTypeclass()) then
+                let shown: Bool := symbolOf(a, node, 1) = names.vis_public;
+                addName(scopeMut(&~combiner), symbolOf(a, node, 0), shown, false);
+                var method_node: Index := fromOf(a, firstChildOf(a, node), AstMethodDeclaration());
+                while method_node /= 0 do
+                    addName(scopeMut(&~combiner), symbolOf(a, method_node, 0), shown, false);
+                    method_node := fromOf(a, nextSiblingOf(a, method_node), AstMethodDeclaration());
+                end while;
+            else if isOf(a, node, AstInstance()) then
+                if symbolOf(a, node, 3) = names.vis_public then
+                    addInstance(scopeMut(&~combiner), symbolOf(a, node, 0), symbolOf(a, node, 1));
+                end if;
+            end if;
+            node := nextSiblingOf(a, node);
+        end while;
+        if targets /= 0 then
+            markTargets(scopeMut(&~combiner));
+            var word: Index := fromOf(a, firstChildOf(a, targets), AstWord());
+            while word /= 0 do
+                addTarget(scopeMut(&~combiner), symbolOf(a, word, 0));
+                word := fromOf(a, nextSiblingOf(a, word), AstWord());
+            end while;
+        end if;
+        return nil;
+    end;
+
+    ---
+    --- A module
+    ---
+
+    -- The fault at the head of a file, placed in it.
+    generic [S: Region]
+    function headFault(programme: &[Programme, S], file_node: Index): Combining is
+        let head: Refusal := headRefusal(programme, file_node);
+        if not head.refused then
+            return noFault();
+        end if;
+        return keptFault(programmeAst(programme), head, file_node, 0);
+    end;
+
+    -- Whether an interface is of the standard library and names no
+    -- targets.
+    generic [R: Region]
+    function targetsMissing(a: &[Ast, R], interface_node: Index): Bool is
+        if not startsWith(nameText(a, symbolOf(a, interface_node, 0)), "Standard.") then
+            return false;
+        end if;
+        return childOf(a, interface_node, AstTargets()) = 0;
+    end;
+
+    -- Makes the node of the documentation of a file a child of the
+    -- module, under the kind given.
+    generic [R: Region]
+    function moveDoc(ast: &![Ast, R], file_node: Index, made: Index, kind: AstKind): Unit is
+        let doc: Index := childOf(&ast, file_node, AstDoc());
+        if doc /= 0 then
+            let moved: Index := copyNode(&~ast, doc);
+            setKind(&~ast, moved, kind);
+            appendChild(&~ast, made, moved);
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function combineModule(combiner: &![Combiner, R], programme: &![Programme, S], interface_node: Index, body_node: Index,
+        for_target: Bool, target: Index): Combining is
+        var fault: Combining := noFault();
+        if interface_node /= 0 then
+            fault := headFault(&programme, interface_node);
+            if fault.refused then
+                return fault;
+            end if;
+            if targetsMissing(programmeAst(&programme), interface_node) then
+                return bare(2071);
+            end if;
+        end if;
+        fault := headFault(&programme, body_node);
+        if fault.refused then
+            return fault;
+        end if;
+        let own: Index := symbolOf(programmeAst(&programme), body_node, 0);
+        if interface_node /= 0 then
+            if symbolOf(programmeAst(&programme), interface_node, 0) /= own then
+                return bareAbout(2006, interface_node, body_node, 0);
+            end if;
+        end if;
+        let names: Names := makeNames(programmeAstMut(&~programme));
+        var unsafe_module: Bool := false;
+        if hasSymbol(programmeAst(&programme), body_node, 1) then
+            let kind_word: Index := symbolOf(programmeAst(&programme), body_node, 1);
+            unsafe_module := kind_word = internName(programmeAstMut(&~programme), "unsafe");
+        end if;
+        var targets: Index := 0;
+        if interface_node /= 0 then
+            targets := childOf(programmeAst(&programme), interface_node, AstTargets());
+        end if;
+        var wanted: Index := target;
+        if not for_target then
+            wanted := own;
+        end if;
+        let interface_imports: Index := addNode(programmeAstMut(&~programme), AstInterfaceImports());
+        let body_imports: Index := addNode(programmeAstMut(&~programme), AstBodyImports());
+        let open: Bool := combiner->open_bindings;
+        var code: Index := 0;
+        if interface_node /= 0 then
+            code := resolveImports(scopeRead(&combiner), programmeAstMut(&~programme), interface_node, interface_imports, unsafe_module,
+                targets, for_target, wanted, open);
+            if code /= 0 then
+                return importFault(scopeRead(&combiner), programmeAst(&programme), code, interface_imports, wanted);
+            end if;
+        end if;
+        code := resolveImports(scopeRead(&combiner), programmeAstMut(&~programme), body_node, body_imports, unsafe_module, targets,
+            for_target, wanted, open);
+        if code /= 0 then
+            return importFault(scopeRead(&combiner), programmeAst(&programme), code, body_imports, wanted);
+        end if;
+        var plan: Buffer[Index] := allocateEmpty();
+        var pending: Buffer[Index] := allocateEmpty();
+        var taken: Buffer[Index] := allocateEmpty();
+        fault := examine(&programme, &combiner, names, own, interface_node, body_node, &!pending, &!taken, &!plan);
+        destroyFree(pending);
+        destroyFree(taken);
+        if fault.refused then
+            destroyFree(plan);
+            return fault;
+        end if;
+        let frame: Frame := Frame(names => names, own => own, interface_imports => interface_imports, body_imports => body_imports);
+        -- The checkers are made first: they read the records as they are
+        -- written.
+        var before: Buffer[Index] := allocateEmpty();
+        let count: Index := bufferLength(&plan);
+        var row: Index := 0;
+        while row < count do
+            var checker: Index := 0;
+            if nth(&plan, row) = plan_checker then
+                checker := checkerOf(programmeAstMut(&~programme), frame, nth(&plan, row + 2), nth(&plan, row + 3), nth(&plan, row + 7));
+            end if;
+            insertBack(&!before, checker);
+            row := row + row_width;
+        end while;
+        -- A definition two declarations take is copied for the second.
+        row := 0;
+        while row < count do
+            let definition: Index := nth(&plan, row + 2);
+            if (definition /= 0) and (nth(&plan, row) /= plan_checker) then
+                var earlier: Index := 0;
+                var again: Bool := false;
+                while earlier < row do
+                    if (nth(&plan, earlier + 2) = definition) and (nth(&plan, earlier) /= plan_checker) then
+                        again := true;
+                    end if;
+                    earlier := earlier + row_width;
+                end while;
+                if again then
+                    let copied: Index := copyTree(programmeAstMut(&~programme), definition);
+                    storeNth(&!plan, row + 2, copied);
+                end if;
+            end if;
+            row := row + row_width;
+        end while;
+        let made: Index := addNode(programmeAstMut(&~programme), AstCombined());
+        setSymbol(programmeAstMut(&~programme), made, 0, own);
+        if hasSymbol(programmeAst(&programme), body_node, 1) then
+            let kind_word: Index := symbolOf(programmeAst(&programme), body_node, 1);
+            setSymbol(programmeAstMut(&~programme), made, 1, kind_word);
+        end if;
+        if interface_node /= 0 then
+            moveDoc(programmeAstMut(&~programme), interface_node, made, AstInterfaceDoc());
+        end if;
+        moveDoc(programmeAstMut(&~programme), body_node, made, AstBodyDoc());
+        appendChild(programmeAstMut(&~programme), made, interface_imports);
+        appendChild(programmeAstMut(&~programme), made, body_imports);
+        var sited: Buffer[Index] := allocateEmpty();
+        build(programmeAstMut(&~programme), &~combiner, frame, &plan, &before, made, interface_node = 0, &!sited);
+        -- The invariants: for each the name of its record, its clause and
+        -- the name of the function that checks it.
+        var checkers: Buffer[Index] := allocateEmpty();
+        row := 0;
+        while row < count do
+            if nth(&plan, row) = plan_checker then
+                let checker: Index := nth(&before, row / row_width);
+                insertBack(&!checkers, symbolOf(programmeAst(&programme), nth(&plan, row + 2), 0));
+                insertBack(&!checkers, nth(&plan, row + 3));
+                insertBack(&!checkers, symbolOf(programmeAst(&programme), checker, 0));
+            end if;
+            row := row + row_width;
+        end while;
+        destroyFree(plan);
+        destroyFree(before);
+        var lines: Buffer[Nat8] := allocateEmpty();
+        var held: Buffer[Index] := allocateEmpty();
+        let numbered: Index := combiner->temporaries;
+        siteContracts(programmeAstMut(&~programme), scopeRead(&combiner), &sited, made);
+        gatherHints(programmeAstMut(&~programme), hintsMut(&~combiner), made, interface_node /= 0);
+        let reached: Index := rewriteContracts(programmeAstMut(&~programme), &checkers, &!lines, &!held, made, interface_node /= 0,
+            numbered);
+        combiner->temporaries := reached;
+        -- The conditions of this module: the temporaries, then for each
+        -- invariant the function that checks it, with the word 4.
+        let checker_count: Index := bufferLength(&checkers);
+        var checker_row: Index := 0;
+        while checker_row < checker_count do
+            insertBack(&!held, nth(&checkers, checker_row + 2));
+            insertBack(&!held, 4);
+            insertBack(&!held, nth(&checkers, checker_row + 1));
+            checker_row := checker_row + 3;
+        end while;
+        let held_count: Index := bufferLength(&held);
+        if (held_count % 3) = 0 then
+            replaceWith(conditionsMut(&~combiner), &held);
+        end if;
+        destroyFree(held);
+        appendSpan(reportMut(&~combiner), wholeSpan(&lines));
+        destroyFree(lines);
+        destroyFree(sited);
+        destroyFree(checkers);
+        register(programmeAst(&programme), &~combiner, names, made, targets, unsafe_module);
+        combiner->count := combiner->count + 1;
+        return Combining(refused => false, node => made, code => 0, placed => false, file => 0, first => 0, after => 0, line => 0,
+            column => 0, subject => 0, other => 0, variant => 0, told => 0, also => 0);
+    end;
+
+    ---
+    --- The heads and the line of a fault
+    ---
+
+    -- Makes a list hold what another holds and nothing else.
+    generic [S: Region, T: Region]
+    function replaceWith(kept: &![Buffer[Index], S], held: &[Buffer[Index], T]): Unit is
+        while bufferLength(&~kept) > 0 do
+            ignore(removeLast(&~kept));
+        end while;
+        let held_count: Index := bufferLength(held);
+        var copied: Index := 0;
+        while copied < held_count do
+            insertBack(&~kept, nth(held, copied));
+            copied := copied + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Takes from a node every child after its first type.
+    generic [R: Region]
+    function cutAfterType(ast: &![Ast, R], node: Index): Unit is
+        var rest: Index := takeChildren(&~ast, node);
+        var done: Bool := false;
+        while rest /= 0 do
+            let next: Index := nextSiblingOf(&ast, rest);
+            if not done then
+                done := isTypeNode(&ast, rest);
+                appendChild(&~ast, node, rest);
+            end if;
+            rest := next;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function appendHeadsFrom(ast: &[Ast, R], combined: Index, out: &![Buffer[Nat8], S]): Unit is
+        appendNodeLine(ast, combined, 0, &~out);
+        var node: Index := firstChildOf(ast, combined);
+        while node /= 0 do
+            if isInlineKind(kindOf(ast, node)) then
+                skip;
+            else if isOf(ast, node, AstConstant()) or isOf(ast, node, AstFunction()) then
+                appendLinesUpTo(ast, node, 1, firstTypeChild(ast, node), &~out);
+            else if isOf(ast, node, AstInstance()) or isOf(ast, node, AstTypeclass()) then
+                appendNodeLine(ast, node, 1, &~out);
+                var method_node: Index := firstChildOf(ast, node);
+                while method_node /= 0 do
+                    if isInlineKind(kindOf(ast, method_node)) then
+                        skip;
+                    else if isOf(ast, method_node, AstMethodDefinition()) or isOf(ast, method_node, AstMethodDeclaration()) then
+                        appendLinesUpTo(ast, method_node, 2, firstTypeChild(ast, method_node), &~out);
+                    else
+                        appendLinesUpTo(ast, method_node, 2, 0, &~out);
+                    end if;
+                    method_node := nextSiblingOf(ast, method_node);
+                end while;
+            else
+                appendLinesUpTo(ast, node, 1, 0, &~out);
+            end if;
+            node := nextSiblingOf(ast, node);
+        end while;
+        return nil;
+    end;
+
+    -- The first child of a node that is a type, 0 when it has none: the
+    -- result type of a function, the type of a constant.
+    generic [R: Region]
+    function firstTypeChild(ast: &[Ast, R], node: Index): Index is
+        var child: Index := firstChildOf(ast, node);
+        while child /= 0 do
+            if isTypeNode(ast, child) then
+                return child;
+            end if;
+            child := nextSiblingOf(ast, child);
+        end while;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function dropBodies(ast: &![Ast, R], combined: Index): Unit is
+        var node: Index := firstChildOf(&ast, combined);
+        while node /= 0 do
+            if isOf(&ast, node, AstConstant()) or isOf(&ast, node, AstFunction()) then
+                cutAfterType(&~ast, node);
+            else if isOf(&ast, node, AstInstance()) or isOf(&ast, node, AstTypeclass()) then
+                var method_node: Index := firstChildOf(&ast, node);
+                while method_node /= 0 do
+                    if isOf(&ast, method_node, AstMethodDefinition()) or isOf(&ast, method_node, AstMethodDeclaration()) then
+                        cutAfterType(&~ast, method_node);
+                    end if;
+                    method_node := nextSiblingOf(&ast, method_node);
+                end while;
+            end if;
+            node := nextSiblingOf(&ast, node);
+        end while;
+        return nil;
+    end;
+
+    -- Appends a number in decimal.
+    generic [O: Region]
+    function appendDecimal(out: &![Buffer[Nat8], O], value: Index): Unit is
+        if value >= 10 then
+            appendDecimal(&~out, value / 10);
+        end if;
+        let figures: Span[Nat8, Static] := "0123456789";
+        insertBack(&~out, figures[value % 10]);
+        return nil;
+    end;
+
+    -- Appends a type as it is written: its name and its arguments, or a
+    -- reference or a span with the type and the region.
+    generic [R: Region, O: Region]
+    function appendWrittenType(a: &[Ast, R], node: Index, out: &![Buffer[Nat8], O]): Unit is
+        if node = 0 then
+            return nil;
+        end if;
+        if isOf(a, node, AstNamedType()) then
+            appendSpan(&~out, nameText(a, symbolOf(a, node, 2)));
+            if firstChildOf(a, node) = 0 then
+                return nil;
+            end if;
+            appendSpan(&~out, "[");
+        else if isOf(a, node, AstReadRef()) then
+            appendSpan(&~out, "&[");
+        else if isOf(a, node, AstWriteRef()) then
+            appendSpan(&~out, "&![");
+        else if isOf(a, node, AstSpanType()) then
+            appendSpan(&~out, "Span[");
+        else
+            appendSpan(&~out, "Span![");
+        end if;
+        var child: Index := firstChildOf(a, node);
+        while child /= 0 do
+            appendWrittenType(a, child, &~out);
+            child := nextSiblingOf(a, child);
+            if child /= 0 then
+                appendSpan(&~out, ", ");
+            end if;
+        end while;
+        appendSpan(&~out, "]");
+        return nil;
+    end;
+
+    -- Says that a name is imported twice, and how to give it another.
+    generic [N: Region, F: Region]
+    function sayDoubleImport(name: Span[Nat8, N], fault: &![Fault, F]): Unit is
+        sayText(&~fault, "Colliding imports: a declaration with name ");
+        sayCode(&~fault, name);
+        sayText(&~fault, " has already been imported.");
+        sayBreak(&~fault);
+        sayText(&~fault, "Consider giving it a different nickname using ");
+        sayCode(&~fault, "as");
+        sayText(&~fault, ", as in ");
+        var example: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!example, "import M (");
+        appendSpan(&!example, name);
+        appendSpan(&!example, " as ");
+        if spanLength(name) > 0 then
+            let first: Nat8 := name[0];
+            if (first >= 'A') and (first <= 'Z') then
+                appendSpan(&!example, "Other");
+                appendSpan(&!example, name);
+            else
+                appendSpan(&!example, "other");
+                if (first >= 'a') and (first <= 'z') then
+                    insertBack(&!example, first - 32);
+                else
+                    insertBack(&!example, first);
+                end if;
+                appendSpan(&!example, spanPart(name, 1, spanLength(name) - 1));
+            end if;
+        else
+            appendSpan(&!example, "other");
+        end if;
+        appendSpan(&!example, ");");
+        sayCode(&~fault, wholeSpan(&example));
+        destroyFree(example);
+        sayText(&~fault, ".");
+        return nil;
+    end;
+
+    -- Says the name of a node as code.
+    generic [R: Region, F: Region]
+    function sayNameOf(ast: &[Ast, R], node: Index, fault: &![Fault, F]): Unit is
+        sayCode(&~fault, nameText(ast, symbolOf(ast, node, 0)));
+        return nil;
+    end;
+
+    -- Says the file and line of a node as code.
+    generic [R: Region, F: Region]
+    function saySite(ast: &[Ast, R], node: Index, fault: &![Fault, F]): Unit is
+        let file: Index := fileOf(ast, node);
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, filePath(ast, file));
+        insertBack(&!text, ':');
+        appendDecimal(&!text, lineIn(ast, file, placeFirst(ast, node)));
+        sayCode(&~fault, wholeSpan(&text));
+        destroyFree(text);
+        return nil;
+    end;
+
+    -- The node of the interface of the module with a name, 0 when the
+    -- tree has none.
+    generic [R: Region]
+    function interfaceNamed(a: &[Ast, R], name: Index): Index is
+        var node: Index := 1;
+        while node < nodeTotal(a) do
+            if isOf(a, node, AstInterface()) and hasSymbol(a, node, 0) then
+                if symbolOf(a, node, 0) = name then
+                    return node;
+                end if;
+            end if;
+            node := node + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The targets the interface of a module names, 0 when it names none.
+    generic [R: Region]
+    function targetsNamed(a: &[Ast, R], name: Index): Index is
+        let interface_node: Index := interfaceNamed(a, name);
+        if interface_node = 0 then
+            return 0;
+        end if;
+        return childOf(a, interface_node, AstTargets());
+    end;
+
+    -- Whether a list of targets names one.
+    generic [R: Region]
+    function namesTarget(a: &[Ast, R], targets: Index, target: Index): Bool is
+        var word: Index := fromOf(a, firstChildOf(a, targets), AstWord());
+        while word /= 0 do
+            if symbolOf(a, word, 0) = target then
+                return true;
+            end if;
+            word := fromOf(a, nextSiblingOf(a, word), AstWord());
+        end while;
+        return false;
+    end;
+
+    -- The first target of the module owner that the module imported is
+    -- not there for, 0 when there is none.
+    generic [R: Region]
+    function widerTarget(a: &[Ast, R], owner: Index, imported: Index): Index is
+        let own: Index := targetsNamed(a, owner);
+        let theirs: Index := targetsNamed(a, imported);
+        if (own = 0) or (theirs = 0) then
+            return 0;
+        end if;
+        var word: Index := fromOf(a, firstChildOf(a, own), AstWord());
+        while word /= 0 do
+            if not namesTarget(a, theirs, symbolOf(a, word, 0)) then
+                return word;
+            end if;
+            word := fromOf(a, nextSiblingOf(a, word), AstWord());
+        end while;
+        return 0;
+    end;
+
+    -- The text of a module not there for the target built for: the
+    -- targets it is there for, and the module that stands in for it.
+    generic [R: Region, F: Region]
+    function sayNotForTarget(ast: &[Ast, R], imported: Index, target: Index, owner: Index, fault: &![Fault, F]): Unit is
+        sayCode(&~fault, nameText(ast, imported));
+        sayText(&~fault, " is not there for the target ");
+        sayCode(&~fault, nameText(ast, target));
+        sayText(&~fault, ", and ");
+        sayCode(&~fault, nameText(ast, owner));
+        sayText(&~fault, " imports it.");
+        sayBreak(&~fault);
+        var there: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!there, "It is there for ");
+        let interface_node: Index := interfaceNamed(ast, imported);
+        var instead: Index := 0;
+        if interface_node /= 0 then
+            let targets: Index := childOf(ast, interface_node, AstTargets());
+            instead := childOf(ast, interface_node, AstInstead());
+            var first: Bool := true;
+            var word: Index := 0;
+            if targets /= 0 then
+                word := fromOf(ast, firstChildOf(ast, targets), AstWord());
+            end if;
+            while word /= 0 do
+                if not first then
+                    appendSpan(&!there, ", ");
+                end if;
+                first := false;
+                appendSpan(&!there, nameText(ast, symbolOf(ast, word, 0)));
+                word := fromOf(ast, nextSiblingOf(ast, word), AstWord());
+            end while;
+        end if;
+        appendSpan(&!there, ".");
+        sayText(&~fault, wholeSpan(&there));
+        destroyFree(there);
+        if instead /= 0 then
+            sayText(&~fault, " Take ");
+            sayCode(&~fault, nameText(ast, symbolOf(ast, instead, 0)));
+            sayText(&~fault, " instead.");
+            saySuggestion(&~fault, nameText(ast, symbolOf(ast, instead, 0)), false);
+        else
+            sayText(&~fault, " The standard library has no module that does its work there.");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, F: Region]
+    function sayCombining(ast: &[Ast, R], made: Combining, owner: Index, fault: &![Fault, F]): Unit is
+        let code: Index := made.code;
+        if code = 2070 then
+            sayCode(&~fault, nameText(ast, owner));
+            sayText(&~fault, " names its targets with ");
+            sayCode(&~fault, "pragma Targets");
+            sayText(&~fault, ", and only a module of the standard library does.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A programme is there for the targets of the modules it imports: what differs between the targets is in the standard library, and a programme holds no code for one target only.");
+        else if code = 2071 then
+            sayText(&~fault, "The module ");
+            sayCode(&~fault, nameText(ast, owner));
+            sayText(&~fault, " of the standard library names no targets.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Its interface says before its imports which targets it is there for: ");
+            sayCode(&~fault, "pragma Targets(Names => \"linux openbsd freebsd darwin wasm\");");
+        else if (code = 2073) and (made.subject /= 0) and (made.variant /= 0) then
+            sayNotForTarget(ast, made.subject - 1, made.variant - 1, owner, &~fault);
+        else if (code = 2072) and (made.subject /= 0) and (widerTarget(ast, owner, made.subject - 1) /= 0) then
+            let word: Index := widerTarget(ast, owner, made.subject - 1);
+            sayCode(&~fault, nameText(ast, owner));
+            sayText(&~fault, " names the target ");
+            sayCode(&~fault, nameText(ast, symbolOf(ast, word, 0)));
+            sayText(&~fault, ", but imports ");
+            sayCode(&~fault, nameText(ast, made.subject - 1));
+            sayText(&~fault, ", which is not there for it.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A module is there only for targets all its imports are there for: take ");
+            sayCode(&~fault, nameText(ast, symbolOf(ast, word, 0)));
+            sayText(&~fault, " out of its pragma Targets, or make the import there for it.");
+        else if code = 2053 then
+            sayText(&~fault, "The ensures of ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " names ");
+            sayCode(&~fault, nameText(ast, symbolOf(ast, made.other, 2)));
+            sayText(&~fault, ", which the body of the function also declares.");
+            sayBreak(&~fault);
+            sayText(&~fault, "An ensures sees the parameters, result and the names of modules; checked at a return, it would read the body's variable instead.  Rename the variable in the body.");
+        else if (code = 2017) and (made.subject /= 0) then
+            sayText(&~fault, "Unknown module ");
+            sayCode(&~fault, nameText(ast, made.subject - 1));
+            sayText(&~fault, ".");
+            if made.variant /= 0 then
+                sayBreak(&~fault);
+                sayText(&~fault, "Did you mean ");
+                sayCode(&~fault, nameText(ast, made.variant - 1));
+                sayText(&~fault, "?");
+            end if;
+        else if (code = 2030) and (made.subject /= 0) then
+            let module_text: Span[Nat8, R] := nameText(ast, made.subject - 1);
+            sayText(&~fault, "No declaration with the name ");
+            sayCode(&~fault, nameText(ast, made.other));
+            sayText(&~fault, " in the module ");
+            sayCode(&~fault, module_text);
+            if (spanLength(module_text) > 6) and startsWith(module_text, "Hilde.") then
+                sayText(&~fault, ".");
+                sayBreak(&~fault);
+                sayText(&~fault, "That module is built into the hilde binary, whose version ");
+                sayCode(&~fault, "hilde --version");
+                sayText(&~fault, " prints.  A standard library that names it is newer than the binary: build hilde again from the tree the standard library comes from (make hilde), or point --modules at the standard library of this binary's tree.");
+            end if;
+        else if (code = 2045) and (made.subject /= 0) then
+            sayCode(&~fault, nameText(ast, owner));
+            sayText(&~fault, " imports from ");
+            sayCode(&~fault, nameText(ast, made.subject - 1));
+            sayText(&~fault, ", a module that binds C.");
+            sayBreak(&~fault);
+            sayText(&~fault, "Only the standard library imports a module whose name begins with ");
+            sayCode(&~fault, "Bindings.");
+            sayText(&~fault, "; a program imports the safe module built on it, whose name begins with ");
+            sayCode(&~fault, "Standard.");
+            sayText(&~fault, ".");
+        else if code = 2051 then
+            sayText(&~fault, "The body of the public function ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " holds a contract.");
+            sayBreak(&~fault);
+            sayText(&~fault, "The contract of a public function stands in its interface only: ");
+            if made.variant = 1 then
+                sayText(&~fault, "it is written at ");
+            else
+                sayText(&~fault, "its declaration is at ");
+            end if;
+            saySite(ast, made.other, &~fault);
+            sayText(&~fault, ".  Remove the requires, ensures and raises clauses from the body.");
+        else if code = 2052 then
+            sayText(&~fault, "The function ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " is imported from C and has a contract.");
+            sayBreak(&~fault);
+            sayText(&~fault, "A contract is checked by statements put into the body of its function, and a foreign function has none.  Write the contract on a Hilde function that calls it.");
+        else if code = 2054 then
+            sayText(&~fault, "The function ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " has an ensures and a parameter named ");
+            sayCode(&~fault, "result");
+            sayText(&~fault, ".");
+            sayBreak(&~fault);
+            sayText(&~fault, "In an ensures, result is the value the function returns.  Rename the parameter.");
+        else if code = 2055 then
+            if made.variant = 1 then
+                sayText(&~fault, "An old(e) stands in a requires.");
+            else if made.variant = 2 then
+                sayText(&~fault, "old takes exactly one value, written without a name.");
+            else
+                sayText(&~fault, "An old(e) stands inside another old.");
+            end if;
+            sayBreak(&~fault);
+            sayText(&~fault, "old(e) stands only in an ensures, takes one value, and does not nest: it is the value e had when the function was entered.");
+        else if code = 2057 then
+            sayText(&~fault, "The record ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " has an invariant, and its slots can be reached outside its module: ");
+            if made.variant = 1 then
+                sayText(&~fault, "its slots stand in the interface");
+            else
+                sayText(&~fault, "the module has no interface, so every record of it is public");
+            end if;
+            sayText(&~fault, ".");
+            sayBreak(&~fault);
+            sayText(&~fault, "An invariant is checked where a value leaves its module, which holds only when no other module can build the record or write its slots.  Declare the type opaque in the interface, type Name: Universe;, and the record in the body.");
+        else if code = 2058 then
+            sayText(&~fault, "The method ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " of an instance has a raises clause.");
+            sayBreak(&~fault);
+            sayText(&~fault, "The raises clause of a method stands in the typeclass, where every instance and every caller reads it.  Remove the clause from the instance, and write it at the method's declaration in the typeclass.");
+        else if code = 2062 then
+            sayText(&~fault, "The function ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " returns ");
+            sayCode(&~fault, "Never");
+            sayText(&~fault, " and has an ensures.");
+            sayBreak(&~fault);
+            sayText(&~fault, "An ensures speaks of the state at a return, and a function that returns Never does not return: the clause would hold of nothing.  Remove it; a requires stays allowed.");
+        else if code = 2064 then
+            sayText(&~fault, "The slot ");
+            sayCode(&~fault, textOf(ast, made.also));
+            sayText(&~fault, " is implemented twice: by ");
+            var earlier: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!earlier, nameText(ast, made.other));
+            insertBack(&!earlier, '.');
+            appendSpan(&!earlier, nameText(ast, made.variant));
+            sayCode(&~fault, wholeSpan(&earlier));
+            destroyFree(earlier);
+            sayText(&~fault, " and by ");
+            var later: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!later, nameText(ast, owner));
+            insertBack(&!later, '.');
+            appendSpan(&!later, nameText(ast, symbolOf(ast, made.subject, 0)));
+            sayCode(&~fault, wholeSpan(&later));
+            destroyFree(later);
+            sayText(&~fault, ".");
+            sayBreak(&~fault);
+            sayText(&~fault, "A slot has one implementation in a programme; remove the pragma Implements from one of them.");
+        else if code = 2066 then
+            sayText(&~fault, "The function ");
+            var named: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!named, nameText(ast, owner));
+            insertBack(&!named, '.');
+            appendSpan(&!named, nameText(ast, symbolOf(ast, made.subject, 0)));
+            sayCode(&~fault, wholeSpan(&named));
+            destroyFree(named);
+            sayText(&~fault, " implements ");
+            sayCode(&~fault, textOf(ast, made.other));
+            sayText(&~fault, ", which is not a slot of a module compiled before it.");
+            sayBreak(&~fault);
+            sayText(&~fault, "The name is Module.function of a declaration with pragma Slot, and the implementing module imports that module.");
+        else if (code = 6047) and (made.subject /= 0) then
+            sayText(&~fault, "Duplicate type parameter ");
+            sayNameOf(ast, made.subject, &~fault);
+        else if (code = 2027) and (made.subject /= 0) then
+            sayDoubleImport(nameText(ast, made.other), &~fault);
+        else if (code = 2029) and (made.subject /= 0) then
+            sayCode(&~fault, nameText(ast, made.other));
+            sayText(&~fault, " is private and cannot be imported.");
+        else if (code = 2001) and (made.subject /= 0) then
+            sayText(&~fault, "The interface requires ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " to be a ");
+            if made.variant = 1 then
+                sayText(&~fault, "constant");
+            else if made.variant = 2 then
+                sayText(&~fault, "type");
+            else
+                sayText(&~fault, "function");
+            end if;
+        else if (code = 2002) and (made.subject /= 0) then
+            sayText(&~fault, "The interface declaration for ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " and its implementation ");
+            if made.variant = 1 then
+                sayText(&~fault, "have different type parameters.");
+            else if made.variant = 2 then
+                sayText(&~fault, "have different parameters.");
+            else
+                sayText(&~fault, "have different return types");
+            end if;
+        else if (code = 2004) and (made.subject /= 0) then
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " has no corresponding body implementation.");
+        else if (code = 2005) and (made.subject /= 0) then
+            sayText(&~fault, "The instance ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " with type ");
+            var shown: Buffer[Nat8] := allocateEmpty();
+            appendWrittenType(ast, typeChild(ast, made.subject), &!shown);
+            sayCode(&~fault, wholeSpan(&shown));
+            destroyFree(shown);
+            sayText(&~fault, " has no corresponding body implementation.");
+        else if (code = 2006) and (made.subject /= 0) then
+            sayText(&~fault, "Module interface and body have different names: ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " and ");
+            sayNameOf(ast, made.other, &~fault);
+        else if (code = 2008) and (made.subject /= 0) then
+            sayText(&~fault, "The interface declaration for ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " and its implementation have different types.");
+        else if (code = 2009) and (made.subject /= 0) then
+            sayText(&~fault, "The interface declaration for ");
+            sayNameOf(ast, made.subject, &~fault);
+            sayText(&~fault, " and its implementation have different universes.");
+        else if code = 2067 then
+            if made.variant = 1 then
+                sayText(&~fault, "pragma Slot stands at a function definition.");
+            else if made.variant = 2 then
+                sayText(&~fault, "pragma Implements stands at a function declaration of an interface.");
+            else if made.variant = 3 then
+                sayText(&~fault, "A function generic over a type cannot be a slot or implement one.");
+            else
+                sayText(&~fault, "A slot cannot implement another slot.");
+            end if;
+            sayBreak(&~fault);
+            sayText(&~fault, "pragma Slot stands at a function declaration in an interface, and pragma Implements at a function definition that is not a slot; neither at a function generic over anything but regions.");
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function appendFault(ast: &[Ast, R], fault: Combining, out: &![Buffer[Nat8], S]): Unit is
+        appendSpan(&~out, "REFUSED");
+        let code: Index := fault.code;
+        let figures: Span[Nat8, Static] := "0123456789";
+        if code > 0 then
+            appendSpan(&~out, " H");
+            insertBack(&~out, figures[(code / 1000) % 10]);
+            insertBack(&~out, figures[(code / 100) % 10]);
+            insertBack(&~out, figures[(code / 10) % 10]);
+            insertBack(&~out, figures[code % 10]);
+        end if;
+        if fault.line > 0 then
+            insertBack(&~out, ' ');
+            appendLinePlace(&~out, fault.line, fault.column);
+        else if fault.placed then
+            insertBack(&~out, ' ');
+            appendPlaceIn(ast, &~out, fault.file, fault.first, fault.after);
+        end if;
+        insertBack(&~out, 10);
+        return nil;
+    end;
+end module body.

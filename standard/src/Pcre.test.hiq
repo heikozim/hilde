@@ -1,0 +1,182 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- Tests for the searches of Standard.Pcre that run many matches over one
+-- text, findAll and replace, with the interpreter of PCRE2 and with its
+-- JIT.  The slots of every match are written into one buffer, so each case
+-- has a group that takes part in one match and not in the next: an empty
+-- group in the rewrite shows that nothing of the match before was left.
+import Standard.Testing (
+    assertTrue
+);
+import Standard.String (
+    String,
+    destroyString,
+    length,
+    asSpan
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeString as appendText,
+    finalize
+);
+import Standard.Text (
+    constantTimeEqual
+);
+import Standard.Buffer (
+    Buffer,
+    destroyFree,
+    length as bufferLength,
+    nth
+);
+import Standard.Pcre (
+    Regex,
+    Hit,
+    compile,
+    destroyRegex,
+    findAll,
+    replace
+);
+import Standard.PcreJit (
+    Compiled,
+    compile as compileJit,
+    jitBuiltIn
+);
+
+module body Standard.Pcre.Test is
+    constant limit: Nat32 := 100000000;
+
+    -- Whether replace gives want.
+    generic [R: Region, S: Region, T: Region, W: Region]
+    function replaces(regex: &[Regex, R], text: Span[Nat8, S], rewrite: Span[Nat8, T], want: Span[Nat8, W]): Bool is
+        case replace(regex, text, rewrite) of
+            when Right(right as out: String) do
+                let same: Bool := (length(&out) = spanLength(want)) and constantTimeEqual(asSpan(&out), want);
+                destroyString(out);
+                return same;
+            when Left(left as message: String) do
+                destroyString(message);
+                return false;
+        end case;
+    end;
+
+    -- count times part.
+    generic [S: Region]
+    function times(count: Index, part: Span[Nat8, S]): String is
+        var builder: StringBuilder := makeStringBuilder();
+        var i: Index := 0;
+        while i < count do
+            appendText(&!builder, part);
+            i := i + 1;
+        end while;
+        return finalize(builder);
+    end;
+
+    -- The cases of groups that take part in turn, over a pattern compiled
+    -- as (a)|(b) and one compiled as (x)?(y).
+    generic [A: Region, B: Region]
+    function checkGroups(either: &[Regex, A], optional: &[Regex, B]): Unit is
+        assertTrue(replaces(either, "abab", "[\\1|\\2]", "[a|][|b][a|][|b]"), "the first group, then the second");
+        assertTrue(replaces(either, "ba", "[\\1|\\2]", "[|b][a|]"), "the second group, then the first");
+        assertTrue(replaces(optional, "xyy", "[\\1\\2]", "[xy][y]"), "an optional group, then without it");
+        assertTrue(replaces(optional, "yxy", "[\\1\\2]", "[y][xy]"), "without the optional group, then with it");
+        let text: String := times(10000, "ab");
+        let firsts: String := times(10000, "a");
+        assertTrue(replaces(either, asSpan(&text), "\\1", asSpan(&firsts)), "ten thousand matches, the first group only");
+        let seconds: String := times(10000, "b");
+        assertTrue(replaces(either, asSpan(&text), "\\2", asSpan(&seconds)), "ten thousand matches, the second group only");
+        case findAll(either, asSpan(&text)) of
+            when Right(right as hits: Buffer[Hit]) do
+                assertTrue(bufferLength(&hits) = 20000, "twenty thousand hits");
+                let last: Hit := nth(&hits, 19999);
+                assertTrue((last.start = 19999) and (last.stop = 20000), "the last hit");
+                destroyFree(hits);
+            when Left(left as message: String) do
+                destroyString(message);
+                assertTrue(false, "findAll over ten thousand pairs");
+        end case;
+        destroyString(seconds);
+        destroyString(firsts);
+        destroyString(text);
+        return nil;
+    end;
+
+    function testGroupsInTurn(): Unit is
+        case compile("(a)|(b)", limit) of
+            when Right(right as either: Regex) do
+                case compile("(x)?(y)", limit) of
+                    when Right(right as optional: Regex) do
+                        checkGroups(&either, &optional);
+                        destroyRegex(optional);
+                    when Left(left as message: String) do
+                        destroyString(message);
+                        assertTrue(false, "(x)?(y) compiles");
+                end case;
+                destroyRegex(either);
+            when Left(left as message: String) do
+                destroyString(message);
+                assertTrue(false, "(a)|(b) compiles");
+        end case;
+        return nil;
+    end;
+
+    -- An empty match counts, at the start and at the end too, but not right
+    -- behind the match before it.
+    function testEmptyMatches(): Unit is
+        case compile("a*", limit) of
+            when Right(right as regex: Regex) do
+                assertTrue(replaces(&regex, "baac", "-", "-b-c-"), "empty matches around a match");
+                assertTrue(replaces(&regex, "", "-", "-"), "one empty match in an empty text");
+                assertTrue(replaces(&regex, "aa", "-", "-"), "no empty match behind the last match");
+                assertTrue(replaces(&regex, "bc", "-", "-b-c-"), "empty matches only");
+                destroyRegex(regex);
+            when Left(left as message: String) do
+                destroyString(message);
+                assertTrue(false, "a* compiles");
+        end case;
+        return nil;
+    end;
+
+    -- The same cases with machine code of the JIT, which must be made: the
+    -- PCRE2 of Hilde has the JIT on every system this module is for.
+    function testGroupsInTurnWithTheJit(): Unit is
+        assertTrue(jitBuiltIn(), "the PCRE2 has the JIT");
+        case compileJit("(a)|(b)", limit) of
+            when Right(right as first: Compiled) do
+                let { regex as either: Regex, fallBack as either_fell: Option[String] } := first;
+                assertTrue(noReason(either_fell), "(a)|(b) is machine code");
+                case compileJit("(x)?(y)", limit) of
+                    when Right(right as second: Compiled) do
+                        let { regex as optional: Regex, fallBack as optional_fell: Option[String] } := second;
+                        assertTrue(noReason(optional_fell), "(x)?(y) is machine code");
+                        checkGroups(&either, &optional);
+                        destroyRegex(optional);
+                    when Left(left as message: String) do
+                        destroyString(message);
+                        assertTrue(false, "(x)?(y) compiles with the JIT");
+                end case;
+                destroyRegex(either);
+            when Left(left as message: String) do
+                destroyString(message);
+                assertTrue(false, "(a)|(b) compiles with the JIT");
+        end case;
+        return nil;
+    end;
+
+    -- Whether there is no reason, that is, the JIT made machine code.
+    function noReason(reason: Option[String]): Bool is
+        case reason of
+            when Some(value as why: String) do
+                destroyString(why);
+                return false;
+            when None do
+                return true;
+        end case;
+    end;
+end module body.

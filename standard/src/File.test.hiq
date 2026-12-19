@@ -1,0 +1,980 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A write with a time limit to the pipe of a child process
+--: a pipe that nobody reads
+-- takes only what it holds, and the write then ends with WaitTimedOut after
+-- the time given; a pipe whose reader has gone is a failure and not the end
+-- of the programme; a pipe that is read takes a small write at once.  Under
+-- WASI, which starts no process, both hold the refusal of the spawn instead.
+import Standard.Testing (
+    assertTrue,
+    assertFalse
+);
+import Standard.Text (
+    equal,
+    startsWith
+);
+import Standard.Platform (
+    systemName
+);
+import Standard.String (
+    String,
+    fromLiteral,
+    makeString,
+    destroyString,
+    length,
+    nthByte,
+    storeNth,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyEmpty,
+    length as bufferLength,
+    nthRef,
+    removeLast
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeByte,
+    writeString,
+    finalize
+);
+import Standard.Time (
+    monotonicNanos
+);
+import Standard.File (
+    Command,
+    Running,
+    Process,
+    FileDescriptor,
+    ProcessStatus,
+    WaitFailure,
+    WaitTimedOut,
+    WaitFailed,
+    makeCommand,
+    addArgument,
+    emptyEnvironment,
+    addEnvironment,
+    spawnProcess,
+    spawnInherited,
+    holdInterruptKeys,
+    replaceProcess,
+    environmentValue,
+    appendEnvironment,
+    setEnvironmentValue,
+    waitProcess,
+    waitProcessFor,
+    terminateProcess,
+    killProcess,
+    exitCode,
+    endedBySignal,
+    signalNumber,
+    closeFile,
+    makeNonblocking,
+    writeWithin,
+    openRead,
+    openWrite,
+    readAll,
+    writeAll,
+    removeFile,
+    touchFile,
+    standardStream,
+    fileNumber,
+    currentDirectory,
+    statusOf,
+    realPath,
+    createDirectory,
+    removeDirectory,
+    createSymlink,
+    removeTree,
+    kindOf,
+    sameKind,
+    kind_unknown,
+    kind_regular,
+    FileLookup,
+    FileStatus,
+    ConnectFailure,
+    TcpListener,
+    TcpPort,
+    holdTcpPort,
+    tcpPortNumber,
+    shareTcpPort,
+    listenAtTcpPort,
+    releaseTcpPort,
+    spawnWithTcpPort,
+    inheritedTcpPort,
+    tcpListenerPort,
+    closeTcpListener,
+    connectTcp,
+    Directory,
+    openDirectory,
+    nextEntry,
+    closeDirectory,
+    listenTcp
+);
+
+module body Standard.File.Test is
+    constant nanos_per_milli: Nat64 := 1000000;
+
+    -- Whether this programme runs as a module for WebAssembly.  WASI
+    -- starts no process: spawnProcess answers None for every command
+    -- there, and the tests then hold the refusal instead of a child.
+    function onWasi(): Bool is
+        return equal(systemName(), "wasi");
+    end;
+
+    function shell(script: Span[Nat8, Static]): Command is
+        let sh: String := fromLiteral("/bin/sh");
+        let flag: String := fromLiteral("-c");
+        let text: String := fromLiteral(script);
+        let command: Command := addArgument(addArgument(makeCommand(asSpan(&sh)), asSpan(&flag)), asSpan(&text));
+        destroyString(sh);
+        destroyString(flag);
+        destroyString(text);
+        return command;
+    end;
+
+    function nowNanos(): Nat64 is
+        case monotonicNanos() of
+            when Some(value as now: Nat64) do
+                return now;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function millisSince(began: Nat64): Nat64 is
+        return (nowNanos() - began) / nanos_per_milli;
+    end;
+
+    -- 1 when the write ended with WaitTimedOut, 2 with WaitFailed, 0 when it
+    -- was done.
+    generic [R: Region, S: Region]
+    function writeCode(pipe: &![FileDescriptor, R], data: Span[Nat8, S], milliseconds: Nat32): Int32 is
+        case writeWithin(pipe, data, milliseconds) of
+            when Right(right as done: Unit) do
+                return 0;
+            when Left(left as why: WaitFailure) do
+                case why of
+                    when WaitTimedOut do
+                        return 1;
+                    when WaitFailed do
+                        return 2;
+                end case;
+        end case;
+    end;
+
+    -- A child that reads nothing takes what the pipe holds and no more: a
+    -- megabyte does not go in, and the write ends with WaitTimedOut after
+    -- the time given, not before and not long after.  The control: a few
+    -- bytes to the same pipe go in at once.
+    function testPipeNobodyReadsTimesOut(): Unit is
+        case spawnProcess(shell("exec sleep 30")) of
+            when None do
+                assertTrue(onWasi(), "the child did not start");
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                var pipe: FileDescriptor := input;
+                assertTrue(makeNonblocking(&!pipe), "the pipe could not be made non-blocking");
+                let small: String := fromLiteral("hello");
+                assertTrue(writeCode(&!pipe, asSpan(&small), 1000) = 0, "a few bytes did not go into a pipe");
+                destroyString(small);
+                var big: StringBuilder := makeStringBuilder();
+                for i from 0 to 1048575 do
+                    writeByte(&!big, 97);
+                end for;
+                let megabyte: String := finalize(big);
+                let began: Nat64 := nowNanos();
+                let code: Int32 := writeCode(&!pipe, asSpan(&megabyte), 600);
+                let took: Nat64 := millisSince(began);
+                destroyString(megabyte);
+                assertTrue(code = 1, "a megabyte into a pipe nobody reads did not end with WaitTimedOut");
+                assertTrue(took >= 550, "the write ended before the time given");
+                assertTrue(took < 5000, "the write waited far beyond the time given");
+                let told: Bool := terminateProcess(&process);
+                let a: Bool := closeFile(pipe);
+                let b: Bool := closeFile(output);
+                let c: Bool := closeFile(errors);
+                let status: ProcessStatus := waitProcess(process);
+        end case;
+        return nil;
+    end;
+
+    -- A pipe whose reader has gone: the child has ended and been waited for,
+    -- so nobody holds the other end.  Writing to it is a failure the caller
+    -- is told of; without the look at the pipe, write(2) would raise SIGPIPE
+    -- and this test, with the programme, would end by the signal.
+    function testPipeReaderGoneFails(): Unit is
+        case spawnProcess(shell("exit 0")) of
+            when None do
+                assertTrue(onWasi(), "the child did not start");
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                var pipe: FileDescriptor := input;
+                assertTrue(makeNonblocking(&!pipe), "the pipe could not be made non-blocking");
+                let status: ProcessStatus := waitProcess(process);
+                let small: String := fromLiteral("hello");
+                assertTrue(writeCode(&!pipe, asSpan(&small), 1000) = 2, "a write to a pipe whose reader had gone did not fail");
+                destroyString(small);
+                let a: Bool := closeFile(pipe);
+                let b: Bool := closeFile(output);
+                let c: Bool := closeFile(errors);
+        end case;
+        return nil;
+    end;
+
+    -- The byte at position i of the file of testReadAllAcrossChunks: i
+    -- modulo 251, so that no two chunks of the reader hold the same bytes.
+    function patternAt(i: Index): Nat8 is
+        let rest: Index := i % 251;
+        case toNat8(rest) of
+            when Some(value as byte: Nat8) do
+                return byte;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- readAll gives back every byte of a file longer than one read, a zero
+    -- byte among them, in its place; and an empty file as an empty string.
+    function testReadAllAcrossChunks(): Unit is
+        let path: Span[Nat8, Static] := "file-test-read-all.bin";
+        let count: Index := 10007;
+        var data: String := makeString(count, 0);
+        var i: Index := 0;
+        while i < count do
+            storeNth(&!data, i, patternAt(i));
+            i := i + 1;
+        end while;
+        case openWrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                assertTrue(writeAll(&!file, asSpan(&data)), "the file was written");
+                assertTrue(closeFile(file), "the written file was closed");
+            when None do
+                assertTrue(false, "the file could be made");
+        end case;
+        destroyString(data);
+        assertTrue(readsBack(path, count), "every byte comes back in its place");
+        case openWrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                assertTrue(closeFile(opened), "the emptied file was closed");
+            when None do
+                assertTrue(false, "the file could be emptied");
+        end case;
+        assertTrue(readsBack(path, 0), "an empty file is an empty string");
+        assertTrue(removeFile(path), "the file was removed");
+        return nil;
+    end;
+
+    -- Whether readAll of path gives count bytes, each the one of patternAt.
+    function readsBack(path: Span[Nat8, Static], count: Index): Bool is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let content: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                case content of
+                    when Some(value as text: String) do
+                        var same: Bool := closed and (length(&text) = count);
+                        var i: Index := 0;
+                        while same and (i < count) do
+                            if nthByte(&text, i) /= patternAt(i) then
+                                same := false;
+                            end if;
+                            i := i + 1;
+                        end while;
+                        destroyString(text);
+                        return same;
+                    when None do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- A child that sleeps is still running after 100 ms: waitProcessFor
+    -- answers None after the time given and not long after.  killProcess
+    -- ends it with the kill signal, number 9; waitProcessFor then sees the end, and
+    -- waitProcess gives the same status again without waiting.  A child
+    -- seen to end is not signalled any more: its number may be another
+    -- process now.
+    function testWaitProcessForAndKill(): Unit is
+        case spawnProcess(shell("exec sleep 30")) of
+            when None do
+                assertTrue(onWasi(), "the child did not start");
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                var child: Process := process;
+                let began: Nat64 := nowNanos();
+                let early: Option[ProcessStatus] := waitProcessFor(&!child, 100);
+                let took: Nat64 := millisSince(began);
+                assertTrue(stillRunning(early), "a sleeping child was taken for ended after 100 ms");
+                assertTrue(took >= 90, "waitProcessFor ended before the time given");
+                assertTrue(took < 5000, "waitProcessFor waited far beyond the time given");
+                assertTrue(killProcess(&child), "SIGKILL was not delivered");
+                let late: Option[ProcessStatus] := waitProcessFor(&!child, 5000);
+                assertTrue(killedBy(late, 9), "the child did not end by SIGKILL within 5 s");
+                assertTrue(not killProcess(&child), "a child seen to end was signalled again");
+                assertTrue(not terminateProcess(&child), "a child seen to end was terminated again");
+                let status: ProcessStatus := waitProcess(child);
+                assertTrue(endedBySignal(status) and (signalNumber(status) = 9), "waitProcess did not give the status seen");
+                let a: Bool := closeFile(input);
+                let b: Bool := closeFile(output);
+                let c: Bool := closeFile(errors);
+        end case;
+        return nil;
+    end;
+
+    -- Whether the answer of waitProcessFor says the child still runs.
+    function stillRunning(answer: Option[ProcessStatus]): Bool is
+        case answer of
+            when Some(value as status: ProcessStatus) do
+                return false;
+            when None do
+                return true;
+        end case;
+    end;
+
+    -- Whether the answer of waitProcessFor says the signal number ended the child.
+    function killedBy(answer: Option[ProcessStatus], number: Int32): Bool is
+        case answer of
+            when Some(value as status: ProcessStatus) do
+                return endedBySignal(status) and (signalNumber(status) = number);
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- The standard output of command when it exits with 0, else None.
+    function outputOf(command: Command): Option[String] is
+        case spawnProcess(command) of
+            when None do
+                let none: Option[String] := None();
+                return none;
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let a: Bool := closeFile(input);
+                var out: FileDescriptor := output;
+                let content: Option[String] := readAll(&!out);
+                let b: Bool := closeFile(out);
+                let c: Bool := closeFile(errors);
+                let status: ProcessStatus := waitProcess(process);
+                if exitCode(status) = 0 then
+                    return content;
+                end if;
+                case content of
+                    when Some(value as text: String) do
+                        destroyString(text);
+                    when None do
+                        let nothing: Bool := false;
+                end case;
+                let none: Option[String] := None();
+                return none;
+        end case;
+    end;
+
+    -- Whether command prints exactly expected and exits with 0.
+    function printsExactly(command: Command, expected: Span[Nat8, Static]): Bool is
+        case outputOf(command) of
+            when Some(value as text: String) do
+                let same: Bool := equal(asSpan(&text), expected);
+                destroyString(text);
+                return same;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- env of a child with an environment of its own prints only what was
+    -- added: nothing after emptyEnvironment, A=1 after addEnvironment, while
+    -- the same command without either prints the variables of this
+    -- process.
+    function testEnvironmentOfItsOwn(): Unit is
+        if onWasi() then
+            return nil;
+        end if;
+        assertTrue(printsExactly(emptyEnvironment(makeCommand("/usr/bin/env")), ""), "a child after emptyEnvironment saw variables");
+        assertTrue(printsExactly(addEnvironment(makeCommand("/usr/bin/env"), "A", "1"), "A=1\n"), "a child after addEnvironment saw more than A=1");
+        assertTrue(printsExactly(addEnvironment(addEnvironment(makeCommand("/usr/bin/env"), "A", "1"), "B", ""), "A=1\nB=\n"), "two variables did not reach the child in order");
+        assertTrue(not printsExactly(makeCommand("/usr/bin/env"), ""), "a child without an environment of its own inherited nothing");
+        return nil;
+    end;
+
+    -- The entries of the environment hold PATH once, as name=value, when
+    -- environmentValue finds it.
+    function testAppendEnvironment(): Unit is
+        var entries: Buffer[String] := allocateEmpty();
+        appendEnvironment(&!entries);
+        var seen: Index := 0;
+        var i: Index := 0;
+        while i < bufferLength(&entries) do
+            if startsWith(asSpan(nthRef(&entries, i)), "PATH=") then
+                seen := seen + 1;
+            end if;
+            i := i + 1;
+        end while;
+        case environmentValue("PATH") of
+            when Some(value as path: String) do
+                assertTrue(seen = 1, "the entries hold PATH once");
+                destroyString(path);
+            when None do
+                assertTrue(seen = 0, "the entries hold no PATH that is not set");
+        end case;
+        while bufferLength(&entries) > 0 do
+            destroyString(removeLast(&!entries));
+        end while;
+        destroyEmpty(entries);
+        return nil;
+    end;
+
+    -- A variable set by the process is read back, also when it is set
+    -- again or to the empty text, and a child inherits it.  A name with an
+    -- equals sign and a text with a zero byte are refused and change
+    -- nothing.
+    function testSetEnvironmentValue(): Unit is
+        assertTrue(setEnvironmentValue("HILDE_TEST_SET", "one"), "a variable is set");
+        assertTrue(setEnvironmentValue("HILDE_TEST_SET", "two"), "and set again");
+        case environmentValue("HILDE_TEST_SET") of
+            when Some(value as read: String) do
+                assertTrue(equal(asSpan(&read), "two"), "the value set last is read back");
+                destroyString(read);
+            when None do
+                assertTrue(false, "a variable that was set is not read back");
+        end case;
+        assertFalse(setEnvironmentValue("HILDE_TEST=SET", "one"), "a name with an equals sign is refused");
+        let zero: Span[Nat8, Static] := "a\u{0}b";
+        assertFalse(setEnvironmentValue("HILDE_TEST_SET", zero), "a text with a zero byte is refused");
+        case environmentValue("HILDE_TEST_SET") of
+            when Some(value as kept: String) do
+                assertTrue(equal(asSpan(&kept), "two"), "a refused text changes nothing");
+                destroyString(kept);
+            when None do
+                assertTrue(false, "a refused text removed the variable");
+        end case;
+        if not onWasi() then
+            assertTrue(printsExactly(addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "printf %s \"$HILDE_TEST_SET\""), "two"),
+                "a child inherits a variable the process set");
+        end if;
+        assertTrue(setEnvironmentValue("HILDE_TEST_SET", ""), "the empty text is set");
+        case environmentValue("HILDE_TEST_SET") of
+            when Some(value as empty: String) do
+                assertTrue(length(&empty) = 0, "the empty text is read back");
+                destroyString(empty);
+            when None do
+                assertTrue(false, "a variable set to the empty text is not read back");
+        end case;
+        return nil;
+    end;
+
+    -- A child that keeps the descriptors of this process ends with its own
+    -- code or by its signal, while the interrupt keys are held; a command
+    -- with variables of its own is refused. On WASI nothing starts.
+    function testSpawnInherited(): Unit is
+        if onWasi() then
+            case spawnInherited(makeCommand("/bin/sh")) of
+                when Some(value as started: Process) do
+                    let status: ProcessStatus := waitProcess(started);
+                    assertTrue(outcomeOf(status) < -1, "WASI started a child");
+                when None do
+                    skip;
+            end case;
+            assertFalse(holdInterruptKeys(true), "WASI has no keys to hold");
+            return nil;
+        end if;
+        let unheld: Int32 := interruptedOutcome();
+        assertTrue(holdInterruptKeys(true), "the keys are held");
+        assertTrue(holdInterruptKeys(true), "and held again without a change");
+        case spawnInherited(addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "exit 3")) of
+            when Some(value as started: Process) do
+                let status: ProcessStatus := waitProcess(started);
+                assertTrue(exitCode(status) = 3, "the child ends with its own code");
+            when None do
+                assertTrue(false, "a child that keeps the descriptors did not start");
+        end case;
+        -- SIGKILL, which no shell can catch: the sh of OpenBSD catches SIGTERM
+        -- and then ends with the code 143 and not by the signal.
+        case spawnInherited(shell("kill -KILL $$")) of
+            when Some(value as started: Process) do
+                let status: ProcessStatus := waitProcess(started);
+                assertTrue(endedBySignal(status), "the child ends by its signal");
+                assertTrue(signalNumber(status) = 9, "by the signal it raised");
+            when None do
+                assertTrue(false, "a child to end by a signal did not start");
+        end case;
+        -- While the keys are held this process ignores SIGINT; the child
+        -- gets the action back the process had before, as system(3) gives
+        -- it back, so it ends as a child that started without the hold:
+        -- by the signal when the action was the default, with 0 when this
+        -- process was started with the signal ignored.
+        case spawnInherited(shell("kill -INT $$")) of
+            when Some(value as started: Process) do
+                let status: ProcessStatus := waitProcess(started);
+                assertTrue(outcomeOf(status) = unheld, "the child under the hold ends as one without it");
+            when None do
+                assertTrue(false, "a child to interrupt did not start");
+        end case;
+        assertTrue(holdInterruptKeys(false), "the keys act as before");
+        case spawnInherited(addEnvironment(addArgument(makeCommand("/bin/sh"), "-c"), "A", "b")) of
+            when Some(value as started: Process) do
+                let status: ProcessStatus := waitProcess(started);
+                assertTrue(outcomeOf(status) < -1, "a command with variables of its own started");
+            when None do
+                skip;
+        end case;
+        case spawnInherited(makeCommand("/nonexistent/hilde-programme")) of
+            when Some(value as started: Process) do
+                let status: ProcessStatus := waitProcess(started);
+                assertTrue(outcomeOf(status) < -1, "a programme that is not there started");
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- How a child that raises SIGINT at itself ends when it is started
+    -- with spawnProcess and the keys are not held: as outcomeOf says it.
+    function interruptedOutcome(): Int32 is
+        case spawnProcess(shell("kill -INT $$")) of
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let status: ProcessStatus := waitProcess(process);
+                let a: Bool := closeFile(input);
+                let b: Bool := closeFile(output);
+                let c: Bool := closeFile(errors);
+                return outcomeOf(status);
+            when None do
+                assertTrue(false, "a child to interrupt without the hold did not start");
+                return 0;
+        end case;
+    end;
+
+    -- An ended child as one number: 1000 and the signal for one ended by a
+    -- signal, else its exit code.
+    function outcomeOf(status: ProcessStatus): Int32 is
+        if endedBySignal(status) then
+            return 1000 + signalNumber(status);
+        end if;
+        return exitCode(status);
+    end;
+
+    -- A name with = spoils the command: spawnProcess refuses it and starts
+    -- nothing.  The same command with a fitting name starts.
+    function testEnvironmentNameWithEqualsSpoils(): Unit is
+        if onWasi() then
+            return nil;
+        end if;
+        case spawnProcess(addEnvironment(makeCommand("/usr/bin/env"), "A=B", "1")) of
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let a: Bool := closeFile(input);
+                let b: Bool := closeFile(output);
+                let c: Bool := closeFile(errors);
+                let status: ProcessStatus := waitProcess(process);
+                assertTrue(false, "a name with = was given to the child");
+            when None do
+                assertTrue(true, "a name with = is refused");
+        end case;
+        assertTrue(printsExactly(addEnvironment(makeCommand("/usr/bin/env"), "AB", "1"), "AB=1\n"), "a fitting name did not start the child");
+        return nil;
+    end;
+    -- A programme that is not there does not replace the process: the
+    -- answer is the reason of the system, and the test goes on.  A spoiled
+    -- command runs nothing either.  Under WASI every command is refused.
+    function testReplaceProcessRefused(): Unit is
+        let missing: String := replaceProcess(makeCommand("/nonexistent/programme"), false);
+        if onWasi() then
+            assertTrue(equal(asSpan(&missing), "the command could not be run"), "WASI ran a programme in place of the process");
+        else
+            assertTrue(equal(asSpan(&missing), "No such file or directory"), "a missing programme gave another reason");
+        end if;
+        destroyString(missing);
+        let spoiled: String := replaceProcess(addEnvironment(makeCommand("/bin/sh"), "A=B", "1"), true);
+        assertTrue(equal(asSpan(&spoiled), "the command could not be run"), "a spoiled command gave another answer");
+        destroyString(spoiled);
+        return nil;
+    end;
+
+    -- With keep_environment the shell that replaces the test sees the
+    -- variable added and keeps the variables of this process: its exit
+    -- status, 0 only when both hold, is the test's.
+    function testReplaceProcessKeepsTheEnvironment(): Unit is
+        if onWasi() then
+            return nil;
+        end if;
+        var script: Span[Nat8, Static] := "test \"$HILDE_REPLACED\" = yes";
+        case environmentValue("PATH") of
+            when Some(value as path: String) do
+                destroyString(path);
+                script := "test \"$HILDE_REPLACED\" = yes && test -n \"$PATH\"";
+            when None do
+                skip;
+        end case;
+        let reason: String := replaceProcess(addEnvironment(shell(script), "HILDE_REPLACED", "yes"), true);
+        destroyString(reason);
+        assertTrue(false, "the shell did not replace the test");
+        return nil;
+    end;
+
+    -- The error output of its own: written, closed, and the stream of the
+    -- process still open, since a second one is written as well.
+    function testStandardStream(): Unit is
+        if onWasi() then
+            case standardStream(2) of
+                when Some(value as stream: FileDescriptor) do
+                    let closed: Bool := closeFile(stream);
+                    assertTrue(false, "WASI duplicated a descriptor");
+                when None do
+                    skip;
+            end case;
+            return nil;
+        end if;
+        var written: Index := 0;
+        var round: Index := 0;
+        while round < 2 do
+            case standardStream(2) of
+                when Some(value as stream: FileDescriptor) do
+                    var open: FileDescriptor := stream;
+                    assertTrue(fileNumber(&open) >= 3, "the duplicate is not one of the three streams");
+                    if writeAll(&!open, "standardStream: a line on the error output\n") then
+                        written := written + 1;
+                    end if;
+                    assertTrue(closeFile(open), "the duplicate did not close");
+                when None do
+                    assertTrue(false, "no duplicate of the error output");
+            end case;
+            round := round + 1;
+        end while;
+        assertTrue(written = 2, "the error output was closed by closing its duplicate");
+        case standardStream(0) of
+            when Some(value as input: FileDescriptor) do
+                assertTrue(closeFile(input), "the duplicate of the input did not close");
+            when None do
+                assertTrue(false, "no duplicate of the input");
+        end case;
+        return nil;
+    end;
+
+    -- The working directory is an absolute path, and what is there is a
+    -- directory whose time of change is after 1970: the time is read.
+    function testCurrentDirectoryAndModified(): Unit is
+        case currentDirectory() of
+            when Some(value as here: String) do
+                assertTrue(length(&here) > 0, "the working directory has a name");
+                assertTrue(nthByte(&here, 0) = '/', "the working directory is absolute");
+                case statusOf(asSpan(&here)) of
+                    when FileFound(status as found: FileStatus) do
+                        assertTrue(found.modified > 0, "the time of the last change is read");
+                        assertTrue(found.accessed > 0, "and of the last read");
+                        assertTrue(found.created >= 0, "a birth is 0 where the system keeps none");
+                        assertTrue(found.created <= found.modified, "and never after the last change");
+                    when FileMissing do
+                        assertTrue(false, "the working directory is there");
+                    when FileUnreadable do
+                        assertTrue(false, "the working directory can be looked at");
+                end case;
+                destroyString(here);
+            when None do
+                assertTrue(false, "the working directory is known");
+        end case;
+        return nil;
+    end;
+
+    -- Whether realPath of a path is the real path of the directory of the
+    -- test followed by tail; at the root, where WebAssembly runs the
+    -- tests, tail alone.
+    function realIs(path: Span[Nat8, Static], tail: Span[Nat8, Static]): Bool is
+        let found: Option[String] := realPath(path);
+        let base: Option[String] := realPath(".");
+        case found of
+            when Some(value as real: String) do
+                case base of
+                    when Some(value as here: String) do
+                        var expected: StringBuilder := makeStringBuilder();
+                        let at_root: Bool := equal(asSpan(&here), "/") and (spanLength(tail) > 0);
+                        if not at_root then
+                            writeString(&!expected, asSpan(&here));
+                        end if;
+                        writeString(&!expected, tail);
+                        let wanted: String := finalize(expected);
+                        let same: Bool := equal(asSpan(&real), asSpan(&wanted));
+                        if not same then
+                            printLn(asSpan(&real));
+                        end if;
+                        destroyString(wanted);
+                        destroyString(here);
+                        destroyString(real);
+                        return same;
+                    when None do
+                        destroyString(real);
+                        return false;
+                end case;
+            when None do
+                case base of
+                    when Some(value as here: String) do
+                        destroyString(here);
+                    when None do
+                        skip;
+                end case;
+                return false;
+        end case;
+    end;
+
+    -- Whether realPath names nothing for a path.
+    function noReal(path: Span[Nat8, Static]): Bool is
+        case realPath(path) of
+            when Some(value as real: String) do
+                printLn(asSpan(&real));
+                destroyString(real);
+                return false;
+            when None do
+                return true;
+        end case;
+    end;
+
+    -- realPath takes . and .. and every link out, and names nothing for a
+    -- path that is not there or a loop of links.  A link to the root is
+    -- the test after this one.
+    function testRealPath(): Unit is
+        assertTrue(createDirectory("file-test-real.dir"), "the test directory was made");
+        assertTrue(createDirectory("file-test-real.dir/sub"), "sub was made");
+        assertTrue(createSymlink("sub", "file-test-real.dir/link"), "a link to sub");
+        assertTrue(createSymlink("link/..", "file-test-real.dir/back"), "a link through a link");
+        assertTrue(createSymlink("loop", "file-test-real.dir/loop"), "a link to itself");
+        assertTrue(realIs("file-test-real.dir/sub", "/file-test-real.dir/sub"), "a directory");
+        assertTrue(realIs("file-test-real.dir/link", "/file-test-real.dir/sub"), "a link");
+        assertTrue(realIs("./file-test-real.dir//link/../sub/.", "/file-test-real.dir/sub"), "dots and slashes");
+        assertTrue(realIs("file-test-real.dir/back/sub/", "/file-test-real.dir/sub"), "a link whose target holds a link");
+        assertTrue(realIs(".", ""), "the working directory");
+        assertTrue(noReal("file-test-real.dir/missing"), "a name that is not there");
+        assertTrue(noReal("file-test-real.dir/loop"), "a loop of links");
+        assertTrue(noReal("file-test-real.dir/missing/.."), "a part that is not there before ..");
+        assertTrue(noReal(""), "the empty path");
+        assertTrue(removeFile("file-test-real.dir/loop"), "the loop was removed");
+        assertTrue(removeFile("file-test-real.dir/back"), "the link through a link was removed");
+        assertTrue(removeFile("file-test-real.dir/link"), "the link was removed");
+        assertTrue(removeDirectory("file-test-real.dir/sub"), "sub was removed");
+        assertTrue(removeDirectory("file-test-real.dir"), "the test directory was removed");
+        return nil;
+    end;
+
+    -- touchFile sets the times of a file that is there, and refuses a
+    -- name that is not there and a link, also one whose target is there.
+    function testTouchFile(): Unit is
+        let path: Span[Nat8, Static] := "file-test-touch.bin";
+        case openWrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                assertTrue(closeFile(opened), "the file was closed");
+            when None do
+                assertTrue(false, "the file could be made");
+        end case;
+        assertTrue(touchFile(path), "a file that is there is touched");
+        assertTrue(createSymlink("file-test-touch.bin", "file-test-touch.link"), "a link to the file");
+        assertTrue(not touchFile("file-test-touch.link"), "a link is not followed");
+        assertTrue(not touchFile("file-test-touch.missing"), "a name that is not there");
+        assertTrue(removeFile("file-test-touch.link"), "the link was removed");
+        assertTrue(removeFile(path), "the file was removed");
+        assertTrue(not touchFile(path), "a removed file is not touched");
+        return nil;
+    end;
+
+    -- A link to the root followed by .. stays at the root.
+    function testRealPathAboveTheRoot(): Unit is
+        assertTrue(createDirectory("file-test-root.dir"), "the test directory was made");
+        assertTrue(createSymlink("/", "file-test-root.dir/top"), "a link to the root");
+        case realPath("file-test-root.dir/top/..") of
+            when Some(value as top: String) do
+                assertTrue(equal(asSpan(&top), "/"), "the root above the root");
+                destroyString(top);
+            when None do
+                assertTrue(false, "the root is there");
+        end case;
+        assertTrue(removeFile("file-test-root.dir/top"), "the link to the root was removed");
+        assertTrue(removeDirectory("file-test-root.dir"), "the test directory was removed");
+        return nil;
+    end;
+    -- A tree is removed with what it holds; a link in it is removed as the
+    -- link, and what it leads to stays.
+    function testRemoveTree(): Unit is
+        assertTrue(createDirectory("file-test-tree.dir"), "the tree was made");
+        assertTrue(createDirectory("file-test-tree.dir/sub"), "a directory in it");
+        assertTrue(createDirectory("file-test-tree.kept"), "a directory beside it");
+        case openWrite("file-test-tree.dir/sub/file") of
+            when Some(value as opened: FileDescriptor) do
+                assertTrue(closeFile(opened), "a file in the tree");
+            when None do
+                assertTrue(false, "the file could be made");
+        end case;
+        case openWrite("file-test-tree.kept/file") of
+            when Some(value as opened: FileDescriptor) do
+                assertTrue(closeFile(opened), "a file beside the tree");
+            when None do
+                assertTrue(false, "the file beside could be made");
+        end case;
+        assertTrue(createSymlink("../file-test-tree.kept", "file-test-tree.dir/link"), "a link out of the tree");
+        assertTrue(removeTree("file-test-tree.dir"), "the tree was removed");
+        assertTrue(sameKind(kindOf("file-test-tree.dir"), kind_unknown), "it is gone");
+        assertTrue(sameKind(kindOf("file-test-tree.kept/file"), kind_regular), "what the link led to stays");
+        assertTrue(removeTree("file-test-tree.kept"), "the directory beside was removed");
+        assertTrue(removeTree("file-test-tree.none"), "a name that is not there is gone");
+        return nil;
+    end;
+
+    function loopback(): String is
+        var address: String := makeString(4, 0);
+        let first: Nat8 := 127;
+        let last: Nat8 := 1;
+        storeNth(&!address, 0, first);
+        storeNth(&!address, 3, last);
+        return address;
+    end;
+
+    -- Whether somebody takes a connection at the port of this machine.
+    function taken(number: Nat16): Bool is
+        let address: String := loopback();
+        case connectTcp(asSpan(&address), number, 5000) of
+            when Right(right as socket: FileDescriptor) do
+                destroyString(address);
+                return closeFile(socket);
+            when Left(left as failure: ConnectFailure) do
+                destroyString(address);
+                return false;
+        end case;
+    end;
+
+    -- A held port refuses connections until somebody listens at it, and a
+    -- second hold keeps it when the first is gone.  A port this process
+    -- holds is not one its parent handed over.
+    function testHeldPort(): Unit is
+        let address: String := loopback();
+        case holdTcpPort(asSpan(&address)) of
+            when Some(value as port: TcpPort) do
+                let number: Nat16 := tcpPortNumber(&port);
+                assertTrue(number > 0, "the port has a number");
+                assertFalse(taken(number), "nobody listens at a held port");
+                case inheritedTcpPort(number) of
+                    when Some(value as wrong: TcpPort) do
+                        assertTrue(releaseTcpPort(wrong) and false, "a port of this process is not inherited");
+                    when None do
+                        skip;
+                end case;
+                case shareTcpPort(&port) of
+                    when Some(value as second: TcpPort) do
+                        assertTrue(releaseTcpPort(port), "the first hold went");
+                        assertTrue(tcpPortNumber(&second) = number, "the second holds the same port");
+                        case listenAtTcpPort(second) of
+                            when Some(value as listener: TcpListener) do
+                                assertTrue(tcpListenerPort(&listener) = number, "the listener is at the port");
+                                assertTrue(taken(number), "it takes a connection");
+                                assertTrue(closeTcpListener(listener), "the listener closed");
+                                assertFalse(taken(number), "and nobody listens after it");
+                            when None do
+                                assertTrue(false, "a listener at the held port");
+                        end case;
+                    when None do
+                        assertTrue(releaseTcpPort(port) and false, "a second hold");
+                end case;
+            when None do
+                assertTrue(onWasi(), "a port can be held everywhere but under WASI");
+        end case;
+        destroyString(address);
+        return nil;
+    end;
+
+    -- How many descriptors this process has open, counted where Linux lists
+    -- them; the count itself takes one.
+    function openDescriptors(): Index is
+        var count: Index := 0;
+        case openDirectory("/proc/self/fd") of
+            when Some(value as opened: Directory) do
+                var directory: Directory := opened;
+                var going: Bool := true;
+                while going do
+                    case nextEntry(&!directory) of
+                        when Some(value as name: String) do
+                            destroyString(name);
+                            count := count + 1;
+                        when None do
+                            going := false;
+                    end case;
+                end while;
+                assertTrue(closeDirectory(directory), "the directory closed");
+            when None do
+                assertTrue(false, "Linux lists the descriptors of a process");
+        end case;
+        return count;
+    end;
+
+    -- Linux lets a second socket take a held port and refuses the first to
+    -- listen once the second does.  The held port is then let go: the
+    -- process has as many descriptors as before.
+    function testHeldPortThatCannotListen(): Unit is
+        if not equal(systemName(), "linux") then
+            return nil;
+        end if;
+        let before: Index := openDescriptors();
+        let address: String := loopback();
+        case holdTcpPort(asSpan(&address)) of
+            when Some(value as port: TcpPort) do
+                case listenTcp(asSpan(&address), tcpPortNumber(&port)) of
+                    when Some(value as other: TcpListener) do
+                        case listenAtTcpPort(port) of
+                            when Some(value as listener: TcpListener) do
+                                assertTrue(closeTcpListener(listener) and false, "two listeners at one port");
+                            when None do
+                                skip;
+                        end case;
+                        assertTrue(closeTcpListener(other), "the other listener closed");
+                    when None do
+                        assertTrue(releaseTcpPort(port) and false, "a second socket at the held port");
+                end case;
+            when None do
+                assertTrue(false, "a port is held");
+        end case;
+        destroyString(address);
+        assertTrue(openDescriptors() = before, "the port that could not listen is closed");
+        return nil;
+    end;
+
+    -- The child has the port as descriptor 4 and nothing above it; a child
+    -- of spawnProcess has no descriptor 4.  The shell fails to duplicate one
+    -- that is not open.
+    function testPortHandedToChild(): Unit is
+        let address: String := loopback();
+        case holdTcpPort(asSpan(&address)) of
+            when Some(value as port: TcpPort) do
+                assertTrue(endOf(spawnWithTcpPort(shell("(: <&4) 2>/dev/null && ! (: <&5) 2>/dev/null"), &port)) = 0, "descriptor 4 and no more");
+                assertTrue(endOf(spawnProcess(shell("! (: <&4) 2>/dev/null"))) = 0, "no descriptor 4 without a port");
+                assertTrue(endOf(spawnWithTcpPort(emptyEnvironment(shell("exit 0")), &port)) = -1, "an environment of its own is refused");
+                assertTrue(releaseTcpPort(port), "the port went");
+            when None do
+                assertTrue(onWasi(), "a port can be held everywhere but under WASI");
+        end case;
+        destroyString(address);
+        return nil;
+    end;
+
+    -- The exit code of the child, -1 when it did not start.
+    function endOf(started: Option[Running]): Int32 is
+        case started of
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let in_closed: Bool := closeFile(input);
+                let out_closed: Bool := closeFile(output);
+                let errors_closed: Bool := closeFile(errors);
+                return exitCode(waitProcess(process));
+            when None do
+                return -1;
+        end case;
+    end;
+end module body.

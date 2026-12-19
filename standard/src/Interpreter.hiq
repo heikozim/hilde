@@ -1,0 +1,446 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    appendSpan,
+    insertBack,
+    length,
+    nthRef,
+    removeLast,
+    destroyEmpty,
+    wholeSpan
+);
+import Standard.String (
+    String,
+    fromSpan,
+    asSpan,
+    destroyString
+);
+import Standard.Text (
+    equal
+);
+import Standard.File (
+    FileDescriptor,
+    openRead,
+    readAll,
+    closeFile
+);
+import Standard.Platform (
+    systemName
+);
+import Standard.SyntaxCommand (
+    targetOfPlatform
+);
+import Standard.SyntaxModules (
+    Search,
+    makeSearch,
+    destroySearch,
+    addGiven,
+    addText,
+    addDirectory,
+    findModules,
+    orderModules,
+    searchStopped,
+    faultInOrder,
+    faultPath,
+    faultName,
+    moduleTotal,
+    moduleName,
+    isGiven
+);
+import Standard.SyntaxCompile (
+    Compilation,
+    makeCompilation,
+    destroyCompilation,
+    compileBuiltIn,
+    compileFound,
+    compileEnd,
+    compilationRefused,
+    appendRefusalLine
+);
+import Standard.SyntaxInterp (
+    Interpreter as Run,
+    destroyInterpreter as destroyRun,
+    makeInterpreter,
+    interpretFunction,
+    interpreterStatus,
+    interpreterRefused,
+    interpreterOutput,
+    interpreterErrors,
+    interpreterMissing,
+    limitGroups,
+    limitSteps,
+    limitMemory,
+    limitTime,
+    giveInput
+);
+
+module body Standard.Interpreter is
+    record Capabilities: Free is
+        groups: Nat64;
+    end;
+
+    record Interpreter: Linear is
+        compilation: Compilation;
+        name: String;
+        groups: Nat64;
+        steps: Nat64;
+        bytes: Nat64;
+        milliseconds: Nat64;
+        refusal: Buffer[Nat8];
+        errors: Buffer[Nat8];
+    end;
+
+    -- The path the source is given under; the search reads the text in
+    -- place of a file.
+    constant source_path: Span[Nat8, Static] := "hosted/Hosted.hiq";
+
+    function makeCapabilities(): Capabilities is
+        return Capabilities(groups => 0);
+    end;
+
+    generic [R: Region]
+    function allowCapability(capabilities: Capabilities, group: Span[Nat8, R]): Capabilities is
+        let bit: Nat64 := groupBit(group);
+        if (bit = 0) or ((capabilities.groups / bit) % 2 = 1) then
+            return capabilities;
+        end if;
+        return Capabilities(groups => capabilities.groups + bit);
+    end;
+
+    generic [R: Region]
+    function capabilityTotal(capabilities: &[Capabilities, R]): Index is
+        var total: Index := 0;
+        var bit: Nat64 := 1;
+        while bit <= 16 do
+            if (capabilities->groups / bit) % 2 = 1 then
+                total := total + 1;
+            end if;
+            bit := bit * 2;
+        end while;
+        return total;
+    end;
+
+    -- The bit of a group, as the evaluator counts the groups; 0 for a
+    -- word that names none.
+    generic [R: Region]
+    function groupBit(group: Span[Nat8, R]): Nat64 is
+        if equal(group, "file") then
+            return 1;
+        end if;
+        if equal(group, "network") then
+            return 2;
+        end if;
+        if equal(group, "process") then
+            return 4;
+        end if;
+        if equal(group, "time") then
+            return 8;
+        end if;
+        if equal(group, "database") then
+            return 16;
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region, L: Region, C: Region]
+    function load(source: Span[Nat8, R], library: Span[Nat8, L], capabilities: &[Capabilities, C]): Either[String, Interpreter] is
+        var fault: Buffer[Nat8] := allocateEmpty();
+        var texts: Buffer[String] := allocateEmpty();
+        var k: Index := 0;
+        while (k < 7) and (length(&fault) = 0) do
+            let text: String := libraryText(library, libraryName(k), &!fault);
+            insertBack(&!texts, text);
+            k := k + 1;
+        end while;
+        if length(&fault) > 0 then
+            destroyTexts(texts);
+            let left: Either[String, Interpreter] := Left(left => fromSpan(wholeSpan(&fault)));
+            destroyFree(fault);
+            return left;
+        end if;
+        let system: Span[Nat8, Static] := targetOfPlatform(systemName());
+        var search: Search := makeSearch(system);
+        addGiven(&!search, "", source_path);
+        addText(&!search, source_path, source);
+        var standard: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!standard, library);
+        appendSpan(&!standard, "/standard/src");
+        addDirectory(&!search, wholeSpan(&standard));
+        destroyFree(standard);
+        var generated: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!generated, library);
+        appendSpan(&!generated, "/bindings/generated");
+        addDirectory(&!search, wholeSpan(&generated));
+        destroyFree(generated);
+        findModules(&!search);
+        if not searchStopped(&search) then
+            orderModules(&!search);
+        end if;
+        if searchStopped(&search) or faultInOrder(&search) then
+            appendSpan(&!fault, "the modules of the source were not found: ");
+            appendSpan(&!fault, faultName(&search));
+            appendSpan(&!fault, " ");
+            appendSpan(&!fault, faultPath(&search));
+            destroySearch(search);
+            destroyTexts(texts);
+            let left: Either[String, Interpreter] := Left(left => fromSpan(wholeSpan(&fault)));
+            destroyFree(fault);
+            return left;
+        end if;
+        var header: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!header, '\n');
+        appendSpan(&!header, textAt(&texts, 0));
+        insertBack(&!header, '\n');
+        var compilation: Compilation := makeCompilation(system, wholeSpan(&header));
+        destroyFree(header);
+        compilation := compiledBuiltIn(compilation, &texts, 1);
+        compilation := compiledBuiltIn(compilation, &texts, 3);
+        compilation := compiledBuiltIn(compilation, &texts, 5);
+        destroyTexts(texts);
+        var nth_module: Index := 0;
+        var given: String := fromSpan("");
+        while nth_module < moduleTotal(&search) do
+            if isGiven(&search, nth_module) then
+                destroyString(given);
+                given := fromSpan(moduleName(&search, nth_module));
+            end if;
+            compilation := compileFound(compilation, &search, nth_module);
+            nth_module := nth_module + 1;
+        end while;
+        destroySearch(search);
+        compilation := compileEnd(compilation, asSpan(&given), "");
+        if compilationRefused(&compilation) then
+            appendRefusalLine(&compilation, &!fault);
+            destroyCompilation(compilation);
+            destroyString(given);
+            let left: Either[String, Interpreter] := Left(left => fromSpan(wholeSpan(&fault)));
+            destroyFree(fault);
+            return left;
+        end if;
+        destroyFree(fault);
+        let loaded: Interpreter := Interpreter(
+            compilation => compilation,
+            name => given,
+            groups => capabilities->groups,
+            steps => 0,
+            bytes => 0,
+            milliseconds => 0,
+            refusal => allocateEmpty(),
+            errors => allocateEmpty()
+        );
+        let right: Either[String, Interpreter] := Right(right => loaded);
+        return right;
+    end;
+
+    -- The files of the library a compilation needs: the header of the
+    -- runtime, then the interface and the body of each built-in module.
+    function libraryName(nth: Index): Span[Nat8, Static] is
+        case nth of
+            when 0 do
+                return "/lib/prelude.h";
+            when 1 do
+                return "/lib/builtin/Pervasive.hih";
+            when 2 do
+                return "/lib/builtin/Pervasive.hiq";
+            when 3 do
+                return "/lib/builtin/Memory.hih";
+            when 4 do
+                return "/lib/builtin/Memory.hiq";
+            when 5 do
+                return "/lib/builtin/Array.hih";
+            when _ do
+                return "/lib/builtin/Array.hiq";
+        end case;
+    end;
+
+    -- The text of a file of the library, or an empty one with the fault
+    -- appended to fault.
+    generic [L: Region, F: Region]
+    function libraryText(library: Span[Nat8, L], name: Span[Nat8, Static], fault: &![Buffer[Nat8], F]): String is
+        var path: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!path, library);
+        appendSpan(&!path, name);
+        let opened: Option[FileDescriptor] := openRead(wholeSpan(&path));
+        case opened of
+            when Some(value as file: FileDescriptor) do
+                var held: FileDescriptor := file;
+                let read: Option[String] := readAll(&!held);
+                ignore(closeFile(held));
+                case read of
+                    when Some(value as text: String) do
+                        destroyFree(path);
+                        return text;
+                    when None do
+                        appendSpan(&~fault, "a file of the library could not be read: ");
+                        appendSpan(&~fault, wholeSpan(&path));
+                        destroyFree(path);
+                        return fromSpan("");
+                end case;
+            when None do
+                appendSpan(&~fault, "a file of the library could not be opened: ");
+                appendSpan(&~fault, wholeSpan(&path));
+                destroyFree(path);
+                return fromSpan("");
+        end case;
+    end;
+
+    generic [T: Region]
+    function textAt(texts: &[Buffer[String], T], nth: Index): Span[Nat8, T] is
+        return asSpan(nthRef(texts, nth));
+    end;
+
+    -- A built-in module, its interface the text at nth and its body the
+    -- one after it, each with a line end before and after it as the
+    -- compiler holds them.
+    generic [T: Region]
+    function compiledBuiltIn(compilation: Compilation, texts: &[Buffer[String], T], nth: Index): Compilation is
+        var interface_text: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!interface_text, '\n');
+        appendSpan(&!interface_text, textAt(texts, nth));
+        insertBack(&!interface_text, '\n');
+        var body_text: Buffer[Nat8] := allocateEmpty();
+        insertBack(&!body_text, '\n');
+        appendSpan(&!body_text, textAt(texts, nth + 1));
+        insertBack(&!body_text, '\n');
+        let compiled: Compilation := compileBuiltIn(compilation, wholeSpan(&interface_text), wholeSpan(&body_text));
+        destroyFree(interface_text);
+        destroyFree(body_text);
+        return compiled;
+    end;
+
+    function destroyTexts(texts: Buffer[String]): Unit is
+        var left: Buffer[String] := texts;
+        while length(&left) > 0 do
+            destroyString(removeLast(&!left));
+        end while;
+        destroyEmpty(left);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setStepBudget(interpreter: &![Interpreter, R], steps: Nat64): Unit is
+        interpreter->steps := steps;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setMemoryBudget(interpreter: &![Interpreter, R], bytes: Nat64): Unit is
+        interpreter->bytes := bytes;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setTimeBudget(interpreter: &![Interpreter, R], milliseconds: Nat64): Unit is
+        interpreter->milliseconds := milliseconds;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, A: Region, O: Region]
+    function call(interpreter: &![Interpreter, R], name: Span[Nat8, S], argument: Span[Nat8, A], out: &![Buffer[Nat8], O]): Option[Int32] is
+        clearBuffer(refusalMut(&~interpreter));
+        clearBuffer(errorsMut(&~interpreter));
+        var run: Run := makeInterpreter();
+        limitGroups(&!run, interpreter->groups);
+        if interpreter->steps > 0 then
+            limitSteps(&!run, interpreter->steps);
+        end if;
+        if interpreter->bytes >= 65536 then
+            limitMemory(&!run, interpreter->bytes);
+        end if;
+        if (interpreter->milliseconds > 0) and (interpreter->milliseconds <= 86400000) then
+            limitTime(&!run, interpreter->milliseconds);
+        end if;
+        giveInput(&!run, argument);
+        runIn(&!run, &interpreter, name);
+        if interpreterRefused(&run) then
+            appendSpan(refusalMut(&~interpreter), interpreterMissing(&run));
+            destroyRun(run);
+            let none: Option[Int32] := None();
+            return none;
+        end if;
+        appendSpan(out, interpreterOutput(&run));
+        appendSpan(errorsMut(&~interpreter), interpreterErrors(&run));
+        let status: Index := interpreterStatus(&run);
+        destroyRun(run);
+        let some: Option[Int32] := Some(value => statusOf(status));
+        return some;
+    end;
+
+    generic [I: Region, R: Region, S: Region]
+    function runIn(run: &![Run, I], interpreter: &[Interpreter, R], name: Span[Nat8, S]): Unit is
+        let compilation: &[Compilation, R] := &(interpreter->compilation);
+        let module_name: &[String, R] := &(interpreter->name);
+        interpretFunction(run, compilation, asSpan(module_name), name, 0);
+        return nil;
+    end;
+
+    -- A status of 0 to 255 as an Int32.
+    function statusOf(status: Index): Int32 is
+        var left: Index := status;
+        var result: Int32 := 0;
+        while (left > 0) and (result < 255) do
+            result := result + 1;
+            left := left - 1;
+        end while;
+        return result;
+    end;
+
+    generic [T: Region]
+    function clearBuffer(buffer: &![Buffer[Nat8], T]): Unit is
+        while length(&~buffer) > 0 do
+            ignore(removeLast(&~buffer));
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function refusalMut(interpreter: &![Interpreter, R]): &![Buffer[Nat8], R] is
+        return &!(interpreter->refusal);
+    end;
+
+    generic [R: Region]
+    function errorsMut(interpreter: &![Interpreter, R]): &![Buffer[Nat8], R] is
+        return &!(interpreter->errors);
+    end;
+
+    generic [R: Region]
+    function refused(interpreter: &[Interpreter, R]): Bool is
+        return length(&(interpreter->refusal)) > 0;
+    end;
+
+    generic [R: Region]
+    function refusal(interpreter: &[Interpreter, R]): Span[Nat8, R] is
+        return wholeSpan(&(interpreter->refusal));
+    end;
+
+    generic [R: Region]
+    function errorOutput(interpreter: &[Interpreter, R]): Span[Nat8, R] is
+        return wholeSpan(&(interpreter->errors));
+    end;
+
+    function destroyInterpreter(interpreter: Interpreter): Unit is
+        let {
+            compilation: Compilation,
+            name: String,
+            groups: Nat64,
+            steps: Nat64,
+            bytes: Nat64,
+            milliseconds: Nat64,
+            refusal as refusal_text: Buffer[Nat8],
+            errors as error_text: Buffer[Nat8]
+        } := interpreter;
+        destroyCompilation(compilation);
+        destroyString(name);
+        destroyFree(refusal_text);
+        destroyFree(error_text);
+        return nil;
+    end;
+end module body.

@@ -1,0 +1,3762 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The work is done on the tokens, without the trivia, so a string, a
+-- comment or a name inside another name is never touched by accident.
+-- Each declaration is read for the names it binds, and a bare name then
+-- resolves to one of them, to a constant or function the file declares or
+-- imports, or to something that stays.  A slot and a function may share a
+-- name, so a name after a period stays: the receiver decides what it
+-- means.  Tokens and not the syntax tree: a test that is meant not to
+-- parse has variables too.
+--
+-- Names are interned, and every table keyed by a name is a row of slots
+-- per name.  A table that lives for one file or one segment is told apart
+-- from an older one by a stamp, so nothing has to be cleared.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length,
+    nth,
+    nthRef,
+    storeNth,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    removeLast
+);
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    asSpan
+);
+import Standard.Text (
+    equal,
+    substring,
+    trim,
+    endsWith
+);
+import Standard.Order (
+    TotalOrder
+);
+import Standard.Sort (
+    sort
+);
+import Standard.Interner (
+    Interner,
+    makeInterner,
+    destroyInterner,
+    intern,
+    find,
+    nameOf,
+    size
+);
+import Standard.SyntaxToken (
+    Token,
+    TokenKind,
+    LeftParen,
+    RightParen,
+    LeftBracket,
+    RightBracket,
+    LeftCurly,
+    RightCurly,
+    ModuleKeyword,
+    BodyKeyword,
+    ImportKeyword,
+    AsKeyword,
+    ConstantKeyword,
+    TypeKeyword,
+    FunctionKeyword,
+    GenericKeyword,
+    RecordKeyword,
+    UnionKeyword,
+    WhenKeyword,
+    TypeclassKeyword,
+    InstanceKeyword,
+    MethodKeyword,
+    ElseKeyword,
+    LetKeyword,
+    VarKeyword,
+    ForKeyword,
+    DoKeyword,
+    BorrowKeyword,
+    PragmaKeyword,
+    RaiseKeyword,
+    Colon,
+    Comma,
+    Period,
+    HyphenRight,
+    RightArrow,
+    Bar,
+    RangeStart,
+    StringConstant,
+    TripleStringConstant,
+    DecConstant,
+    HexConstant,
+    BinConstant,
+    OctConstant,
+    CharConstant,
+    FloatConstant,
+    Identifier,
+    EndOfFile,
+    Unknown,
+    kindNumber,
+    tokenKind,
+    tokenText,
+    tokenOffset,
+    tokenLength,
+    isTrivia,
+    sameKind
+);
+import Standard.SyntaxLexer (
+    TokenList,
+    lexSource,
+    tokenCount,
+    tokenAt,
+    destroyTokens
+);
+import Standard.File (
+    FileDescriptor,
+    Directory,
+    openRead,
+    openWrite,
+    readAll,
+    writeAll,
+    closeFile,
+    openDirectory,
+    nextEntry,
+    closeDirectory,
+    kindOfTarget,
+    kind_unknown,
+    kind_directory,
+    sameKind as sameFileKind
+);
+import Standard.Json (
+    Json,
+    JsonError,
+    JsonKind,
+    JsonString,
+    JsonArray,
+    JsonObject,
+    readJson,
+    destroyJson,
+    kindAt,
+    stringAt,
+    countAt
+);
+
+module body Standard.SyntaxRename is
+    -- The kinds of a renamed name, in the order the plan sorts them.
+    constant kind_variable: Index := 1;
+    constant kind_parameter: Index := 2;
+    constant kind_constant: Index := 3;
+    constant kind_function: Index := 4;
+    constant kind_type: Index := 5;
+
+    -- The mark of a token: its kind plus the flags below.
+    constant flag_declares: Index := 8;
+    constant flag_expands: Index := 16;
+    constant flag_keeps: Index := 32;
+
+    -- A symbol no name has.
+    constant no_symbol: Index := 4294967295;
+
+    -- The slots of a name: whether a function or method is called so, its
+    -- two forms, and the values and stamps of the tables of a run.
+    constant stride: Index := 19;
+    constant slot_callable: Index := 0;
+    constant slot_snake: Index := 1;
+    constant slot_camel: Index := 2;
+    constant slot_visible: Index := 3;
+    constant slot_binder: Index := 5;
+    constant slot_other: Index := 7;
+    constant slot_seen: Index := 9;
+    constant slot_kept: Index := 11;
+    constant slot_pair: Index := 13;
+    constant slot_extra: Index := 15;
+    constant slot_present: Index := 17;
+    constant slot_head: Index := 18;
+
+    -- The fields of a token in the list of a unit, four in all.
+    constant token_stride: Index := 4;
+
+    -- The fields of a position of a plan: block (negative for none), line,
+    -- column, kind, declares, expands, alive; and its texts: file, old,
+    -- new.
+    constant planned_stride: Index := 7;
+    constant planned_texts: Index := 3;
+
+    -- What a whole run knows: the names, their slots, and the lists of the
+    -- constants of each module, as pairs of a name and the next pair plus
+    -- one.
+    record Tables: Linear is
+        names: Interner;
+        slots: Buffer[Index];
+        lists: Buffer[Index];
+        stamp: Index;
+    end;
+
+    function makeTables(): Tables is
+        return Tables(names => makeInterner(), slots => allocateEmpty(), lists => allocateEmpty(), stamp => 0);
+    end;
+
+    function destroyTables(tables: Tables): Unit is
+        let { names: Interner, slots: Buffer[Index], lists: Buffer[Index], stamp: Index } := tables;
+        destroyInterner(names);
+        destroyFree(slots);
+        destroyFree(lists);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function namesMut(tables: &![Tables, R]): &![Interner, R] is
+        return &!(tables->names);
+    end;
+
+    generic [R: Region]
+    function namesRead(tables: &[Tables, R]): &[Interner, R] is
+        return &(tables->names);
+    end;
+
+    generic [R: Region]
+    function slotsMut(tables: &![Tables, R]): &![Buffer[Index], R] is
+        return &!(tables->slots);
+    end;
+
+    generic [R: Region]
+    function slotsRead(tables: &[Tables, R]): &[Buffer[Index], R] is
+        return &(tables->slots);
+    end;
+
+    generic [R: Region]
+    function listsMut(tables: &![Tables, R]): &![Buffer[Index], R] is
+        return &!(tables->lists);
+    end;
+
+    generic [R: Region]
+    function listsRead(tables: &[Tables, R]): &[Buffer[Index], R] is
+        return &(tables->lists);
+    end;
+
+    -- A stamp no table has used yet.
+    generic [R: Region]
+    function nextStamp(tables: &![Tables, R]): Index is
+        let next: Index := tables->stamp + 1;
+        tables->stamp := next;
+        return next;
+    end;
+
+    generic [R: Region]
+    function slotRead(tables: &[Tables, R], symbol: Index, slot: Index): Index is
+        if symbol >= no_symbol then
+            return 0;
+        end if;
+        let place: Index := (symbol * stride) + slot;
+        let slots: &[Buffer[Index], R] := slotsRead(tables);
+        if place < length(slots) then
+            return nth(slots, place);
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function slotWrite(tables: &![Tables, R], symbol: Index, slot: Index, value: Index): Unit is
+        if symbol >= no_symbol then
+            return nil;
+        end if;
+        let place: Index := (symbol * stride) + slot;
+        let slots: &![Buffer[Index], R] := slotsMut(tables);
+        while length(&~slots) <= place do
+            insertBack(&~slots, 0);
+        end while;
+        storeNth(slots, place, value);
+        return nil;
+    end;
+
+    -- A table of one stamp holds a value at the slot and the stamp after it.
+    generic [R: Region]
+    function stamped(tables: &[Tables, R], symbol: Index, slot: Index, stamp: Index): Bool is
+        return slotRead(tables, symbol, slot + 1) = stamp;
+    end;
+
+    generic [R: Region]
+    function setStamped(tables: &![Tables, R], symbol: Index, slot: Index, stamp: Index, value: Index): Unit is
+        slotWrite(&~tables, symbol, slot, value);
+        slotWrite(&~tables, symbol, slot + 1, stamp);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function symbolOf(tables: &![Tables, R], text: Span[Nat8, S]): Index is
+        if spanLength(text) = 0 then
+            return no_symbol;
+        end if;
+        return intern(namesMut(&~tables), text);
+    end;
+
+    -- The symbol of a text the names already hold, or no_symbol.
+    generic [R: Region, S: Region]
+    function foundSymbol(tables: &[Tables, R], text: Span[Nat8, S]): Index is
+        if spanLength(text) = 0 then
+            return no_symbol;
+        end if;
+        case find(namesRead(tables), text) of
+            when Some(value as symbol: Index) do
+                return symbol;
+            when None do
+                return no_symbol;
+        end case;
+    end;
+
+    generic [R: Region, O: Region]
+    function appendName(tables: &[Tables, R], symbol: Index, out: &![Buffer[Nat8], O]): Unit is
+        let names: &[Interner, R] := namesRead(tables);
+        if symbol < size(names) then
+            appendSpan(&~out, nameOf(names, symbol));
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function isCallable(tables: &[Tables, R], symbol: Index): Bool is
+        return slotRead(tables, symbol, slot_callable) = 1;
+    end;
+
+    ---
+    --- The forms of a name
+    ---
+
+    function isUpper(byte: Nat8): Bool is
+        return (byte >= 'A') and (byte <= 'Z');
+    end;
+
+    function isLower(byte: Nat8): Bool is
+        return (byte >= 'a') and (byte <= 'z');
+    end;
+
+    function isFigure(byte: Nat8): Bool is
+        return (byte >= '0') and (byte <= '9');
+    end;
+
+    function smaller(byte: Nat8): Nat8 is
+        if isUpper(byte) then
+            return byte + 32;
+        end if;
+        return byte;
+    end;
+
+    function larger(byte: Nat8): Nat8 is
+        if isLower(byte) then
+            return byte - 32;
+        end if;
+        return byte;
+    end;
+
+    generic [N: Region, O: Region]
+    function appendSnake(name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit is
+        let n: Index := spanLength(name);
+        var i: Index := 0;
+        while i < n do
+            let byte: Nat8 := name[i];
+            if isUpper(byte) then
+                if i > 0 then
+                    let before: Nat8 := name[i - 1];
+                    var starts: Bool := isLower(before) or isFigure(before);
+                    if isUpper(before) and ((i + 1) < n) then
+                        if isLower(name[i + 1]) then
+                            starts := true;
+                        end if;
+                    end if;
+                    if starts then
+                        insertBack(&~out, '_');
+                    end if;
+                end if;
+                insertBack(&~out, smaller(byte));
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [N: Region, O: Region]
+    function appendCamel(name: Span[Nat8, N], out: &![Buffer[Nat8], O]): Unit is
+        let n: Index := spanLength(name);
+        var first_stop: Index := 0;
+        while (first_stop < n) and (name[first_stop] /= '_') do
+            first_stop := first_stop + 1;
+        end while;
+        if first_stop = n then
+            appendSpan(&~out, name);
+            return nil;
+        end if;
+        if first_stop > 0 then
+            insertBack(&~out, smaller(name[0]));
+            appendSpan(&~out, substring(name, 1, first_stop));
+        end if;
+        var start: Index := first_stop + 1;
+        while start <= n do
+            var stop: Index := start;
+            while (stop < n) and (name[stop] /= '_') do
+                stop := stop + 1;
+            end while;
+            if stop > start then
+                if isFigure(name[start]) then
+                    insertBack(&~out, '_');
+                    appendSpan(&~out, substring(name, start, stop));
+                else
+                    insertBack(&~out, larger(name[start]));
+                    appendSpan(&~out, substring(name, start + 1, stop));
+                end if;
+            end if;
+            start := stop + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The symbol of the form a name of the kind takes, kept once made.
+    generic [R: Region]
+    function styledSymbol(tables: &![Tables, R], symbol: Index, kind: Index): Index is
+        if symbol >= no_symbol then
+            return no_symbol;
+        end if;
+        var slot: Index := slot_snake;
+        if kind = kind_function then
+            slot := slot_camel;
+        end if;
+        let cached: Index := slotRead(&~tables, symbol, slot);
+        if cached > 0 then
+            return cached - 1;
+        end if;
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendName(&~tables, symbol, &!text);
+        var styled: Buffer[Nat8] := allocateEmpty();
+        if kind = kind_function then
+            appendCamel(wholeSpan(&text), &!styled);
+        else
+            appendSnake(wholeSpan(&text), &!styled);
+        end if;
+        let made: Index := symbolOf(&~tables, wholeSpan(&styled));
+        destroyFree(styled);
+        destroyFree(text);
+        slotWrite(&~tables, symbol, slot, made + 1);
+        return made;
+    end;
+
+    generic [N: Region]
+    function followsSnake(name: Span[Nat8, N]): Bool is
+        var styled: Buffer[Nat8] := allocateEmpty();
+        appendSnake(name, &!styled);
+        let same: Bool := equal(wholeSpan(&styled), name);
+        destroyFree(styled);
+        return same;
+    end;
+
+    generic [N: Region]
+    function followsCamel(name: Span[Nat8, N]): Bool is
+        if spanLength(name) = 0 then
+            return false;
+        end if;
+        if isUpper(name[0]) then
+            return false;
+        end if;
+        var styled: Buffer[Nat8] := allocateEmpty();
+        appendCamel(name, &!styled);
+        let same: Bool := equal(wholeSpan(&styled), name);
+        destroyFree(styled);
+        return same;
+    end;
+
+    generic [N: Region]
+    function followsPascal(name: Span[Nat8, N]): Bool is
+        let n: Index := spanLength(name);
+        if n = 0 then
+            return false;
+        end if;
+        if not isUpper(name[0]) then
+            return false;
+        end if;
+        var i: Index := 1;
+        while i < n do
+            if name[i] = '_' then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [N: Region]
+    function nameFits(name: Span[Nat8, N], kind: Index): Bool is
+        if spanLength(name) = 0 then
+            return false;
+        end if;
+        if not readsAsName(name) then
+            return false;
+        end if;
+        if kind = kind_function then
+            return followsCamel(name);
+        end if;
+        if kind = kind_type then
+            return followsPascal(name);
+        end if;
+        return followsSnake(name);
+    end;
+
+    generic [P: Region, O: Region, N: Region, B: Region]
+    function appendRenameMessage(path: Span[Nat8, P], old: Span[Nat8, O], new: Span[Nat8, N], taken: Bool,
+        out: &![Buffer[Nat8], B]): Unit is
+        appendSpan(&~out, path);
+        appendSpan(&~out, ": ");
+        appendSpan(&~out, old);
+        appendSpan(&~out, " -> ");
+        appendSpan(&~out, new);
+        if taken then
+            appendSpan(&~out, ", the name is taken");
+        else
+            appendSpan(&~out, ", not a name");
+        end if;
+        return nil;
+    end;
+
+    -- Whether the lexer reads the text as one name and nothing else.
+    generic [S: Region]
+    function readsAsName(text: Span[Nat8, S]): Bool is
+        let list: TokenList[S] := lexSource(text);
+        let count: Index := tokenCount(&list);
+        var names: Index := 0;
+        var others: Index := 0;
+        var i: Index := 0;
+        while i < count do
+            let kind: TokenKind := tokenKind(tokenAt(&list, i));
+            if sameKind(kind, Identifier()) then
+                names := names + 1;
+            else if not (isTrivia(kind) or sameKind(kind, EndOfFile())) then
+                others := others + 1;
+            end if;
+            i := i + 1;
+        end while;
+        destroyTokens(list);
+        return (names = 1) and (others = 0);
+    end;
+
+    generic [R: Region]
+    function symbolReadsAsName(tables: &[Tables, R], symbol: Index): Bool is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendName(tables, symbol, &!text);
+        let reads: Bool := readsAsName(wholeSpan(&text));
+        destroyFree(text);
+        return reads;
+    end;
+
+    ---
+    --- Tokens
+    ---
+
+    -- The tokens of a unit without the trivia and the end, four numbers
+    -- each: the kind, the first byte, the byte after the last, and the
+    -- symbol of a name.  False when a byte begins no token.
+    generic [R: Region, S: Region, B: Region]
+    function lexUnit(tables: &![Tables, R], source: Span[Nat8, S], toks: &![Buffer[Index], B]): Bool is
+        let list: TokenList[S] := lexSource(source);
+        let count: Index := tokenCount(&list);
+        var good: Bool := true;
+        var i: Index := 0;
+        while i < count do
+            let token: Token[S] := tokenAt(&list, i);
+            let kind: TokenKind := tokenKind(token);
+            if sameKind(kind, Unknown()) then
+                good := false;
+            else if not (isTrivia(kind) or sameKind(kind, EndOfFile())) then
+                insertBack(&~toks, kindNumber(kind));
+                insertBack(&~toks, tokenOffset(token));
+                insertBack(&~toks, tokenOffset(token) + tokenLength(token));
+                if sameKind(kind, Identifier()) then
+                    insertBack(&~toks, symbolOf(&~tables, tokenText(token)));
+                else
+                    insertBack(&~toks, no_symbol);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        destroyTokens(list);
+        return good;
+    end;
+
+    generic [B: Region]
+    function tokenTotal(toks: &[Buffer[Index], B]): Index is
+        return length(toks) / token_stride;
+    end;
+
+    -- The kind of token j, the end when there is none.
+    generic [B: Region]
+    function kindOf(toks: &[Buffer[Index], B], j: Index): Index is
+        if j < tokenTotal(toks) then
+            return nth(toks, j * token_stride);
+        end if;
+        return kindNumber(EndOfFile());
+    end;
+
+    generic [B: Region]
+    function isKind(toks: &[Buffer[Index], B], j: Index, kind: TokenKind): Bool is
+        return kindOf(toks, j) = kindNumber(kind);
+    end;
+
+    -- The kind of the token before j, the end before the first.
+    generic [B: Region]
+    function isKindBefore(toks: &[Buffer[Index], B], j: Index, kind: TokenKind): Bool is
+        if j = 0 then
+            return sameKind(kind, EndOfFile());
+        end if;
+        return isKind(toks, j - 1, kind);
+    end;
+
+    generic [B: Region]
+    function isName(toks: &[Buffer[Index], B], j: Index): Bool is
+        return isKind(toks, j, Identifier());
+    end;
+
+    generic [B: Region]
+    function startOf(toks: &[Buffer[Index], B], j: Index): Index is
+        return nth(toks, (j * token_stride) + 1);
+    end;
+
+    generic [B: Region]
+    function stopOf(toks: &[Buffer[Index], B], j: Index): Index is
+        return nth(toks, (j * token_stride) + 2);
+    end;
+
+    -- Where the compiler's lexer says a token begins: at the closing quote
+    -- of a string or the closing quotes of a docstring.
+    generic [B: Region]
+    function placeOf(toks: &[Buffer[Index], B], j: Index): Index is
+        if isKind(toks, j, StringConstant()) then
+            return stopOf(toks, j) - 1;
+        end if;
+        if isKind(toks, j, TripleStringConstant()) then
+            return stopOf(toks, j) - 3;
+        end if;
+        return startOf(toks, j);
+    end;
+
+    -- The text of a token as the compiler's lexer gives it: the closing
+    -- quotes of a string or docstring, the bytes of any other token.
+    generic [S: Region, B: Region]
+    function lexemeOf(source: Span[Nat8, S], toks: &[Buffer[Index], B], j: Index): Span[Nat8, S] is
+        return substring(source, placeOf(toks, j), stopOf(toks, j));
+    end;
+
+    generic [R: Region, S: Region, B: Region]
+    function symbolAt(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B], j: Index): Index is
+        let raw: Index := nth(toks, (j * token_stride) + 3);
+        if raw < no_symbol then
+            return raw;
+        end if;
+        return symbolOf(&~tables, lexemeOf(source, toks, j));
+    end;
+
+    -- Two tokens of one kind; constants and the start of a range compare
+    -- their texts too, names and strings do not.
+    generic [S: Region, T: Region, B: Region, C: Region]
+    function sameToken(left_source: Span[Nat8, S], left: &[Buffer[Index], B], i: Index,
+        right_source: Span[Nat8, T], right: &[Buffer[Index], C], j: Index): Bool is
+        let kind: Index := kindOf(left, i);
+        if kind /= kindOf(right, j) then
+            return false;
+        end if;
+        let payload: Bool := (kind = kindNumber(DecConstant())) or (kind = kindNumber(HexConstant()))
+            or (kind = kindNumber(BinConstant())) or (kind = kindNumber(OctConstant()))
+            or (kind = kindNumber(CharConstant())) or (kind = kindNumber(FloatConstant()))
+            or (kind = kindNumber(RangeStart()));
+        if not payload then
+            return true;
+        end if;
+        return equal(lexemeOf(left_source, left, i), lexemeOf(right_source, right, j));
+    end;
+
+    -- The first byte of each line of a source.
+    generic [S: Region, O: Region]
+    function appendLineStarts(source: Span[Nat8, S], starts: &![Buffer[Index], O]): Unit is
+        insertBack(&~starts, 0);
+        var i: Index := 0;
+        while i < spanLength(source) do
+            if source[i] = '\n' then
+                insertBack(&~starts, i + 1);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The line of a byte, counted from 1: the last line start at or
+    -- before it.
+    generic [O: Region]
+    function lineOf(starts: &[Buffer[Index], O], offset: Index): Index is
+        var low: Index := 0;
+        var high: Index := length(starts);
+        while (high - low) > 1 do
+            let middle: Index := (low + high) / 2;
+            if nth(starts, middle) <= offset then
+                low := middle;
+            else
+                high := middle;
+            end if;
+        end while;
+        return low + 1;
+    end;
+
+    generic [O: Region]
+    function columnOf(starts: &[Buffer[Index], O], offset: Index): Index is
+        return (offset - nth(starts, lineOf(starts, offset) - 1)) + 1;
+    end;
+
+    -- Adds an amount to the number at a place.
+    generic [R: Region]
+    function addTo(numbers: &![Buffer[Index], R], place: Index, amount: Index): Unit is
+        let sum: Index := nth(&~numbers, place) + amount;
+        storeNth(numbers, place, sum);
+        return nil;
+    end;
+
+    ---
+    --- Marks
+    ---
+
+    generic [M: Region]
+    function kindMarked(marks: &[Buffer[Index], M], j: Index): Index is
+        return nth(marks, j) % 8;
+    end;
+
+    generic [M: Region]
+    function hasFlag(marks: &[Buffer[Index], M], j: Index, flag: Index): Bool is
+        return ((nth(marks, j) / flag) % 2) = 1;
+    end;
+
+    generic [M: Region]
+    function setFlag(marks: &![Buffer[Index], M], j: Index, flag: Index): Unit is
+        if j >= length(&~marks) then
+            return nil;
+        end if;
+        let mark: Index := nth(&~marks, j);
+        if ((mark / flag) % 2) = 0 then
+            storeNth(&~marks, j, mark + flag);
+        end if;
+        return nil;
+    end;
+
+    generic [M: Region]
+    function setKind(marks: &![Buffer[Index], M], j: Index, kind: Index): Unit is
+        if j >= length(&~marks) then
+            return nil;
+        end if;
+        let mark: Index := nth(&~marks, j);
+        storeNth(marks, j, (mark - (mark % 8)) + kind);
+        return nil;
+    end;
+
+    -- The new symbol of a token: the form its kind takes, a variable when
+    -- it has none.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function newSymbolAt(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &[Buffer[Index], M], j: Index): Index is
+        var kind: Index := kindMarked(marks, j);
+        if kind = 0 then
+            kind := kind_variable;
+        end if;
+        let symbol: Index := symbolAt(&~tables, source, toks, j);
+        return styledSymbol(&~tables, symbol, kind);
+    end;
+
+    -- What becomes of a name: 0 it stays, 1 it is renamed, 2 it is written
+    -- out as the slot and the new variable; 3 for a token that is no name.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function changeAt(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &[Buffer[Index], M], j: Index): Index is
+        if not isName(toks, j) then
+            return 3;
+        end if;
+        let old_symbol: Index := symbolAt(&~tables, source, toks, j);
+        let new_symbol: Index := newSymbolAt(&~tables, source, toks, marks, j);
+        if hasFlag(marks, j, flag_expands) and (new_symbol /= old_symbol) then
+            return 2;
+        end if;
+        if (kindMarked(marks, j) > 0) and (new_symbol /= old_symbol) then
+            return 1;
+        end if;
+        return 0;
+    end;
+
+    ---
+    --- What the files declare
+    ---
+
+    -- The dotted name that starts at token i, appended; the token after it.
+    generic [S: Region, B: Region, O: Region]
+    function dotted(source: Span[Nat8, S], toks: &[Buffer[Index], B], i: Index, out: &![Buffer[Nat8], O]): Index is
+        var j: Index := i;
+        var first: Bool := true;
+        var done: Bool := false;
+        while (not done) and isName(toks, j) do
+            if not first then
+                insertBack(&~out, '.');
+            end if;
+            appendSpan(&~out, substring(source, startOf(toks, j), stopOf(toks, j)));
+            first := false;
+            if isKind(toks, j + 1, Period()) then
+                j := j + 2;
+            else
+                j := j + 1;
+                done := true;
+            end if;
+        end while;
+        return j;
+    end;
+
+    -- The directory part of a path, as the compiler's Filename.dirname
+    -- gives it.
+    generic [P: Region, O: Region]
+    function appendDirname(path: Span[Nat8, P], out: &![Buffer[Nat8], O]): Unit is
+        let n: Index := spanLength(path);
+        if n = 0 then
+            insertBack(&~out, '.');
+            return nil;
+        end if;
+        var end_of: Index := n;
+        while (end_of > 0) and (path[end_of - 1] = '/') do
+            end_of := end_of - 1;
+        end while;
+        if end_of = 0 then
+            insertBack(&~out, '/');
+            return nil;
+        end if;
+        var slash: Index := end_of;
+        while (slash > 0) and (path[slash - 1] /= '/') do
+            slash := slash - 1;
+        end while;
+        if slash = 0 then
+            insertBack(&~out, '.');
+            return nil;
+        end if;
+        var keep: Index := slash - 1;
+        while (keep > 0) and (path[keep - 1] = '/') do
+            keep := keep - 1;
+        end while;
+        if keep = 0 then
+            insertBack(&~out, '/');
+            return nil;
+        end if;
+        appendSpan(&~out, substring(path, 0, keep));
+        return nil;
+    end;
+
+    -- The key of a module in a directory: the directory, a zero byte, the
+    -- module.
+    generic [D: Region, M: Region, O: Region]
+    function appendKey(dir: Span[Nat8, D], module_name: Span[Nat8, M], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, dir);
+        insertBack(&~out, 0);
+        appendSpan(&~out, module_name);
+        return nil;
+    end;
+
+    generic [R: Region, K: Region, C: Region]
+    function addConstants(tables: &![Tables, R], key: Span[Nat8, K], constants: &[Buffer[Index], C]): Unit is
+        let symbol: Index := symbolOf(&~tables, key);
+        slotWrite(&~tables, symbol, slot_present, 1);
+        var i: Index := 0;
+        while i < length(constants) do
+            let head: Index := slotRead(&~tables, symbol, slot_head);
+            let node: Index := length(listsRead(&~tables)) / 2;
+            insertBack(listsMut(&~tables), nth(constants, i));
+            insertBack(listsMut(&~tables), head);
+            slotWrite(&~tables, symbol, slot_head, node + 1);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The list of constants of a module: the one read in the directory,
+    -- else the one of the module name anywhere; 0 for none.
+    generic [R: Region, D: Region, M: Region]
+    function constantsHead(tables: &[Tables, R], dir: Span[Nat8, D], module_name: Span[Nat8, M]): Index is
+        var key: Buffer[Nat8] := allocateEmpty();
+        appendKey(dir, module_name, &!key);
+        let symbol: Index := foundSymbol(tables, wholeSpan(&key));
+        destroyFree(key);
+        if slotRead(tables, symbol, slot_present) = 1 then
+            return slotRead(tables, symbol, slot_head);
+        end if;
+        let by_name: Index := foundSymbol(tables, module_name);
+        if slotRead(tables, by_name, slot_present) = 1 then
+            return slotRead(tables, by_name, slot_head);
+        end if;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function listHas(tables: &[Tables, R], head: Index, symbol: Index): Bool is
+        let lists: &[Buffer[Index], R] := listsRead(tables);
+        var at: Index := head;
+        var found: Bool := false;
+        while (at > 0) and (not found) do
+            let node: Index := at - 1;
+            if nth(lists, node * 2) = symbol then
+                found := true;
+            end if;
+            at := nth(lists, (node * 2) + 1);
+        end while;
+        return found;
+    end;
+
+    -- The functions and methods a file declares, and the constants of its
+    -- module under its directory and under the module name.
+    generic [R: Region, P: Region, S: Region, B: Region]
+    function scanTables(tables: &![Tables, R], path: Span[Nat8, P], source: Span[Nat8, S], toks: &[Buffer[Index], B]): Unit is
+        let n: Index := tokenTotal(toks);
+        var constants: Buffer[Index] := allocateEmpty();
+        var module_name: Buffer[Nat8] := allocateEmpty();
+        var i: Index := 0;
+        while i < n do
+            if isKind(toks, i, ConstantKeyword()) and ((i + 1) < n) then
+                insertBack(&!constants, symbolAt(&~tables, source, toks, i + 1));
+            else if (isKind(toks, i, FunctionKeyword()) or isKind(toks, i, MethodKeyword())) and ((i + 1) < n) then
+                let value_846: Index := symbolAt(&~tables, source, toks, i + 1);
+                slotWrite(&~tables, value_846, slot_callable, 1);
+            else if isKind(toks, i, ModuleKeyword()) and (length(&module_name) = 0) and ((i + 1) < n) then
+                var j: Index := i + 1;
+                if isKind(toks, i + 1, BodyKeyword()) then
+                    j := i + 2;
+                end if;
+                let after: Index := dotted(source, toks, j, &!module_name);
+            end if;
+            i := i + 1;
+        end while;
+        if length(&module_name) > 0 then
+            var dir: Buffer[Nat8] := allocateEmpty();
+            appendDirname(path, &!dir);
+            var key: Buffer[Nat8] := allocateEmpty();
+            appendKey(wholeSpan(&dir), wholeSpan(&module_name), &!key);
+            addConstants(&~tables, wholeSpan(&key), &constants);
+            addConstants(&~tables, wholeSpan(&module_name), &constants);
+            destroyFree(key);
+            destroyFree(dir);
+        end if;
+        destroyFree(module_name);
+        destroyFree(constants);
+        return nil;
+    end;
+
+    ---
+    --- One unit
+    ---
+
+    -- Marks a binder of the segment: the table of binders, the kind, a
+    -- declaration.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function bind(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B], marks: &![Buffer[Index], M],
+        binders: Index, j: Index, kind: Index): Unit is
+        let value_880: Index := symbolAt(&~tables, source, toks, j);
+        setStamped(&~tables, value_880, slot_binder, binders, kind);
+        setKind(&~marks, j, kind);
+        setFlag(&~marks, j, flag_declares);
+        return nil;
+    end;
+
+    -- The token after a type in a binding: a comma or closing bracket at
+    -- depth 0, or the end.
+    generic [B: Region]
+    function skipType(toks: &[Buffer[Index], B], first_token: Index): Index is
+        let n: Index := tokenTotal(toks);
+        var j: Index := first_token;
+        var depth: Int64 := 0;
+        var done: Bool := false;
+        while (not done) and (j < n) do
+            if isKind(toks, j, LeftBracket()) then
+                depth := depth + 1;
+                j := j + 1;
+            else if isKind(toks, j, RightBracket()) then
+                depth := depth - 1;
+                j := j + 1;
+            else if (depth = 0) and (isKind(toks, j, Comma()) or isKind(toks, j, RightParen())
+                or isKind(toks, j, RightCurly())) then
+                done := true;
+            else
+                j := j + 1;
+            end if;
+        end while;
+        return j;
+    end;
+
+    -- Reads the bindings of a destructuring or of a case from token i, up
+    -- to the closing token at depth 0, which it gives.  A name before a
+    -- colon is a slot written short and becomes slot as variable; a name
+    -- before as is a slot and stays, the name after it is a binder.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function scanBindings(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], binders: Index, i: Index, closer: Index): Index is
+        let n: Index := tokenTotal(toks);
+        var j: Index := i;
+        var depth: Int64 := 0;
+        var done: Bool := false;
+        while (not done) and (j < n) do
+            let kind: Index := kindOf(toks, j);
+            if (kind = closer) and (depth = 0) then
+                done := true;
+            else if kind = kindNumber(LeftParen()) then
+                depth := depth + 1;
+                j := j + 1;
+            else if kind = kindNumber(RightParen()) then
+                depth := depth - 1;
+                j := j + 1;
+            else if kind = kindNumber(Identifier()) then
+                if isKind(toks, j + 1, Colon()) then
+                    setFlag(&~marks, j, flag_keeps);
+                    setFlag(&~marks, j, flag_expands);
+                    let value_936: Index := symbolAt(&~tables, source, toks, j);
+                    setStamped(&~tables, value_936, slot_binder, binders, kind_variable);
+                    j := skipType(toks, j + 2);
+                else if isKind(toks, j + 1, AsKeyword()) then
+                    setFlag(&~marks, j, flag_keeps);
+                    if (j + 2) < n then
+                        bind(&~tables, source, toks, &~marks, binders, j + 2, kind_variable);
+                    end if;
+                    j := skipType(toks, j + 4);
+                else if isKind(toks, j + 1, LeftParen()) then
+                    j := j + 1;
+                else
+                    if isLower(source[startOf(toks, j)]) then
+                        bind(&~tables, source, toks, &~marks, binders, j, kind_variable);
+                    end if;
+                    j := j + 1;
+                end if;
+            else
+                j := j + 1;
+            end if;
+        end while;
+        return j;
+    end;
+
+    -- The parameters of a function or method from the token after its
+    -- opening bracket: the names before a colon at depth 1.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function bindParameters(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], binders: Index, lo: Index, hi: Index): Unit is
+        var j: Index := lo + 3;
+        var depth: Int64 := 1;
+        var done: Bool := false;
+        while (not done) and (j < hi) do
+            if isKind(toks, j, LeftParen()) or isKind(toks, j, LeftBracket()) then
+                depth := depth + 1;
+            else if isKind(toks, j, RightBracket()) then
+                depth := depth - 1;
+            else if isKind(toks, j, RightParen()) then
+                if depth > 1 then
+                    depth := depth - 1;
+                else
+                    done := true;
+                end if;
+            else if isName(toks, j) and (depth = 1) and isKind(toks, j + 1, Colon()) then
+                bind(&~tables, source, toks, &~marks, binders, j, kind_parameter);
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The names a statement of code binds: let, var, for, borrow, a for
+    -- with else, and the patterns of a case.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function bindStatements(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], binders: Index, lo: Index, hi: Index): Unit is
+        let n: Index := tokenTotal(toks);
+        var j: Index := lo;
+        while j < hi do
+            if isKind(toks, j, LetKeyword()) or isKind(toks, j, VarKeyword()) then
+                if isKind(toks, j + 1, LeftCurly()) then
+                    ignore(scanBindings(&~tables, source, toks, &~marks, binders, j + 2,
+                        kindNumber(RightCurly())));
+                else if isName(toks, j + 1) then
+                    bind(&~tables, source, toks, &~marks, binders, j + 1, kind_variable);
+                end if;
+            else if isKind(toks, j, ForKeyword()) or isKind(toks, j, BorrowKeyword()) then
+                if isName(toks, j + 1) then
+                    bind(&~tables, source, toks, &~marks, binders, j + 1, kind_variable);
+                end if;
+            else if isKind(toks, j, ElseKeyword()) and isKind(toks, j + 2, DoKeyword()) and isName(toks, j + 1) then
+                bind(&~tables, source, toks, &~marks, binders, j + 1, kind_variable);
+            else if isKind(toks, j, WhenKeyword()) then
+                var k: Index := j + 1;
+                var closer: Index := kindNumber(DoKeyword());
+                if isName(toks, j + 1) and isKind(toks, j + 2, LeftParen()) then
+                    k := j + 3;
+                    closer := kindNumber(RightParen());
+                end if;
+                let stop: Index := scanBindings(&~tables, source, toks, &~marks, binders, k, closer);
+                if (closer = kindNumber(RightParen())) and isKind(toks, stop + 1, Bar()) then
+                    ignore(scanBindings(&~tables, source, toks, &~marks, binders, stop + 2,
+                        kindNumber(DoKeyword())));
+                end if;
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The name a named argument at token j stands under, plus one: the name
+    -- before the bracket it is in; 0 for none.
+    generic [B: Region]
+    function calleeOf(toks: &[Buffer[Index], B], lo: Index, j: Index): Index is
+        var k: Index := j;
+        var depth: Int64 := 0;
+        var found: Index := 0;
+        var done: Bool := false;
+        while (not done) and (k > lo) do
+            let at: Index := k - 1;
+            if isKind(toks, at, RightParen()) then
+                depth := depth + 1;
+            else if isKind(toks, at, LeftParen()) then
+                if depth = 0 then
+                    if at > 0 then
+                        if isName(toks, at - 1) then
+                            found := at;
+                        end if;
+                    end if;
+                    done := true;
+                else
+                    depth := depth - 1;
+                end if;
+            end if;
+            k := at;
+        end while;
+        return found;
+    end;
+
+    -- Every other bare name of a segment: a declared function, a call, a
+    -- named argument, a binder, a visible constant or function.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function resolveNames(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], visible: Index, binders: Index, lo: Index, hi: Index): Unit is
+        let head: Index := kindOf(toks, lo);
+        var j: Index := lo;
+        while j < hi do
+            let unmarked: Bool := kindMarked(&~marks, j) = 0;
+            let kept: Bool := hasFlag(&~marks, j, flag_keeps);
+            if isName(toks, j) and unmarked and (not kept) then
+                let symbol: Index := symbolAt(&~tables, source, toks, j);
+                let slot_declared: Bool := ((head = kindNumber(RecordKeyword())) or (head = kindNumber(UnionKeyword())))
+                    and isKind(toks, j + 1, Colon());
+                if (head = kindNumber(ImportKeyword())) or (head = kindNumber(PragmaKeyword())) or slot_declared
+                    or isKindBefore(toks, j, Period()) or isKindBefore(toks, j, HyphenRight())
+                    or isKindBefore(toks, j, RaiseKeyword()) then
+                    skip;
+                else if isKindBefore(toks, j, FunctionKeyword()) or isKindBefore(toks, j, MethodKeyword()) then
+                    setKind(&~marks, j, kind_function);
+                    setFlag(&~marks, j, flag_declares);
+                else if isKind(toks, j + 1, LeftParen()) then
+                    if isCallable(&~tables, symbol) then
+                        setKind(&~marks, j, kind_function);
+                    end if;
+                else if isKind(toks, j + 1, RightArrow()) then
+                    let callee: Index := calleeOf(toks, lo, j);
+                    if callee > 0 then
+                        if isLower(source[startOf(toks, callee - 1)]) then
+                            setKind(&~marks, j, kind_parameter);
+                        end if;
+                    end if;
+                else if stamped(&~tables, symbol, slot_binder, binders) then
+                    setKind(&~marks, j, slotRead(&~tables, symbol, slot_binder));
+                else if stamped(&~tables, symbol, slot_visible, visible) then
+                    setKind(&~marks, j, slotRead(&~tables, symbol, slot_visible));
+                else if isCallable(&~tables, symbol) then
+                    setKind(&~marks, j, kind_function);
+                end if;
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Whether a token is renamed: it has a kind and its form differs.
+    generic [R: Region, S: Region, B: Region, M: Region]
+    function changes(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B], marks: &[Buffer[Index], M],
+        j: Index): Bool is
+        let kind: Index := kindMarked(marks, j);
+        if kind = 0 then
+            return false;
+        end if;
+        let symbol: Index := symbolAt(&~tables, source, toks, j);
+        return styledSymbol(&~tables, symbol, kind) /= symbol;
+    end;
+
+    generic [R: Region, P: Region, C: Region]
+    function addCollision(tables: &[Tables, R], path: Span[Nat8, P], first: Index, middle: Span[Nat8, Static], second: Index,
+        last: Span[Nat8, Static], third: Index, collisions: &![Buffer[String], C]): Unit is
+        var line: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!line, path);
+        appendSpan(&!line, ": ");
+        appendName(tables, first, &!line);
+        appendSpan(&!line, middle);
+        appendName(tables, second, &!line);
+        appendSpan(&!line, last);
+        if third < no_symbol then
+            appendName(tables, third, &!line);
+        end if;
+        insertBack(&~collisions, fromSpan(wholeSpan(&line)));
+        destroyFree(line);
+        return nil;
+    end;
+
+    -- Adds the message of a new name that is taken in its scope or that
+    -- the lexer does not read as a name.
+    generic [R: Region, P: Region, C: Region]
+    function addRenameCollision(tables: &[Tables, R], path: Span[Nat8, P], old_symbol: Index, new_symbol: Index,
+        taken: Bool, collisions: &![Buffer[String], C]): Unit is
+        var old_text: Buffer[Nat8] := allocateEmpty();
+        appendName(tables, old_symbol, &!old_text);
+        var new_text: Buffer[Nat8] := allocateEmpty();
+        appendName(tables, new_symbol, &!new_text);
+        var message: Buffer[Nat8] := allocateEmpty();
+        appendRenameMessage(path, wholeSpan(&old_text), wholeSpan(&new_text), taken, &!message);
+        insertBack(&~collisions, fromSpan(wholeSpan(&message)));
+        destroyFree(message);
+        destroyFree(new_text);
+        destroyFree(old_text);
+        return nil;
+    end;
+
+    -- A new name that something else of the segment already spells, two
+    -- names that become one, and a new name the lexer does not read as one.
+    generic [R: Region, P: Region, S: Region, B: Region, M: Region, C: Region]
+    function findCollisions(tables: &![Tables, R], path: Span[Nat8, P], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &[Buffer[Index], M], lo: Index, hi: Index, collisions: &![Buffer[String], C]): Unit is
+        let others: Index := nextStamp(&~tables);
+        var j: Index := lo;
+        while j < hi do
+            if isName(toks, j) and (not changes(&~tables, source, toks, marks, j)) and (not hasFlag(marks, j, flag_keeps))
+                and (not isKindBefore(toks, j, Period())) and (not isKindBefore(toks, j, HyphenRight()))
+                and (not isKind(toks, j + 1, RightArrow())) then
+                let value_1138: Index := symbolAt(&~tables, source, toks, j);
+                setStamped(&~tables, value_1138, slot_other, others, 1);
+            end if;
+            j := j + 1;
+        end while;
+        let seen: Index := nextStamp(&~tables);
+        j := lo;
+        while j < hi do
+            if (kindMarked(marks, j) > 0) or hasFlag(marks, j, flag_expands) then
+                let old_symbol: Index := symbolAt(&~tables, source, toks, j);
+                let new_symbol: Index := newSymbolAt(&~tables, source, toks, marks, j);
+                if stamped(&~tables, new_symbol, slot_seen, seen) then
+                    let before: Index := slotRead(&~tables, new_symbol, slot_seen);
+                    if before /= old_symbol then
+                        addCollision(&~tables, path, before, " and ", old_symbol, " both become ", new_symbol,
+                            &~collisions);
+                    end if;
+                else
+                    setStamped(&~tables, new_symbol, slot_seen, seen, old_symbol);
+                end if;
+                if old_symbol /= new_symbol then
+                    if stamped(&~tables, new_symbol, slot_other, others) then
+                        addRenameCollision(&~tables, path, old_symbol, new_symbol, true, &~collisions);
+                    end if;
+                    if not symbolReadsAsName(&~tables, new_symbol) then
+                        addRenameCollision(&~tables, path, old_symbol, new_symbol, false, &~collisions);
+                    end if;
+                end if;
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    function startsSegment(kind: Index): Bool is
+        return (kind = kindNumber(FunctionKeyword())) or (kind = kindNumber(MethodKeyword()))
+            or (kind = kindNumber(RecordKeyword())) or (kind = kindNumber(UnionKeyword()))
+            or (kind = kindNumber(TypeclassKeyword())) or (kind = kindNumber(InstanceKeyword()))
+            or (kind = kindNumber(ConstantKeyword())) or (kind = kindNumber(ImportKeyword()))
+            or (kind = kindNumber(PragmaKeyword())) or (kind = kindNumber(GenericKeyword()))
+            or (kind = kindNumber(TypeKeyword()));
+    end;
+
+    -- One declaration and what follows up to the next: its binders, its
+    -- bare names and its collisions.
+    generic [R: Region, P: Region, S: Region, B: Region, M: Region, C: Region]
+    function segment(tables: &![Tables, R], path: Span[Nat8, P], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], visible: Index, lo: Index, hi: Index, collisions: &![Buffer[String], C]): Unit is
+        let n: Index := tokenTotal(toks);
+        let head: Index := kindOf(toks, lo);
+        let binders: Index := nextStamp(&~tables);
+        let code: Bool := not ((head = kindNumber(ImportKeyword())) or (head = kindNumber(PragmaKeyword()))
+            or (head = kindNumber(RecordKeyword())) or (head = kindNumber(UnionKeyword()))
+            or (head = kindNumber(TypeclassKeyword())) or (head = kindNumber(InstanceKeyword()))
+            or (head = kindNumber(GenericKeyword())) or (head = kindNumber(TypeKeyword()))
+            or (head = kindNumber(ConstantKeyword())));
+        if (head = kindNumber(ConstantKeyword())) and ((lo + 1) < n) then
+            setKind(&~marks, lo + 1, kind_constant);
+            setFlag(&~marks, lo + 1, flag_declares);
+        end if;
+        if ((head = kindNumber(FunctionKeyword())) or (head = kindNumber(MethodKeyword())))
+            and isKind(toks, lo + 2, LeftParen()) then
+            bindParameters(&~tables, source, toks, &~marks, binders, lo, hi);
+        end if;
+        if code then
+            bindStatements(&~tables, source, toks, &~marks, binders, lo, hi);
+        end if;
+        resolveNames(&~tables, source, toks, &~marks, visible, binders, lo, hi);
+        findCollisions(&~tables, path, source, toks, &~marks, lo, hi, &~collisions);
+        return nil;
+    end;
+
+    -- The names of an import: a constant or function of the module that
+    -- the run knows is renamed, and so is the name it is imported as.
+    generic [R: Region, S: Region, B: Region, M: Region, D: Region]
+    function importNames(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], visible: Index, dir: Span[Nat8, D], i: Index): Unit is
+        let n: Index := tokenTotal(toks);
+        var module_name: Buffer[Nat8] := allocateEmpty();
+        let after: Index := dotted(source, toks, i + 1, &!module_name);
+        let head: Index := constantsHead(&~tables, dir, wholeSpan(&module_name));
+        destroyFree(module_name);
+        var j: Index := after + 1;
+        while (j < n) and (not isKind(toks, j, RightParen())) do
+            if isName(toks, j) then
+                let symbol: Index := symbolAt(&~tables, source, toks, j);
+                var nick: Index := 0;
+                if isKind(toks, j + 1, AsKeyword()) then
+                    nick := j + 3;
+                end if;
+                let lower: Bool := isLower(source[startOf(toks, j)]);
+                let snake_symbol: Index := styledSymbol(&~tables, symbol, kind_variable);
+                let camel_symbol: Index := styledSymbol(&~tables, symbol, kind_function);
+                var kind: Index := 0;
+                if listHas(&~tables, head, symbol) then
+                    kind := kind_constant;
+                else if lower and listHas(&~tables, head, snake_symbol) then
+                    kind := kind_constant;
+                else if isCallable(&~tables, symbol) then
+                    kind := kind_function;
+                else if lower and isCallable(&~tables, camel_symbol) then
+                    kind := kind_function;
+                end if;
+                if kind > 0 then
+                    setKind(&~marks, j, kind);
+                    if nick > 0 then
+                        if (nick - 1) < n then
+                            setKind(&~marks, nick - 1, kind);
+                            setFlag(&~marks, nick - 1, flag_declares);
+                            let value_1246: Index := symbolAt(&~tables, source, toks, nick - 1);
+                            setStamped(&~tables, value_1246, slot_visible, visible, kind);
+                        end if;
+                    else
+                        setStamped(&~tables, symbol, slot_visible, visible, kind);
+                    end if;
+                end if;
+                if nick > 0 then
+                    j := nick;
+                else
+                    j := j + 1;
+                end if;
+            else
+                j := j + 1;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- Marks every token of a unit that is renamed, with its kind, and adds
+    -- the collisions of the unit.
+    generic [R: Region, P: Region, S: Region, B: Region, M: Region, C: Region]
+    function process(tables: &![Tables, R], path: Span[Nat8, P], source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &![Buffer[Index], M], collisions: &![Buffer[String], C]): Unit is
+        let n: Index := tokenTotal(toks);
+        while length(&~marks) < n do
+            insertBack(&~marks, 0);
+        end while;
+        var dir: Buffer[Nat8] := allocateEmpty();
+        appendDirname(path, &!dir);
+        let visible: Index := nextStamp(&~tables);
+        var own: Buffer[Nat8] := allocateEmpty();
+        var i: Index := 0;
+        var found: Bool := false;
+        while (i < n) and (not found) do
+            if isKind(toks, i, ModuleKeyword()) then
+                var j: Index := i + 1;
+                if isKind(toks, i + 1, BodyKeyword()) then
+                    j := i + 2;
+                end if;
+                let after: Index := dotted(source, toks, j, &!own);
+                found := true;
+            end if;
+            i := i + 1;
+        end while;
+        var at: Index := constantsHead(&~tables, wholeSpan(&dir), wholeSpan(&own));
+        destroyFree(own);
+        while at > 0 do
+            let node: Index := at - 1;
+            let constant_symbol: Index := nth(listsRead(&~tables), node * 2);
+            setStamped(&~tables, constant_symbol, slot_visible, visible, kind_constant);
+            at := nth(listsRead(&~tables), (node * 2) + 1);
+        end while;
+        i := 0;
+        while i < n do
+            if isKind(toks, i, ImportKeyword()) then
+                importNames(&~tables, source, toks, &~marks, visible, wholeSpan(&dir), i);
+            end if;
+            i := i + 1;
+        end while;
+        destroyFree(dir);
+        var lo: Index := 0;
+        var j: Index := 0;
+        while j < n do
+            if startsSegment(kindOf(toks, j)) and (j > lo) then
+                segment(&~tables, path, source, toks, &~marks, visible, lo, j, &~collisions);
+                lo := j;
+            end if;
+            j := j + 1;
+        end while;
+        segment(&~tables, path, source, toks, &~marks, visible, lo, n, &~collisions);
+        return nil;
+    end;
+
+    ---
+    --- The text with its edits
+    ---
+
+    -- The pairs of a unit that the words of its comments follow: every
+    -- renamed name that no token of the unit keeps, a function always and
+    -- another name when no function is called so.
+    generic [R: Region, S: Region, B: Region, M: Region, X: Region]
+    function addPairs(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B], marks: &[Buffer[Index], M],
+        slot: Index, stamp: Index, olds: &![Buffer[Index], X]): Unit is
+        let n: Index := tokenTotal(toks);
+        let kept: Index := nextStamp(&~tables);
+        var j: Index := 0;
+        while j < n do
+            if changeAt(&~tables, source, toks, marks, j) = 0 then
+                let value_1334: Index := symbolAt(&~tables, source, toks, j);
+                setStamped(&~tables, value_1334, slot_kept, kept, 1);
+            end if;
+            j := j + 1;
+        end while;
+        j := 0;
+        while j < n do
+            if changeAt(&~tables, source, toks, marks, j) = 1 then
+                let old_symbol: Index := symbolAt(&~tables, source, toks, j);
+                if not stamped(&~tables, old_symbol, slot_kept, kept) then
+                    if (kindMarked(marks, j) = kind_function) or (not isCallable(&~tables, old_symbol)) then
+                        let value_1344: Index := newSymbolAt(&~tables, source, toks, marks, j);
+                        setStamped(&~tables, old_symbol, slot, stamp, value_1344);
+                        insertBack(&~olds, old_symbol);
+                    end if;
+                end if;
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    function isWordByte(byte: Nat8): Bool is
+        return isLower(byte) or isUpper(byte) or isFigure(byte) or (byte = '_');
+    end;
+
+    -- The words of a text, each whole word that is a pair replaced.
+    generic [R: Region, T: Region, O: Region]
+    function appendWords(tables: &[Tables, R], text: Span[Nat8, T], pairs: Index, out: &![Buffer[Nat8], O]): Unit is
+        let n: Index := spanLength(text);
+        var i: Index := 0;
+        while i < n do
+            if isWordByte(text[i]) then
+                var j: Index := i;
+                while (j < n) and isWordByte(text[j]) do
+                    j := j + 1;
+                end while;
+                let word: Span[Nat8, T] := substring(text, i, j);
+                let symbol: Index := foundSymbol(tables, word);
+                if (symbol < no_symbol) and stamped(tables, symbol, slot_pair, pairs) then
+                    appendName(tables, slotRead(tables, symbol, slot_pair), &~out);
+                else
+                    appendSpan(&~out, word);
+                end if;
+                i := j;
+            else
+                insertBack(&~out, text[i]);
+                i := i + 1;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- The text from a to b with its words rewritten, the blocks inside it
+    -- replaced by their texts.  A block is three numbers in places: its
+    -- first byte, the byte after it, and its text in texts.
+    generic [R: Region, S: Region, K: Region, T: Region, O: Region]
+    function appendRewritten(tables: &[Tables, R], source: Span[Nat8, S], a: Index, b: Index, pairs: Index,
+        places: &[Buffer[Index], K], texts: &[Buffer[String], T], out: &![Buffer[Nat8], O]): Unit is
+        var at: Index := a;
+        var k: Index := 0;
+        while k < (length(places) / 3) do
+            let s: Index := nth(places, k * 3);
+            let e: Index := nth(places, (k * 3) + 1);
+            if (s >= at) and (e <= b) then
+                appendWords(tables, substring(source, at, s), pairs, &~out);
+                appendSpan(&~out, asSpan(nthRef(texts, nth(places, (k * 3) + 2))));
+                at := e;
+            end if;
+            k := k + 1;
+        end while;
+        appendWords(tables, substring(source, at, b), pairs, &~out);
+        return nil;
+    end;
+
+    -- The text of a unit with its renames made, its comments and
+    -- docstrings rewritten by the pairs of the unit and, when extra is not
+    -- 0, the pairs of the file around it, which a name the unit does not
+    -- rename follows too.
+    generic [R: Region, S: Region, B: Region, M: Region, X: Region, K: Region, T: Region, O: Region]
+    function appendEdited(tables: &![Tables, R], source: Span[Nat8, S], toks: &[Buffer[Index], B], marks: &[Buffer[Index], M],
+        extra: Index, extra_olds: &[Buffer[Index], X], places: &[Buffer[Index], K], texts: &[Buffer[String], T],
+        out: &![Buffer[Nat8], O]): Unit is
+        let n: Index := tokenTotal(toks);
+        let pairs: Index := nextStamp(&~tables);
+        var olds: Buffer[Index] := allocateEmpty();
+        addPairs(&~tables, source, toks, marks, slot_pair, pairs, &!olds);
+        destroyFree(olds);
+        if extra > 0 then
+            var e: Index := 0;
+            while e < length(extra_olds) do
+                let old_symbol: Index := nth(extra_olds, e);
+                if not stamped(&~tables, old_symbol, slot_pair, pairs) then
+                    let value_1425: Index := slotRead(&~tables, old_symbol, slot_extra);
+                    setStamped(&~tables, old_symbol, slot_pair, pairs, value_1425);
+                end if;
+                e := e + 1;
+            end while;
+        end if;
+        var pos: Index := 0;
+        var j: Index := 0;
+        while j < n do
+            let start: Index := startOf(toks, j);
+            let stop: Index := stopOf(toks, j);
+            if isKind(toks, j, StringConstant()) then
+                appendRewritten(&~tables, source, pos, start, pairs, places, texts, &~out);
+                appendSpan(&~out, substring(source, start, stop));
+            else if isKind(toks, j, TripleStringConstant()) then
+                appendRewritten(&~tables, source, pos, stop, pairs, places, texts, &~out);
+            else
+                appendRewritten(&~tables, source, pos, start, pairs, places, texts, &~out);
+                let change: Index := changeAt(&~tables, source, toks, marks, j);
+                var extra_symbol: Index := no_symbol;
+                if (extra > 0) and isName(toks, j) then
+                    extra_symbol := symbolAt(&~tables, source, toks, j);
+                end if;
+                if change = 1 then
+                    let value_1444: Index := newSymbolAt(&~tables, source, toks, marks, j);
+                    appendName(&~tables, value_1444, &~out);
+                else if change = 2 then
+                    appendSpan(&~out, substring(source, start, stop));
+                    appendSpan(&~out, " as ");
+                    let value_1448: Index := newSymbolAt(&~tables, source, toks, marks, j);
+                    appendName(&~tables, value_1448, &~out);
+                else if (extra_symbol < no_symbol) and stamped(&~tables, extra_symbol, slot_extra, extra) then
+                    let value_1452: Index := slotRead(&~tables, extra_symbol, slot_extra);
+                    appendName(&~tables, value_1452, &~out);
+                else
+                    appendSpan(&~out, substring(source, start, stop));
+                end if;
+            end if;
+            pos := stop;
+            j := j + 1;
+        end while;
+        appendRewritten(&~tables, source, pos, spanLength(source), pairs, places, texts, &~out);
+        return nil;
+    end;
+
+    ---
+    --- Blocks of code inside other text
+    ---
+
+    function isBlank(byte: Nat8): Bool is
+        return (byte = ' ') or (byte = '\t') or (byte = '\n') or (byte = '\r') or (byte = 12);
+    end;
+
+    generic [T: Region]
+    function blankLine(text: Span[Nat8, T]): Bool is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            if not isBlank(text[i]) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [T: Region]
+    function indentOf(text: Span[Nat8, T]): Index is
+        var i: Index := 0;
+        while (i < spanLength(text)) and (text[i] = ' ') do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    generic [T: Region]
+    function hasQuotes(text: Span[Nat8, T]): Bool is
+        let n: Index := spanLength(text);
+        var i: Index := 0;
+        while (i + 2) < n do
+            if (text[i] = '"') and (text[i + 1] = '"') and (text[i + 2] = '"') then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    -- The fenced blocks of Hilde code of a Markdown text: the first byte
+    -- and the byte after the last of each, in pairs.
+    generic [S: Region, O: Region]
+    function appendMarkdownBlocks(source: Span[Nat8, S], blocks: &![Buffer[Index], O]): Unit is
+        let n: Index := spanLength(source);
+        var pos: Index := 0;
+        var inside: Bool := false;
+        var hilde: Bool := false;
+        var start: Index := 0;
+        var done: Bool := false;
+        while not done do
+            var e: Index := pos;
+            while (e < n) and (source[e] /= '\n') do
+                e := e + 1;
+            end while;
+            let line: Span[Nat8, S] := substring(source, pos, e);
+            let next: Index := e + 1;
+            let text: Span[Nat8, S] := trim(line);
+            var fence: Bool := false;
+            if spanLength(text) >= 3 then
+                fence := (text[0] = '`') and (text[1] = '`') and (text[2] = '`');
+            end if;
+            if inside then
+                if fence then
+                    if hilde then
+                        insertBack(&~blocks, start);
+                        insertBack(&~blocks, pos);
+                    end if;
+                    inside := false;
+                end if;
+            else if fence then
+                let tag: Span[Nat8, S] := substring(text, 3, spanLength(text));
+                var word_end: Index := 0;
+                while (word_end < spanLength(tag)) and (tag[word_end] /= ' ') do
+                    word_end := word_end + 1;
+                end while;
+                let word: Span[Nat8, S] := substring(tag, 0, word_end);
+                inside := true;
+                hilde := equal(word, "hilde") or equal(word, "austral");
+                start := next;
+            end if;
+            if e >= n then
+                done := true;
+            else
+                pos := next;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- The examples in the docstrings of a source: the runs of lines
+    -- indented four or more blanks deeper than the text of their
+    -- docstring, blank lines inside a run included, in pairs of the first
+    -- byte and the byte after the last.  A line that holds the quotes of
+    -- the docstring is never part of an example, and a run never ends on
+    -- an empty line.
+    generic [S: Region, B: Region, O: Region]
+    function appendDocstringBlocks(source: Span[Nat8, S], toks: &[Buffer[Index], B], blocks: &![Buffer[Index], O]): Unit is
+        var j: Index := 0;
+        while j < tokenTotal(toks) do
+            if isKind(toks, j, TripleStringConstant()) then
+                appendBlocksOfDoc(source, stopOf(toks, j), &~blocks);
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The opening quotes of a docstring, found back from its closing ones,
+    -- as the compiler finds them.
+    generic [S: Region]
+    function openingOf(source: Span[Nat8, S], last_place: Index): Index is
+        var i: Index := last_place;
+        var done: Bool := false;
+        var found: Index := 0;
+        while not done do
+            if (source[i] = '"') and (source[i + 1] = '"') and (source[i + 2] = '"') then
+                found := i;
+                done := true;
+            else if i = 0 then
+                done := true;
+            else
+                i := i - 1;
+            end if;
+        end while;
+        return found;
+    end;
+
+    generic [S: Region, O: Region]
+    function appendBlocksOfDoc(source: Span[Nat8, S], stop: Index, blocks: &![Buffer[Index], O]): Unit is
+        let first: Index := openingOf(source, stop - 6);
+        -- The lines without quotes, as first and last byte in pairs.
+        var lines: Buffer[Index] := allocateEmpty();
+        var pos: Index := first;
+        while pos < stop do
+            var e: Index := pos;
+            while (e < stop) and (source[e] /= '\n') do
+                e := e + 1;
+            end while;
+            if not hasQuotes(substring(source, pos, e)) then
+                insertBack(&!lines, pos);
+                insertBack(&!lines, e);
+            end if;
+            pos := e + 1;
+        end while;
+        let count: Index := length(&lines) / 2;
+        var base: Index := 0;
+        var texts: Index := 0;
+        var last_text: Index := 0;
+        var k: Index := 0;
+        while k < count do
+            let line: Span[Nat8, S] := substring(source, nth(&lines, k * 2), nth(&lines, (k * 2) + 1));
+            if not blankLine(line) then
+                if (texts = 0) or (indentOf(line) < base) then
+                    base := indentOf(line);
+                end if;
+                texts := texts + 1;
+                last_text := k;
+            end if;
+            k := k + 1;
+        end while;
+        if texts > 0 then
+            var open: Bool := false;
+            var run_start: Index := 0;
+            var run_stop: Index := 0;
+            k := 0;
+            while k < count do
+                let s: Index := nth(&lines, k * 2);
+                let e: Index := nth(&lines, (k * 2) + 1);
+                let line: Span[Nat8, S] := substring(source, s, e);
+                if blankLine(line) then
+                    if open and (k < last_text) then
+                        run_stop := e + 1;
+                    else if open then
+                        addRun(source, run_start, run_stop, stop, &~blocks);
+                        open := false;
+                    end if;
+                else if indentOf(line) >= (base + 4) then
+                    if not open then
+                        run_start := s;
+                        open := true;
+                    end if;
+                    run_stop := e + 1;
+                else if open then
+                    addRun(source, run_start, run_stop, stop, &~blocks);
+                    open := false;
+                end if;
+                k := k + 1;
+            end while;
+            if open then
+                addRun(source, run_start, run_stop, stop, &~blocks);
+            end if;
+        end if;
+        destroyFree(lines);
+        return nil;
+    end;
+
+    generic [S: Region, O: Region]
+    function addRun(source: Span[Nat8, S], a: Index, b: Index, stop: Index, blocks: &![Buffer[Index], O]): Unit is
+        var back: Index := b;
+        while (back > (a + 1)) and (source[back - 2] = '\n') do
+            back := back - 1;
+        end while;
+        if back > stop then
+            back := stop;
+        end if;
+        insertBack(&~blocks, a);
+        insertBack(&~blocks, back);
+        return nil;
+    end;
+
+    ---
+    --- Plans
+    ---
+
+    generic [O: Region]
+    function appendNumber(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        if value >= 10 then
+            appendNumber(value / 10, &~out);
+        end if;
+        insertBack(&~out, '0' + toNat8Of(value % 10));
+        return nil;
+    end;
+
+    function toNat8Of(digit: Index): Nat8 is
+        case toNat8(digit) of
+            when Some(value as byte: Nat8) do
+                return byte;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The positions of a unit that the run renames or writes out: the
+    -- renamed names first, then those written out, each in the order of
+    -- the source.
+    generic [R: Region, F: Region, S: Region, B: Region, M: Region, N: Region, T: Region]
+    function appendPlanned(tables: &![Tables, R], file: Span[Nat8, F], block: Int64, source: Span[Nat8, S],
+        toks: &[Buffer[Index], B], marks: &[Buffer[Index], M], numbers: &![Buffer[Int64], N], texts: &![Buffer[String], T]): Unit is
+        var starts: Buffer[Index] := allocateEmpty();
+        appendLineStarts(source, &!starts);
+        var pass: Index := 1;
+        while pass <= 2 do
+            var j: Index := 0;
+            while j < tokenTotal(toks) do
+                if changeAt(&~tables, source, toks, marks, j) = pass then
+                    let start: Index := startOf(toks, j);
+                    insertBack(&~numbers, block);
+                    insertBack(&~numbers, int64Of(lineOf(&starts, start)));
+                    insertBack(&~numbers, int64Of(columnOf(&starts, start)));
+                    if pass = 1 then
+                        insertBack(&~numbers, int64Of(kindMarked(marks, j)));
+                        if hasFlag(marks, j, flag_declares) then
+                            insertBack(&~numbers, 1);
+                        else
+                            insertBack(&~numbers, 0);
+                        end if;
+                        insertBack(&~numbers, 0);
+                    else
+                        insertBack(&~numbers, 1);
+                        insertBack(&~numbers, 1);
+                        insertBack(&~numbers, 1);
+                    end if;
+                    insertBack(&~numbers, 1);
+                    insertBack(&~texts, fromSpan(file));
+                    insertBack(&~texts, fromSpan(substring(source, start, stopOf(toks, j))));
+                    var made: Buffer[Nat8] := allocateEmpty();
+                    let value_1733: Index := newSymbolAt(&~tables, source, toks, marks, j);
+                    appendName(&~tables, value_1733, &!made);
+                    insertBack(&~texts, fromSpan(wholeSpan(&made)));
+                    destroyFree(made);
+                end if;
+                j := j + 1;
+            end while;
+            pass := pass + 1;
+        end while;
+        destroyFree(starts);
+        return nil;
+    end;
+
+    function int64Of(value: Index): Int64 is
+        case toInt64(value) of
+            when Some(value as converted: Int64) do
+                return converted;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function indexOfInt(value: Int64): Index is
+        case toIndex(value) of
+            when Some(value as converted: Index) do
+                return converted;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    generic [O: Region]
+    function appendInt(value: Int64, out: &![Buffer[Nat8], O]): Unit is
+        if value < 0 then
+            insertBack(&~out, '-');
+            appendNumber(indexOfInt(0 - value), &~out);
+        else
+            appendNumber(indexOfInt(value), &~out);
+        end if;
+        return nil;
+    end;
+
+    -- A position as file:line:column, or file#block:line:column.
+    generic [F: Region, O: Region]
+    function appendPosition(file: Span[Nat8, F], block: Int64, line: Int64, column: Int64, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, file);
+        if block >= 0 then
+            insertBack(&~out, '#');
+            appendInt(block, &~out);
+        end if;
+        insertBack(&~out, ':');
+        appendInt(line, &~out);
+        insertBack(&~out, ':');
+        appendInt(column, &~out);
+        return nil;
+    end;
+
+    ---
+    --- JSON as the compiler writes it
+    ---
+
+    function hexFigure(value: Nat8): Nat8 is
+        if value < 10 then
+            return value + 48;
+        end if;
+        return value + 87;
+    end;
+
+    generic [T: Region, O: Region]
+    function appendJsonString(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '"');
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if byte = '"' then
+                appendSpan(&~out, "\\\"");
+            else if byte = '\\' then
+                appendSpan(&~out, "\\\\");
+            else if byte = 8 then
+                appendSpan(&~out, "\\b");
+            else if byte = 12 then
+                appendSpan(&~out, "\\f");
+            else if byte = '\n' then
+                appendSpan(&~out, "\\n");
+            else if byte = '\r' then
+                appendSpan(&~out, "\\r");
+            else if byte = '\t' then
+                appendSpan(&~out, "\\t");
+            else if (byte < 32) or (byte = 127) then
+                appendSpan(&~out, "\\u00");
+                insertBack(&~out, hexFigure(byte / 16));
+                insertBack(&~out, hexFigure(byte % 16));
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        insertBack(&~out, '"');
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendField(name: Span[Nat8, Static], first: Bool, out: &![Buffer[Nat8], O]): Unit is
+        if not first then
+            insertBack(&~out, ',');
+        end if;
+        appendJsonString(name, &~out);
+        insertBack(&~out, ':');
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendBool(value: Bool, out: &![Buffer[Nat8], O]): Unit is
+        if value then
+            appendSpan(&~out, "true");
+        else
+            appendSpan(&~out, "false");
+        end if;
+        return nil;
+    end;
+
+    generic [L: Region, O: Region]
+    function appendJsonList(items: &[Buffer[String], L], out: &![Buffer[Nat8], O]): Unit is
+        insertBack(&~out, '[');
+        var i: Index := 0;
+        while i < length(items) do
+            if i > 0 then
+                insertBack(&~out, ',');
+            end if;
+            appendJsonString(asSpan(nthRef(items, i)), &~out);
+            i := i + 1;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- The texts sorted by their bytes, each once.
+    generic [L: Region]
+    function sortedUnique(items: &[Buffer[String], L]): Buffer[String] is
+        var copied: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(items) do
+            insertBack(&!copied, fromSpan(asSpan(nthRef(items, i))));
+            i := i + 1;
+        end while;
+        let sorted: Buffer[String] := sort(copied);
+        var unique: Buffer[String] := allocateEmpty();
+        var rest: Buffer[String] := allocateEmpty();
+        var k: Index := 0;
+        while k < length(&sorted) do
+            var fresh: Bool := true;
+            if length(&unique) > 0 then
+                fresh := not equal(asSpan(nthRef(&unique, length(&unique) - 1)), asSpan(nthRef(&sorted, k)));
+            end if;
+            if fresh then
+                insertBack(&!unique, fromSpan(asSpan(nthRef(&sorted, k))));
+            end if;
+            k := k + 1;
+        end while;
+        destroyStrings(sorted);
+        destroyStrings(rest);
+        return unique;
+    end;
+
+    function destroyStrings(items: Buffer[String]): Unit is
+        var list: Buffer[String] := items;
+        while length(&list) > 0 do
+            destroyString(removeLast(&!list));
+        end while;
+        destroyEmpty(list);
+        return nil;
+    end;
+
+    ---
+    --- Files
+    ---
+
+    generic [P: Region]
+    function readFile(path: Span[Nat8, P]): Option[String] is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let text: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                return text;
+            when None do
+                let none: Option[String] := None();
+                return none;
+        end case;
+    end;
+
+    generic [P: Region, T: Region]
+    function writeFile(path: Span[Nat8, P], text: Span[Nat8, T]): Bool is
+        case openWrite(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let written: Bool := writeAll(&!file, text);
+                let closed: Bool := closeFile(file);
+                return written and closed;
+            when None do
+                return false;
+        end case;
+    end;
+
+    generic [P: Region]
+    function isSourceName(path: Span[Nat8, P]): Bool is
+        return endsWith(path, ".hih") or endsWith(path, ".hiq") or endsWith(path, ".md");
+    end;
+
+    -- A name after a directory, a slash between unless the directory is
+    -- empty or ends in one.
+    generic [D: Region, N: Region]
+    function joined(dir: Span[Nat8, D], name: Span[Nat8, N]): String is
+        var bytes: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!bytes, dir);
+        if spanLength(dir) > 0 then
+            if dir[spanLength(dir) - 1] /= '/' then
+                insertBack(&!bytes, '/');
+            end if;
+        end if;
+        appendSpan(&!bytes, name);
+        let made: String := fromSpan(wholeSpan(&bytes));
+        destroyFree(bytes);
+        return made;
+    end;
+
+    -- The sources under a path: a directory in the order of its names
+    -- without _build and .git, a file when its name ends in .hih, .hiq or
+    -- .md.  False when a path is not there.
+    generic [P: Region, F: Region, G: Region]
+    function walk(path: Span[Nat8, P], files: &![Buffer[String], F], missing: &![Buffer[String], G]): Unit is
+        let kind: Bool := sameFileKind(kindOfTarget(path), kind_directory);
+        if kind then
+            var names: Buffer[String] := allocateEmpty();
+            case openDirectory(path) of
+                when Some(value as opened: Directory) do
+                    var directory: Directory := opened;
+                    var more: Bool := true;
+                    while more do
+                        case nextEntry(&!directory) of
+                            when Some(value as name: String) do
+                                insertBack(&!names, name);
+                            when None do
+                                more := false;
+                        end case;
+                    end while;
+                    let closed: Bool := closeDirectory(directory);
+                when None do
+                    skip;
+            end case;
+            let sorted: Buffer[String] := sort(names);
+            var at: Index := 0;
+            while at < length(&sorted) do
+                if not (equal(asSpan(nthRef(&sorted, at)), "_build") or equal(asSpan(nthRef(&sorted, at)), ".git")) then
+                    let child: String := joined(path, asSpan(nthRef(&sorted, at)));
+                    walk(asSpan(&child), &~files, &~missing);
+                    destroyString(child);
+                end if;
+                at := at + 1;
+            end while;
+            destroyStrings(sorted);
+        else if sameFileKind(kindOfTarget(path), kind_unknown) then
+            insertBack(&~missing, fromSpan(path));
+        else if isSourceName(path) then
+            insertBack(&~files, fromSpan(path));
+        end if;
+        return nil;
+    end;
+
+    generic [L: Region, T: Region]
+    function listHolds(items: &[Buffer[String], L], text: Span[Nat8, T]): Bool is
+        var i: Index := 0;
+        while i < length(items) do
+            if equal(asSpan(nthRef(items, i)), text) then
+                return true;
+            end if;
+            i := i + 1;
+        end while;
+        return false;
+    end;
+
+    ---
+    --- hilde rename
+    ---
+
+    -- What a run adds up: the counts of each kind, the records of the plan
+    -- and of the expansions, the collisions.  A plan record is the old
+    -- name, the new, the kind, 0 for a declaration and 1 for a use, and the
+    -- position, with a zero byte between, so that sorting the records
+    -- sorts the plan.
+    generic [R: Region, F: Region, S: Region, B: Region, M: Region, C: Region, P: Region, X: Region]
+    function note(tables: &![Tables, R], file: Span[Nat8, F], block: Int64, source: Span[Nat8, S], toks: &[Buffer[Index], B],
+        marks: &[Buffer[Index], M], counts: &![Buffer[Index], C], plan: &![Buffer[String], P], expansions: &![Buffer[String], X]): Unit is
+        var numbers: Buffer[Int64] := allocateEmpty();
+        var texts: Buffer[String] := allocateEmpty();
+        appendPlanned(&~tables, file, block, source, toks, marks, &!numbers, &!texts);
+        var k: Index := 0;
+        while k < (length(&numbers) / planned_stride) do
+            let kind: Index := indexOfInt(nth(&numbers, (k * planned_stride) + 3));
+            addTo(&~counts, kind, 1);
+            var at: Buffer[Nat8] := allocateEmpty();
+            appendPosition(file, block, nth(&numbers, (k * planned_stride) + 1), nth(&numbers, (k * planned_stride) + 2), &!at);
+            var entry: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!entry, asSpan(nthRef(&texts, (k * planned_texts) + 1)));
+            insertBack(&!entry, 0);
+            appendSpan(&!entry, asSpan(nthRef(&texts, (k * planned_texts) + 2)));
+            insertBack(&!entry, 0);
+            insertBack(&!entry, '0' + toNat8Of(kind));
+            insertBack(&!entry, 0);
+            if nth(&numbers, (k * planned_stride) + 4) = 1 then
+                insertBack(&!entry, '0');
+            else
+                insertBack(&!entry, '1');
+            end if;
+            insertBack(&!entry, 0);
+            appendSpan(&!entry, wholeSpan(&at));
+            insertBack(&~plan, fromSpan(wholeSpan(&entry)));
+            destroyFree(entry);
+            if nth(&numbers, (k * planned_stride) + 5) = 1 then
+                var expansion: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!expansion, wholeSpan(&at));
+                insertBack(&!expansion, 0);
+                appendSpan(&!expansion, asSpan(nthRef(&texts, (k * planned_texts) + 1)));
+                insertBack(&!expansion, 0);
+                appendSpan(&!expansion, asSpan(nthRef(&texts, (k * planned_texts) + 2)));
+                insertBack(&~expansions, fromSpan(wholeSpan(&expansion)));
+                destroyFree(expansion);
+            end if;
+            destroyFree(at);
+            k := k + 1;
+        end while;
+        destroyFree(numbers);
+        destroyStrings(texts);
+        return nil;
+    end;
+
+    -- The field of a record between the zero bytes count and count + 1.
+    generic [T: Region]
+    function fieldOf(entry: Span[Nat8, T], count: Index): Span[Nat8, T] is
+        var seen: Index := 0;
+        var start: Index := 0;
+        var i: Index := 0;
+        while (i < spanLength(entry)) and (seen < count) do
+            if entry[i] = 0 then
+                seen := seen + 1;
+                start := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        var stop: Index := start;
+        while (stop < spanLength(entry)) and (entry[stop] /= 0) do
+            stop := stop + 1;
+        end while;
+        return substring(entry, start, stop);
+    end;
+
+    -- The first three fields of a plan record with their zero bytes: the
+    -- key of its entry.
+    generic [T: Region]
+    function keyOf(entry: Span[Nat8, T]): Span[Nat8, T] is
+        var seen: Index := 0;
+        var i: Index := 0;
+        while (i < spanLength(entry)) and (seen < 3) do
+            if entry[i] = 0 then
+                seen := seen + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return substring(entry, 0, i);
+    end;
+
+    generic [T: Region]
+    function firstByteOf(text: Span[Nat8, T]): Nat8 is
+        if spanLength(text) = 0 then
+            return 0;
+        end if;
+        return text[0];
+    end;
+
+    function kindName(kind: Index): Span[Nat8, Static] is
+        if kind = kind_variable then
+            return "variable";
+        end if;
+        if kind = kind_parameter then
+            return "parameter";
+        end if;
+        if kind = kind_constant then
+            return "constant";
+        end if;
+        return "function";
+    end;
+
+    function kindOfDigit(digit: Nat8): Index is
+        return indexOfNat8(digit - '0');
+    end;
+
+    function indexOfNat8(value: Nat8): Index is
+        case toIndex(value) of
+            when Some(value as converted: Index) do
+                return converted;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The plan and the pairs as JSON lists, from the sorted records.
+    generic [R: Region, P: Region, O: Region]
+    function appendPlanLists(tables: &[Tables, R], records: &[Buffer[String], P], out: &![Buffer[Nat8], O]): Unit is
+        var pairs: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&~out, ",\"plan\":[");
+        insertBack(&!pairs, '[');
+        var k: Index := 0;
+        var entries: Index := 0;
+        while k < length(records) do
+            let key: Span[Nat8, P] := keyOf(asSpan(nthRef(records, k)));
+            var stop: Index := k;
+            while (stop < length(records)) and equal(keyOf(asSpan(nthRef(records, stop))), key) do
+                stop := stop + 1;
+            end while;
+            let first: Span[Nat8, P] := asSpan(nthRef(records, k));
+            let old_name: Span[Nat8, P] := fieldOf(first, 0);
+            let new_name: Span[Nat8, P] := fieldOf(first, 1);
+            let kind: Index := kindOfDigit(firstByteOf(fieldOf(first, 2)));
+            if entries > 0 then
+                insertBack(&~out, ',');
+                insertBack(&!pairs, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendField("old", true, &~out);
+            appendJsonString(old_name, &~out);
+            appendField("new", false, &~out);
+            appendJsonString(new_name, &~out);
+            appendField("kind", false, &~out);
+            appendJsonString(kindName(kind), &~out);
+            var flag: Nat8 := '0';
+            while flag <= '1' do
+                if flag = '0' then
+                    appendField("declarations", false, &~out);
+                else
+                    appendField("uses", false, &~out);
+                end if;
+                insertBack(&~out, '[');
+                var listed: Index := 0;
+                var r: Index := k;
+                while r < stop do
+                    let entry: Span[Nat8, P] := asSpan(nthRef(records, r));
+                    if firstByteOf(fieldOf(entry, 3)) = flag then
+                        if listed > 0 then
+                            insertBack(&~out, ',');
+                        end if;
+                        appendJsonString(fieldOf(entry, 4), &~out);
+                        listed := listed + 1;
+                    end if;
+                    r := r + 1;
+                end while;
+                insertBack(&~out, ']');
+                flag := flag + 1;
+            end while;
+            insertBack(&~out, '}');
+            insertBack(&!pairs, '{');
+            appendField("old", true, &!pairs);
+            appendJsonString(old_name, &!pairs);
+            appendField("new", false, &!pairs);
+            appendJsonString(new_name, &!pairs);
+            appendField("kind", false, &!pairs);
+            appendJsonString(kindName(kind), &!pairs);
+            appendField("count", false, &!pairs);
+            appendNumber(stop - k, &!pairs);
+            appendField("callable", false, &!pairs);
+            appendBool(isCallable(tables, foundSymbol(tables, old_name)), &!pairs);
+            insertBack(&!pairs, '}');
+            entries := entries + 1;
+            k := stop;
+        end while;
+        insertBack(&~out, ']');
+        insertBack(&!pairs, ']');
+        destroyFree(pairs);
+        return nil;
+    end;
+
+    -- The pairs list again, written after the expansions as the compiler
+    -- orders the fields.
+    generic [R: Region, P: Region, O: Region]
+    function appendPairList(tables: &[Tables, R], records: &[Buffer[String], P], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, ",\"pairs\":[");
+        var k: Index := 0;
+        var entries: Index := 0;
+        while k < length(records) do
+            let key: Span[Nat8, P] := keyOf(asSpan(nthRef(records, k)));
+            var stop: Index := k;
+            while (stop < length(records)) and equal(keyOf(asSpan(nthRef(records, stop))), key) do
+                stop := stop + 1;
+            end while;
+            let first: Span[Nat8, P] := asSpan(nthRef(records, k));
+            if entries > 0 then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendField("old", true, &~out);
+            appendJsonString(fieldOf(first, 0), &~out);
+            appendField("new", false, &~out);
+            appendJsonString(fieldOf(first, 1), &~out);
+            appendField("kind", false, &~out);
+            appendJsonString(kindName(kindOfDigit(firstByteOf(fieldOf(first, 2)))), &~out);
+            appendField("count", false, &~out);
+            appendNumber(stop - k, &~out);
+            appendField("callable", false, &~out);
+            appendBool(isCallable(tables, foundSymbol(tables, fieldOf(first, 0))), &~out);
+            insertBack(&~out, '}');
+            entries := entries + 1;
+            k := stop;
+        end while;
+        insertBack(&~out, ']');
+        return nil;
+    end;
+
+    -- One source of a run: its own renames, the examples of its
+    -- docstrings, and its new text when that differs.
+    generic [R: Region, F: Region, S: Region, C: Region, K: Region, P: Region, X: Region, L: Region, W: Region]
+    function runSource(tables: &![Tables, R], file: Span[Nat8, F], source: Span[Nat8, S], counts: &![Buffer[Index], C],
+        plan: &![Buffer[String], P], expansions: &![Buffer[String], X], collisions: &![Buffer[String], L],
+        skipped: &![Buffer[Index], K], writes: &![Buffer[String], W]): Unit is
+        var toks: Buffer[Index] := allocateEmpty();
+        let lexed: Bool := lexUnit(&~tables, source, &!toks);
+        var marks: Buffer[Index] := allocateEmpty();
+        process(&~tables, file, source, &toks, &!marks, &~collisions);
+        note(&~tables, file, -1, source, &toks, &marks, &~counts, &~plan, &~expansions);
+        let extra: Index := nextStamp(&~tables);
+        var extra_olds: Buffer[Index] := allocateEmpty();
+        addPairs(&~tables, source, &toks, &marks, slot_extra, extra, &!extra_olds);
+        var blocks: Buffer[Index] := allocateEmpty();
+        appendDocstringBlocks(source, &toks, &!blocks);
+        var places: Buffer[Index] := allocateEmpty();
+        var texts: Buffer[String] := allocateEmpty();
+        var none_places: Buffer[Index] := allocateEmpty();
+        var none_texts: Buffer[String] := allocateEmpty();
+        var example: Index := 0;
+        var b: Index := 0;
+        while b < (length(&blocks) / 2) do
+            let s: Index := nth(&blocks, b * 2);
+            let e: Index := nth(&blocks, (b * 2) + 1);
+            let text: Span[Nat8, S] := substring(source, s, e);
+            var block_toks: Buffer[Index] := allocateEmpty();
+            if lexUnit(&~tables, text, &!block_toks) then
+                var block_marks: Buffer[Index] := allocateEmpty();
+                process(&~tables, file, text, &block_toks, &!block_marks, &~collisions);
+                note(&~tables, file, int64Of(example), text, &block_toks, &block_marks, &~counts, &~plan, &~expansions);
+                var edited: Buffer[Nat8] := allocateEmpty();
+                appendEdited(&~tables, text, &block_toks, &block_marks, extra, &extra_olds, &none_places, &none_texts,
+                    &!edited);
+                insertBack(&!places, s);
+                insertBack(&!places, e);
+                insertBack(&!places, length(&texts));
+                insertBack(&!texts, fromSpan(wholeSpan(&edited)));
+                destroyFree(edited);
+                destroyFree(block_marks);
+                example := example + 1;
+            else
+                addTo(&~skipped, 1, 1);
+            end if;
+            destroyFree(block_toks);
+            b := b + 1;
+        end while;
+        var out: Buffer[Nat8] := allocateEmpty();
+        appendEdited(&~tables, source, &toks, &marks, 0, &extra_olds, &places, &texts, &!out);
+        if not equal(wholeSpan(&out), source) then
+            insertBack(&~writes, fromSpan(file));
+            insertBack(&~writes, fromSpan(wholeSpan(&out)));
+        end if;
+        destroyFree(out);
+        destroyFree(none_places);
+        destroyStrings(none_texts);
+        destroyFree(places);
+        destroyStrings(texts);
+        destroyFree(blocks);
+        destroyFree(extra_olds);
+        destroyFree(marks);
+        destroyFree(toks);
+        return nil;
+    end;
+
+    -- One Markdown file of a run: its fenced blocks of Hilde code.
+    generic [R: Region, F: Region, S: Region, C: Region, K: Region, P: Region, X: Region, L: Region, W: Region]
+    function runMarkdown(tables: &![Tables, R], file: Span[Nat8, F], source: Span[Nat8, S], counts: &![Buffer[Index], C],
+        plan: &![Buffer[String], P], expansions: &![Buffer[String], X], collisions: &![Buffer[String], L],
+        skipped: &![Buffer[Index], K], writes: &![Buffer[String], W]): Unit is
+        var blocks: Buffer[Index] := allocateEmpty();
+        appendMarkdownBlocks(source, &!blocks);
+        var none_olds: Buffer[Index] := allocateEmpty();
+        var none_places: Buffer[Index] := allocateEmpty();
+        var none_texts: Buffer[String] := allocateEmpty();
+        var out: Buffer[Nat8] := allocateEmpty();
+        var pos: Index := 0;
+        var b: Index := 0;
+        while b < (length(&blocks) / 2) do
+            let s: Index := nth(&blocks, b * 2);
+            let e: Index := nth(&blocks, (b * 2) + 1);
+            let text: Span[Nat8, S] := substring(source, s, e);
+            appendSpan(&!out, substring(source, pos, s));
+            var block_toks: Buffer[Index] := allocateEmpty();
+            if lexUnit(&~tables, text, &!block_toks) then
+                var block_marks: Buffer[Index] := allocateEmpty();
+                process(&~tables, file, text, &block_toks, &!block_marks, &~collisions);
+                note(&~tables, file, int64Of(b), text, &block_toks, &block_marks, &~counts, &~plan, &~expansions);
+                appendEdited(&~tables, text, &block_toks, &block_marks, 0, &none_olds, &none_places, &none_texts, &!out);
+                destroyFree(block_marks);
+            else
+                addTo(&~skipped, 0, 1);
+                appendSpan(&!out, text);
+            end if;
+            destroyFree(block_toks);
+            pos := e;
+            b := b + 1;
+        end while;
+        appendSpan(&!out, substring(source, pos, spanLength(source)));
+        if not equal(wholeSpan(&out), source) then
+            insertBack(&~writes, fromSpan(file));
+            insertBack(&~writes, fromSpan(wholeSpan(&out)));
+        end if;
+        destroyFree(out);
+        destroyFree(none_olds);
+        destroyFree(none_places);
+        destroyStrings(none_texts);
+        destroyFree(blocks);
+        return nil;
+    end;
+
+    -- Reads a source for what it declares: 1 done, 2 it does not lex, 0
+    -- it does not read.
+    generic [R: Region, F: Region]
+    function scanSource(tables: &![Tables, R], file: Span[Nat8, F]): Index is
+        case readFile(file) of
+            when Some(value as text: String) do
+                var toks: Buffer[Index] := allocateEmpty();
+                var scanned: Index := 2;
+                if lexUnit(&~tables, asSpan(&text), &!toks) then
+                    scanTables(&~tables, file, asSpan(&text), &toks);
+                    scanned := 1;
+                end if;
+                destroyFree(toks);
+                destroyString(text);
+                return scanned;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    generic [P: Region, M: Region, O: Region, E: Region]
+    function renamePaths(paths: &[Buffer[String], P], module_dirs: &[Buffer[String], M], apply: Bool,
+        out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Index is
+        var files: Buffer[String] := allocateEmpty();
+        var missing: Buffer[String] := allocateEmpty();
+        var i: Index := 0;
+        while i < length(paths) do
+            walk(asSpan(nthRef(paths, i)), &!files, &!missing);
+            i := i + 1;
+        end while;
+        if length(&missing) > 0 then
+            appendSpan(&~errors, "hilde rename: ");
+            appendSpan(&~errors, asSpan(nthRef(&missing, 0)));
+            appendSpan(&~errors, ": No such file or directory\n");
+            destroyStrings(files);
+            destroyStrings(missing);
+            return 2;
+        end if;
+        var module_files: Buffer[String] := allocateEmpty();
+        i := 0;
+        while i < length(module_dirs) do
+            let dir: Span[Nat8, M] := asSpan(nthRef(module_dirs, i));
+            if not sameFileKind(kindOfTarget(dir), kind_unknown) then
+                walk(dir, &!module_files, &!missing);
+            end if;
+            i := i + 1;
+        end while;
+        var tables: Tables := makeTables();
+        var unlexable: Buffer[String] := allocateEmpty();
+        var lexable: Buffer[Index] := allocateEmpty();
+        var failed: Bool := length(&missing) > 0;
+        i := 0;
+        while i < length(&files) do
+            if not endsWith(asSpan(nthRef(&files, i)), ".md") then
+                let scanned: Index := scanSource(&!tables, asSpan(nthRef(&files, i)));
+                if scanned = 0 then
+                    failed := true;
+                else if scanned = 1 then
+                    insertBack(&!lexable, i);
+                else
+                    insertBack(&!unlexable, fromSpan(asSpan(nthRef(&files, i))));
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < length(&module_files) do
+            if (not endsWith(asSpan(nthRef(&module_files, i)), ".md"))
+                and (not listHolds(&files, asSpan(nthRef(&module_files, i)))) then
+                if scanSource(&!tables, asSpan(nthRef(&module_files, i))) = 0 then
+                    failed := true;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        var status: Index := 0;
+        if failed then
+            appendSpan(&~errors, "hilde rename: a file of the run does not read\n");
+            status := 2;
+        else
+            status := renameRun(&!tables, &files, &lexable, &unlexable, apply, &~out);
+        end if;
+        destroyTables(tables);
+        destroyFree(lexable);
+        destroyStrings(unlexable);
+        destroyStrings(module_files);
+        destroyStrings(missing);
+        destroyStrings(files);
+        return status;
+    end;
+
+    generic [R: Region, F: Region, L: Region, U: Region, O: Region]
+    function renameRun(tables: &![Tables, R], files: &[Buffer[String], F], lexable: &[Buffer[Index], L],
+        unlexable: &[Buffer[String], U], apply: Bool, out: &![Buffer[Nat8], O]): Index is
+        var counts: Buffer[Index] := allocateEmpty();
+        var k: Index := 0;
+        while k < 5 do
+            insertBack(&!counts, 0);
+            k := k + 1;
+        end while;
+        var skipped: Buffer[Index] := allocateEmpty();
+        insertBack(&!skipped, 0);
+        insertBack(&!skipped, 0);
+        var plan: Buffer[String] := allocateEmpty();
+        var expansions: Buffer[String] := allocateEmpty();
+        var collisions: Buffer[String] := allocateEmpty();
+        var writes: Buffer[String] := allocateEmpty();
+        k := 0;
+        while k < length(lexable) do
+            let file: Span[Nat8, F] := asSpan(nthRef(files, nth(lexable, k)));
+            case readFile(file) of
+                when Some(value as text: String) do
+                    runSource(&~tables, file, asSpan(&text), &!counts, &!plan, &!expansions, &!collisions, &!skipped,
+                        &!writes);
+                    destroyString(text);
+                when None do
+                    skip;
+            end case;
+            k := k + 1;
+        end while;
+        k := 0;
+        while k < length(files) do
+            let file: Span[Nat8, F] := asSpan(nthRef(files, k));
+            if endsWith(file, ".md") then
+                case readFile(file) of
+                    when Some(value as text: String) do
+                        runMarkdown(&~tables, file, asSpan(&text), &!counts, &!plan, &!expansions, &!collisions,
+                            &!skipped, &!writes);
+                        destroyString(text);
+                    when None do
+                        skip;
+                end case;
+            end if;
+            k := k + 1;
+        end while;
+        let records: Buffer[String] := sort(plan);
+        let expanded: Buffer[String] := sort(expansions);
+        let collided: Buffer[String] := sortedUnique(&collisions);
+        let not_lexed: Buffer[String] := sortedUnique(unlexable);
+        let good: Bool := length(&collided) = 0;
+        appendSpan(&~out, "{");
+        appendField("command", true, &~out);
+        appendJsonString("rename", &~out);
+        appendField("applied", false, &~out);
+        appendBool(apply and good, &~out);
+        appendField("files_read", false, &~out);
+        appendNumber(length(files), &~out);
+        appendField("files_changed", false, &~out);
+        appendNumber(length(&writes) / 2, &~out);
+        appendField("variables", false, &~out);
+        appendNumber(nth(&counts, kind_variable), &~out);
+        appendField("parameters", false, &~out);
+        appendNumber(nth(&counts, kind_parameter), &~out);
+        appendField("constants", false, &~out);
+        appendNumber(nth(&counts, kind_constant), &~out);
+        appendField("functions", false, &~out);
+        appendNumber(nth(&counts, kind_function), &~out);
+        appendField("shorthands_expanded", false, &~out);
+        appendNumber(length(&expanded), &~out);
+        appendField("markdown_blocks_not_lexed", false, &~out);
+        appendNumber(nth(&skipped, 0), &~out);
+        appendField("docstring_examples_not_lexed", false, &~out);
+        appendNumber(nth(&skipped, 1), &~out);
+        appendField("collisions", false, &~out);
+        appendJsonList(&collided, &~out);
+        appendField("not_lexed", false, &~out);
+        appendJsonList(&not_lexed, &~out);
+        appendPlanLists(&~tables, &records, &~out);
+        appendSpan(&~out, ",\"expansions\":[");
+        k := 0;
+        while k < length(&expanded) do
+            if k > 0 then
+                insertBack(&~out, ',');
+            end if;
+            insertBack(&~out, '{');
+            appendField("at", true, &~out);
+            appendJsonString(fieldOf(asSpan(nthRef(&expanded, k)), 0), &~out);
+            appendField("old", false, &~out);
+            appendJsonString(fieldOf(asSpan(nthRef(&expanded, k)), 1), &~out);
+            appendField("new", false, &~out);
+            appendJsonString(fieldOf(asSpan(nthRef(&expanded, k)), 2), &~out);
+            insertBack(&~out, '}');
+            k := k + 1;
+        end while;
+        insertBack(&~out, ']');
+        appendPairList(&~tables, &records, &~out);
+        appendSpan(&~out, "}\n");
+        var status: Index := 1;
+        if good then
+            status := 0;
+            if apply then
+                k := 0;
+                while k < (length(&writes) / 2) do
+                    let written: Bool := writeFile(asSpan(nthRef(&writes, k * 2)), asSpan(nthRef(&writes, (k * 2) + 1)));
+                    k := k + 1;
+                end while;
+            end if;
+        end if;
+        destroyStrings(records);
+        destroyStrings(expanded);
+        destroyStrings(collided);
+        destroyStrings(not_lexed);
+        destroyStrings(collisions);
+        destroyStrings(writes);
+        destroyFree(skipped);
+        destroyFree(counts);
+        return status;
+    end;
+
+    generic [S: Region, O: Region]
+    function renameText(source: Span[Nat8, S], out: &![Buffer[Nat8], O]): Index is
+        var tables: Tables := makeTables();
+        var toks: Buffer[Index] := allocateEmpty();
+        var collisions: Buffer[String] := allocateEmpty();
+        var count: Index := 0;
+        if lexUnit(&!tables, source, &!toks) then
+            scanTables(&!tables, "t.hiq", source, &toks);
+            var marks: Buffer[Index] := allocateEmpty();
+            process(&!tables, "t.hiq", source, &toks, &!marks, &!collisions);
+            let extra: Index := nextStamp(&!tables);
+            var extra_olds: Buffer[Index] := allocateEmpty();
+            addPairs(&!tables, source, &toks, &marks, slot_extra, extra, &!extra_olds);
+            var blocks: Buffer[Index] := allocateEmpty();
+            appendDocstringBlocks(source, &toks, &!blocks);
+            var places: Buffer[Index] := allocateEmpty();
+            var texts: Buffer[String] := allocateEmpty();
+            var none_places: Buffer[Index] := allocateEmpty();
+            var none_texts: Buffer[String] := allocateEmpty();
+            var b: Index := 0;
+            while b < (length(&blocks) / 2) do
+                let s: Index := nth(&blocks, b * 2);
+                let e: Index := nth(&blocks, (b * 2) + 1);
+                let text: Span[Nat8, S] := substring(source, s, e);
+                var block_toks: Buffer[Index] := allocateEmpty();
+                if lexUnit(&!tables, text, &!block_toks) then
+                    var block_marks: Buffer[Index] := allocateEmpty();
+                    process(&!tables, "t.hiq", text, &block_toks, &!block_marks, &!collisions);
+                    var edited: Buffer[Nat8] := allocateEmpty();
+                    appendEdited(&!tables, text, &block_toks, &block_marks, extra, &extra_olds, &none_places, &none_texts,
+                        &!edited);
+                    insertBack(&!places, s);
+                    insertBack(&!places, e);
+                    insertBack(&!places, length(&texts));
+                    insertBack(&!texts, fromSpan(wholeSpan(&edited)));
+                    destroyFree(edited);
+                    destroyFree(block_marks);
+                end if;
+                destroyFree(block_toks);
+                b := b + 1;
+            end while;
+            appendEdited(&!tables, source, &toks, &marks, 0, &extra_olds, &places, &texts, &~out);
+            count := length(&collisions);
+            destroyFree(none_places);
+            destroyStrings(none_texts);
+            destroyFree(places);
+            destroyStrings(texts);
+            destroyFree(blocks);
+            destroyFree(extra_olds);
+            destroyFree(marks);
+        else
+            appendSpan(&~out, source);
+            count := 1;
+        end if;
+        destroyStrings(collisions);
+        destroyFree(toks);
+        destroyTables(tables);
+        return count;
+    end;
+
+    ---
+    --- Saved plans
+    ---
+
+    -- A number as the compiler's int_of_string reads it: a sign, a base
+    -- of 0x, 0o, 0b or 0u, and digits with underscores after the first.
+    generic [T: Region]
+    function parseWhole(text: Span[Nat8, T]): Option[Int64] is
+        let n: Index := spanLength(text);
+        var i: Index := 0;
+        var negative: Bool := false;
+        if (n > 0) and ((text[0] = '-') or (text[0] = '+')) then
+            negative := text[0] = '-';
+            i := 1;
+        end if;
+        var base: Int64 := 10;
+        if ((i + 1) < n) and (text[i] = '0') then
+            let letter: Nat8 := text[i + 1];
+            if (letter = 'x') or (letter = 'X') then
+                base := 16;
+            else if (letter = 'o') or (letter = 'O') then
+                base := 8;
+            else if (letter = 'b') or (letter = 'B') then
+                base := 2;
+            else if (letter = 'u') or (letter = 'U') then
+                base := 10;
+            end if;
+            if (letter = 'x') or (letter = 'X') or (letter = 'o') or (letter = 'O') or (letter = 'b') or (letter = 'B')
+                or (letter = 'u') or (letter = 'U') then
+                i := i + 2;
+            end if;
+        end if;
+        var value: Int64 := 0;
+        var digits: Index := 0;
+        var good: Bool := true;
+        while good and (i < n) do
+            let byte: Nat8 := text[i];
+            var digit: Int64 := 99;
+            if isFigure(byte) then
+                digit := int64OfNat8(byte - '0');
+            else if (byte >= 'a') and (byte <= 'f') then
+                digit := int64OfNat8(byte - 87);
+            else if (byte >= 'A') and (byte <= 'F') then
+                digit := int64OfNat8(byte - 55);
+            end if;
+            if (byte = '_') and (digits > 0) then
+                skip;
+            else if digit < base then
+                if value > ((4611686018427387903 - digit) / base) then
+                    good := false;
+                else
+                    value := (value * base) + digit;
+                    digits := digits + 1;
+                end if;
+            else
+                good := false;
+            end if;
+            i := i + 1;
+        end while;
+        if (not good) or (digits = 0) then
+            let none: Option[Int64] := None();
+            return none;
+        end if;
+        if negative then
+            return Some(value => 0 - value);
+        end if;
+        return Some(value => value);
+    end;
+
+    function int64OfNat8(value: Nat8): Int64 is
+        case toInt64(value) of
+            when Some(value as converted: Int64) do
+                return converted;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The last place of a byte in text before stop, plus one; 0 for none.
+    generic [T: Region]
+    function lastBefore(text: Span[Nat8, T], byte: Nat8, stop: Index): Index is
+        var i: Index := stop;
+        while i > 0 do
+            if text[i - 1] = byte then
+                return i;
+            end if;
+            i := i - 1;
+        end while;
+        return 0;
+    end;
+
+    -- Reads file:line:column or file#block:line:column into the numbers and
+    -- texts of a position.  0 read, 1 not a position, 2 a block that is no
+    -- number, which ends the compiler.
+    generic [T: Region, A: Region, B: Region, N: Region, X: Region]
+    function readPosition(text: Span[Nat8, T], expands: Bool, declares: Bool, old_name: Span[Nat8, A], new_name: Span[Nat8, B],
+        numbers: &![Buffer[Int64], N], texts: &![Buffer[String], X]): Index is
+        let c1: Index := lastBefore(text, ':', spanLength(text));
+        if c1 = 0 then
+            return 1;
+        end if;
+        let c2: Index := lastBefore(text, ':', c1 - 1);
+        if c2 = 0 then
+            return 1;
+        end if;
+        let head: Span[Nat8, T] := substring(text, 0, c2 - 1);
+        var file: Span[Nat8, T] := head;
+        var block: Int64 := -1;
+        let hash: Index := lastBefore(head, '#', spanLength(head));
+        if hash > 0 then
+            file := substring(head, 0, hash - 1);
+            case parseWhole(substring(head, hash, spanLength(head))) of
+                when Some(value as read: Int64) do
+                    block := read;
+                when None do
+                    return 2;
+            end case;
+            if block < 0 then
+                block := -2;
+            end if;
+        end if;
+        var line: Int64 := 0;
+        var column: Int64 := 0;
+        case parseWhole(substring(text, c2, c1 - 1)) of
+            when Some(value as read: Int64) do
+                line := read;
+            when None do
+                return 1;
+        end case;
+        case parseWhole(substring(text, c1, spanLength(text))) of
+            when Some(value as read: Int64) do
+                column := read;
+            when None do
+                return 1;
+        end case;
+        insertBack(&~numbers, block);
+        insertBack(&~numbers, line);
+        insertBack(&~numbers, column);
+        insertBack(&~numbers, 0);
+        if declares then
+            insertBack(&~numbers, 1);
+        else
+            insertBack(&~numbers, 0);
+        end if;
+        if expands then
+            insertBack(&~numbers, 1);
+        else
+            insertBack(&~numbers, 0);
+        end if;
+        insertBack(&~numbers, 1);
+        insertBack(&~texts, fromSpan(file));
+        insertBack(&~texts, fromSpan(old_name));
+        insertBack(&~texts, fromSpan(new_name));
+        return 0;
+    end;
+
+    -- A JSON pointer: the base and one more step.
+    generic [B: Region, O: Region]
+    function pointerTo(base: Span[Nat8, B], step: Span[Nat8, Static], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, base);
+        insertBack(&~out, '/');
+        appendSpan(&~out, step);
+        return nil;
+    end;
+
+    generic [B: Region, O: Region]
+    function pointerAt(base: Span[Nat8, B], place: Index, out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, base);
+        insertBack(&~out, '/');
+        appendNumber(place, &~out);
+        return nil;
+    end;
+
+    function isJsonKind(kind: Option[JsonKind], wanted: Index): Bool is
+        case kind of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonString do
+                        return wanted = 1;
+                    when JsonArray do
+                        return wanted = 2;
+                    when JsonObject do
+                        return wanted = 3;
+                    when JsonNull | JsonBoolean | JsonNumber do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- The string member of an object, or the empty string and an error.
+    generic [D: Region, B: Region, E: Region]
+    function memberText(document: &[Json, D], object: Span[Nat8, B], name: Span[Nat8, Static], errors: &![Buffer[String], E]): String is
+        var pointer: Buffer[Nat8] := allocateEmpty();
+        pointerTo(object, name, &!pointer);
+        let found: Option[String] := stringAt(document, wholeSpan(&pointer));
+        destroyFree(pointer);
+        case found of
+            when Some(value as text: String) do
+                return text;
+            when None do
+                var line: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!line, "the plan entry has no ");
+                appendSpan(&!line, name);
+                insertBack(&~errors, fromSpan(wholeSpan(&line)));
+                destroyFree(line);
+                return fromSpan("");
+        end case;
+    end;
+
+    generic [D: Region, B: Region]
+    function countOf(document: &[Json, D], pointer: Span[Nat8, B]): Index is
+        case countAt(document, pointer) of
+            when Some(value as count: Index) do
+                return count;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The positions of one list of an entry, declarations or uses.
+    generic [D: Region, B: Region, T: Region, U: Region, N: Region, X: Region, E: Region]
+    function readPositions(document: &[Json, D], entry: Span[Nat8, B], name: Span[Nat8, Static], declares: Bool,
+        old_name: Span[Nat8, T], new_name: Span[Nat8, U], numbers: &![Buffer[Int64], N], texts: &![Buffer[String], X],
+        errors: &![Buffer[String], E]): Bool is
+        var list: Buffer[Nat8] := allocateEmpty();
+        pointerTo(entry, name, &!list);
+        var crashed: Bool := false;
+        if isJsonKind(kindAt(document, wholeSpan(&list)), 2) then
+            let count: Index := countOf(document, wholeSpan(&list));
+            var k: Index := 0;
+            while k < count do
+                var item: Buffer[Nat8] := allocateEmpty();
+                pointerAt(wholeSpan(&list), k, &!item);
+                case stringAt(document, wholeSpan(&item)) of
+                    when Some(value as text: String) do
+                        let read: Index := readPosition(asSpan(&text), false, declares, old_name, new_name, &~numbers, &~texts);
+                        if read = 1 then
+                            var line: Buffer[Nat8] := allocateEmpty();
+                            appendSpan(&!line, "the plan has a bad position: ");
+                            appendSpan(&!line, asSpan(&text));
+                            insertBack(&~errors, fromSpan(wholeSpan(&line)));
+                            destroyFree(line);
+                        else if read = 2 then
+                            crashed := true;
+                        end if;
+                        destroyString(text);
+                    when None do
+                        skip;
+                end case;
+                destroyFree(item);
+                k := k + 1;
+            end while;
+        end if;
+        destroyFree(list);
+        return not crashed;
+    end;
+
+    -- A saved plan read into positions; the errors of what does not read.
+    -- False when the compiler would end on it: a plan that is no JSON
+    -- object, an entry that is no object, a block that is no number.
+    generic [P: Region, N: Region, X: Region, E: Region]
+    function loadPlan(plan_path: Span[Nat8, P], numbers: &![Buffer[Int64], N], texts: &![Buffer[String], X],
+        errors: &![Buffer[String], E]): Bool is
+        case readFile(plan_path) of
+            when Some(value as text: String) do
+                case readJson(asSpan(&text)) of
+                    when Right(right as document: Json) do
+                        let read: Bool := loadDocument(&document, &~numbers, &~texts, &~errors);
+                        destroyJson(document);
+                        destroyString(text);
+                        return read;
+                    when Left(left as refused: JsonError) do
+                        destroyString(text);
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    generic [D: Region, N: Region, X: Region, E: Region]
+    function loadDocument(document: &[Json, D], numbers: &![Buffer[Int64], N], texts: &![Buffer[String], X],
+        errors: &![Buffer[String], E]): Bool is
+        if not isJsonKind(kindAt(document, ""), 3) then
+            return false;
+        end if;
+        var good: Bool := true;
+        if isJsonKind(kindAt(document, "/plan"), 2) then
+            let count: Index := countOf(document, "/plan");
+            var k: Index := 0;
+            while good and (k < count) do
+                var entry: Buffer[Nat8] := allocateEmpty();
+                pointerAt("/plan", k, &!entry);
+                if isJsonKind(kindAt(document, wholeSpan(&entry)), 3) then
+                    let old_name: String := memberText(document, wholeSpan(&entry), "old", &~errors);
+                    let new_name: String := memberText(document, wholeSpan(&entry), "new", &~errors);
+                    if not readPositions(document, wholeSpan(&entry), "declarations", true, asSpan(&old_name), asSpan(&new_name),
+                        &~numbers, &~texts, &~errors) then
+                        good := false;
+                    end if;
+                    if not readPositions(document, wholeSpan(&entry), "uses", false, asSpan(&old_name), asSpan(&new_name),
+                        &~numbers, &~texts, &~errors) then
+                        good := false;
+                    end if;
+                    destroyString(old_name);
+                    destroyString(new_name);
+                else
+                    good := false;
+                end if;
+                destroyFree(entry);
+                k := k + 1;
+            end while;
+        else
+            insertBack(&~errors, fromSpan("the plan file has no plan list"));
+        end if;
+        if good and isJsonKind(kindAt(document, "/expansions"), 2) then
+            let count: Index := countOf(document, "/expansions");
+            var k: Index := 0;
+            while good and (k < count) do
+                var entry: Buffer[Nat8] := allocateEmpty();
+                pointerAt("/expansions", k, &!entry);
+                if isJsonKind(kindAt(document, wholeSpan(&entry)), 3) then
+                    let at: String := memberText(document, wholeSpan(&entry), "at", &~errors);
+                    let old_name: String := memberText(document, wholeSpan(&entry), "old", &~errors);
+                    let new_name: String := memberText(document, wholeSpan(&entry), "new", &~errors);
+                    let read: Index := readPosition(asSpan(&at), true, true, asSpan(&old_name), asSpan(&new_name), &~numbers, &~texts);
+                    if read = 1 then
+                        var line: Buffer[Nat8] := allocateEmpty();
+                        appendSpan(&!line, "the plan has a bad expansion position: ");
+                        appendSpan(&!line, asSpan(&at));
+                        insertBack(&~errors, fromSpan(wholeSpan(&line)));
+                        destroyFree(line);
+                    else if read = 2 then
+                        good := false;
+                    end if;
+                    destroyString(at);
+                    destroyString(old_name);
+                    destroyString(new_name);
+                else
+                    good := false;
+                end if;
+                destroyFree(entry);
+                k := k + 1;
+            end while;
+        end if;
+        return good;
+    end;
+
+    -- Of positions with one file, block, line and column the last holds,
+    -- as a table keyed by them keeps the last; the others are not alive.
+    generic [N: Region, X: Region]
+    function keepLast(numbers: &![Buffer[Int64], N], texts: &[Buffer[String], X]): Unit is
+        let count: Index := length(&~numbers) / planned_stride;
+        var k: Index := 0;
+        while k < count do
+            var later: Index := k + 1;
+            while later < count do
+                if samePlace(&~numbers, texts, k, later) then
+                    storeNth(&~numbers, (k * planned_stride) + 6, 0);
+                end if;
+                later := later + 1;
+            end while;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [N: Region, X: Region]
+    function samePlace(numbers: &[Buffer[Int64], N], texts: &[Buffer[String], X], a: Index, b: Index): Bool is
+        var f: Index := 0;
+        while f < 3 do
+            if nth(numbers, (a * planned_stride) + f) /= nth(numbers, (b * planned_stride) + f) then
+                return false;
+            end if;
+            f := f + 1;
+        end while;
+        return equal(asSpan(nthRef(texts, a * planned_texts)), asSpan(nthRef(texts, b * planned_texts)));
+    end;
+
+    -- The alive position of a unit at a line and column, plus one; 0 for
+    -- none.
+    generic [N: Region, U: Region]
+    function positionAt(numbers: &[Buffer[Int64], N], unit: &[Buffer[Index], U], line: Int64, column: Int64): Index is
+        var k: Index := 0;
+        while k < length(unit) do
+            let q: Index := nth(unit, k);
+            if (nth(numbers, (q * planned_stride) + 6) = 1) and (nth(numbers, (q * planned_stride) + 1) = line)
+                and (nth(numbers, (q * planned_stride) + 2) = column) then
+                return q + 1;
+            end if;
+            k := k + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The positions of one file and block.
+    generic [N: Region, X: Region, F: Region, U: Region]
+    function unitOf(numbers: &[Buffer[Int64], N], texts: &[Buffer[String], X], file: Span[Nat8, F], block: Int64,
+        unit: &![Buffer[Index], U]): Unit is
+        var k: Index := 0;
+        while k < (length(numbers) / planned_stride) do
+            if (nth(numbers, k * planned_stride) = block) and equal(asSpan(nthRef(texts, k * planned_texts)), file) then
+                insertBack(&~unit, k);
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The text of a unit with the positions of the plan applied; false
+    -- when it does not lex.  A position that does not hold the old name
+    -- is a mismatch.
+    generic [R: Region, T: Region, N: Region, X: Region, U: Region, F: Region, M: Region, A: Region, O: Region]
+    function applyUnit(tables: &![Tables, R], text: Span[Nat8, T], numbers: &![Buffer[Int64], N], texts: &[Buffer[String], X],
+        unit: &[Buffer[Index], U], file: Span[Nat8, F], mismatches: &![Buffer[String], M], applied: &![Buffer[Index], A],
+        out: &![Buffer[Nat8], O]): Bool is
+        var toks: Buffer[Index] := allocateEmpty();
+        if not lexUnit(&~tables, text, &!toks) then
+            insertBack(&~mismatches, fromSpan("a file of the plan does not lex"));
+            destroyFree(toks);
+            return false;
+        end if;
+        var starts: Buffer[Index] := allocateEmpty();
+        appendLineStarts(text, &!starts);
+        var pos: Index := 0;
+        var j: Index := 0;
+        while j < tokenTotal(&toks) do
+            let place: Index := placeOf(&toks, j);
+            let line: Int64 := int64Of(lineOf(&starts, place));
+            let column: Int64 := int64Of(columnOf(&starts, place));
+            let found: Index := positionAt(&~numbers, unit, line, column);
+            if found > 0 then
+                let q: Index := found - 1;
+                storeNth(&~numbers, (q * planned_stride) + 6, 0);
+                appendSpan(&~out, substring(text, pos, place));
+                let old_name: Span[Nat8, X] := asSpan(nthRef(texts, (q * planned_texts) + 1));
+                if not equal(lexemeOf(text, &toks, j), old_name) then
+                    var said: Buffer[Nat8] := allocateEmpty();
+                    appendSpan(&!said, asSpan(nthRef(texts, q * planned_texts)));
+                    insertBack(&!said, ':');
+                    appendInt(line, &!said);
+                    insertBack(&!said, ':');
+                    appendInt(column, &!said);
+                    appendSpan(&!said, ": the plan renames ");
+                    appendSpan(&!said, old_name);
+                    appendSpan(&!said, ", the file has ");
+                    appendSpan(&!said, lexemeOf(text, &toks, j));
+                    insertBack(&~mismatches, fromSpan(wholeSpan(&said)));
+                    destroyFree(said);
+                else
+                    if nth(&~numbers, (q * planned_stride) + 5) = 1 then
+                        appendSpan(&~out, old_name);
+                        appendSpan(&~out, " as ");
+                    end if;
+                    appendSpan(&~out, asSpan(nthRef(texts, (q * planned_texts) + 2)));
+                    addTo(&~applied, 0, 1);
+                end if;
+            else
+                appendSpan(&~out, substring(text, pos, stopOf(&toks, j)));
+            end if;
+            pos := stopOf(&toks, j);
+            j := j + 1;
+        end while;
+        appendSpan(&~out, substring(text, pos, spanLength(text)));
+        destroyFree(starts);
+        destroyFree(toks);
+        return true;
+    end;
+
+    -- The positions no token took, as mismatches or problems.
+    generic [N: Region, X: Region, M: Region]
+    function addLeftOver(numbers: &[Buffer[Int64], N], texts: &[Buffer[String], X], mismatches: &![Buffer[String], M]): Unit is
+        var k: Index := 0;
+        while k < (length(numbers) / planned_stride) do
+            if nth(numbers, (k * planned_stride) + 6) = 1 then
+                var said: Buffer[Nat8] := allocateEmpty();
+                appendSpan(&!said, asSpan(nthRef(texts, k * planned_texts)));
+                insertBack(&!said, ':');
+                appendInt(nth(numbers, (k * planned_stride) + 1), &!said);
+                insertBack(&!said, ':');
+                appendInt(nth(numbers, (k * planned_stride) + 2), &!said);
+                appendSpan(&!said, ": the plan renames ");
+                appendSpan(&!said, asSpan(nthRef(texts, (k * planned_texts) + 1)));
+                appendSpan(&!said, ", no token is there");
+                insertBack(&~mismatches, fromSpan(wholeSpan(&said)));
+                destroyFree(said);
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The examples of a source that lex: first and last byte in pairs.
+    generic [S: Region, O: Region]
+    function appendExamples(source: Span[Nat8, S], examples: &![Buffer[Index], O]): Unit is
+        var tables: Tables := makeTables();
+        var toks: Buffer[Index] := allocateEmpty();
+        if lexUnit(&!tables, source, &!toks) then
+            var blocks: Buffer[Index] := allocateEmpty();
+            appendDocstringBlocks(source, &toks, &!blocks);
+            var b: Index := 0;
+            while b < (length(&blocks) / 2) do
+                var block_toks: Buffer[Index] := allocateEmpty();
+                if lexUnit(&!tables, substring(source, nth(&blocks, b * 2), nth(&blocks, (b * 2) + 1)), &!block_toks) then
+                    insertBack(&~examples, nth(&blocks, b * 2));
+                    insertBack(&~examples, nth(&blocks, (b * 2) + 1));
+                end if;
+                destroyFree(block_toks);
+                b := b + 1;
+            end while;
+            destroyFree(blocks);
+        end if;
+        destroyFree(toks);
+        destroyTables(tables);
+        return nil;
+    end;
+
+    -- One unit of a file with the plan applied, or as it was when the
+    -- plan has no position in it or it does not lex.
+    generic [R: Region, T: Region, N: Region, X: Region, F: Region, M: Region, A: Region, O: Region]
+    function applyBlock(tables: &![Tables, R], text: Span[Nat8, T], numbers: &![Buffer[Int64], N], texts: &[Buffer[String], X],
+        file: Span[Nat8, F], block: Int64, mismatches: &![Buffer[String], M], applied: &![Buffer[Index], A],
+        out: &![Buffer[Nat8], O]): Unit is
+        var unit: Buffer[Index] := allocateEmpty();
+        unitOf(&~numbers, texts, file, block, &!unit);
+        if length(&unit) > 0 then
+            var made: Buffer[Nat8] := allocateEmpty();
+            if applyUnit(&~tables, text, &~numbers, texts, &unit, file, &~mismatches, &~applied, &!made) then
+                appendSpan(&~out, wholeSpan(&made));
+            else
+                appendSpan(&~out, text);
+            end if;
+            destroyFree(made);
+        else
+            appendSpan(&~out, text);
+        end if;
+        destroyFree(unit);
+        return nil;
+    end;
+
+    generic [P: Region, O: Region, E: Region]
+    function applyPlan(plan_path: Span[Nat8, P], out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Index is
+        var numbers: Buffer[Int64] := allocateEmpty();
+        var texts: Buffer[String] := allocateEmpty();
+        var mismatches: Buffer[String] := allocateEmpty();
+        if not loadPlan(plan_path, &!numbers, &!texts, &!mismatches) then
+            appendSpan(&~errors, "hilde rename: the plan ");
+            appendSpan(&~errors, plan_path);
+            appendSpan(&~errors, " is not a plan\n");
+            destroyFree(numbers);
+            destroyStrings(texts);
+            destroyStrings(mismatches);
+            return 2;
+        end if;
+        keepLast(&!numbers, &texts);
+        var names: Buffer[String] := allocateEmpty();
+        var k: Index := 0;
+        while k < (length(&numbers) / planned_stride) do
+            insertBack(&!names, fromSpan(asSpan(nthRef(&texts, k * planned_texts))));
+            k := k + 1;
+        end while;
+        let files: Buffer[String] := sortedUnique(&names);
+        destroyStrings(names);
+        var tables: Tables := makeTables();
+        var applied: Buffer[Index] := allocateEmpty();
+        insertBack(&!applied, 0);
+        var writes: Buffer[String] := allocateEmpty();
+        var f: Index := 0;
+        while f < length(&files) do
+            let path: String := fromSpan(asSpan(nthRef(&files, f)));
+            case readFile(asSpan(&path)) of
+                when Some(value as source: String) do
+                    var made: Buffer[Nat8] := allocateEmpty();
+                    if endsWith(asSpan(&path), ".md") then
+                        var blocks: Buffer[Index] := allocateEmpty();
+                        appendMarkdownBlocks(asSpan(&source), &!blocks);
+                        var pos: Index := 0;
+                        var b: Index := 0;
+                        while b < (length(&blocks) / 2) do
+                            let s: Index := nth(&blocks, b * 2);
+                            let e: Index := nth(&blocks, (b * 2) + 1);
+                            appendSpan(&!made, substring(asSpan(&source), pos, s));
+                            applyBlock(&!tables, substring(asSpan(&source), s, e), &!numbers, &texts, asSpan(&path), int64Of(b),
+                                &!mismatches, &!applied, &!made);
+                            pos := e;
+                            b := b + 1;
+                        end while;
+                        appendSpan(&!made, substring(asSpan(&source), pos, spanLength(asSpan(&source))));
+                        destroyFree(blocks);
+                    else
+                        var examples: Buffer[Index] := allocateEmpty();
+                        appendExamples(asSpan(&source), &!examples);
+                        var middle: Buffer[Nat8] := allocateEmpty();
+                        var pos: Index := 0;
+                        var b: Index := 0;
+                        while b < (length(&examples) / 2) do
+                            let s: Index := nth(&examples, b * 2);
+                            let e: Index := nth(&examples, (b * 2) + 1);
+                            appendSpan(&!middle, substring(asSpan(&source), pos, s));
+                            applyBlock(&!tables, substring(asSpan(&source), s, e), &!numbers, &texts, asSpan(&path), int64Of(b),
+                                &!mismatches, &!applied, &!middle);
+                            pos := e;
+                            b := b + 1;
+                        end while;
+                        appendSpan(&!middle, substring(asSpan(&source), pos, spanLength(asSpan(&source))));
+                        applyBlock(&!tables, wholeSpan(&middle), &!numbers, &texts, asSpan(&path), -1, &!mismatches,
+                            &!applied, &!made);
+                        destroyFree(middle);
+                        destroyFree(examples);
+                    end if;
+                    if not equal(wholeSpan(&made), asSpan(&source)) then
+                        insertBack(&!writes, fromSpan(asSpan(&path)));
+                        insertBack(&!writes, fromSpan(wholeSpan(&made)));
+                    end if;
+                    destroyFree(made);
+                    destroyString(source);
+                when None do
+                    var said: Buffer[Nat8] := allocateEmpty();
+                    appendSpan(&!said, "the plan names a file that is not read: ");
+                    appendSpan(&!said, asSpan(&path));
+                    insertBack(&!mismatches, fromSpan(wholeSpan(&said)));
+                    destroyFree(said);
+            end case;
+            destroyString(path);
+            f := f + 1;
+        end while;
+        addLeftOver(&numbers, &texts, &!mismatches);
+        let sorted: Buffer[String] := sortedUnique(&mismatches);
+        let good: Bool := length(&sorted) = 0;
+        appendSpan(&~out, "{");
+        appendField("command", true, &~out);
+        appendJsonString("rename-apply", &~out);
+        appendField("applied", false, &~out);
+        appendBool(good and (length(&writes) > 0), &~out);
+        appendField("plan", false, &~out);
+        appendJsonString(plan_path, &~out);
+        appendField("files_read", false, &~out);
+        appendNumber(length(&files), &~out);
+        appendField("files_changed", false, &~out);
+        appendNumber(length(&writes) / 2, &~out);
+        appendField("positions", false, &~out);
+        appendNumber(nth(&applied, 0), &~out);
+        appendField("mismatches", false, &~out);
+        appendJsonList(&sorted, &~out);
+        appendSpan(&~out, "}\n");
+        var status: Index := 1;
+        if good then
+            status := 0;
+            k := 0;
+            while k < (length(&writes) / 2) do
+                let written: Bool := writeFile(asSpan(nthRef(&writes, k * 2)), asSpan(nthRef(&writes, (k * 2) + 1)));
+                k := k + 1;
+            end while;
+        end if;
+        destroyStrings(sorted);
+        destroyStrings(writes);
+        destroyFree(applied);
+        destroyTables(tables);
+        destroyStrings(files);
+        destroyStrings(mismatches);
+        destroyStrings(texts);
+        destroyFree(numbers);
+        return status;
+    end;
+
+    ---
+    --- Comparing two files
+    ---
+
+    -- The plan of one source on its own, as --compare reads it without a
+    -- plan file: the file is its own world.
+    generic [F: Region, S: Region, N: Region, X: Region, C: Region]
+    function planOfText(file: Span[Nat8, F], source: Span[Nat8, S], numbers: &![Buffer[Int64], N], texts: &![Buffer[String], X],
+        collisions: &![Buffer[String], C]): Unit is
+        var tables: Tables := makeTables();
+        var toks: Buffer[Index] := allocateEmpty();
+        if lexUnit(&!tables, source, &!toks) then
+            scanTables(&!tables, file, source, &toks);
+            var marks: Buffer[Index] := allocateEmpty();
+            process(&!tables, file, source, &toks, &!marks, &~collisions);
+            appendPlanned(&!tables, file, -1, source, &toks, &marks, &~numbers, &~texts);
+            var blocks: Buffer[Index] := allocateEmpty();
+            appendDocstringBlocks(source, &toks, &!blocks);
+            var example: Index := 0;
+            var b: Index := 0;
+            while b < (length(&blocks) / 2) do
+                let text: Span[Nat8, S] := substring(source, nth(&blocks, b * 2), nth(&blocks, (b * 2) + 1));
+                var block_toks: Buffer[Index] := allocateEmpty();
+                if lexUnit(&!tables, text, &!block_toks) then
+                    var block_marks: Buffer[Index] := allocateEmpty();
+                    process(&!tables, file, text, &block_toks, &!block_marks, &~collisions);
+                    appendPlanned(&!tables, file, int64Of(example), text, &block_toks, &block_marks, &~numbers, &~texts);
+                    destroyFree(block_marks);
+                    example := example + 1;
+                end if;
+                destroyFree(block_toks);
+                b := b + 1;
+            end while;
+            destroyFree(blocks);
+            destroyFree(marks);
+        end if;
+        destroyFree(toks);
+        destroyTables(tables);
+        return nil;
+    end;
+
+    -- One unexpected difference: the line, column and the two texts.
+    generic [A: Region, B: Region, U: Region, W: Region]
+    function addUnexpected(line: Int64, column: Int64, first_text: Span[Nat8, A], second_text: Span[Nat8, B],
+        places: &![Buffer[Int64], U], words: &![Buffer[String], W]): Unit is
+        insertBack(&~places, line);
+        insertBack(&~places, column);
+        insertBack(&~words, fromSpan(first_text));
+        insertBack(&~words, fromSpan(second_text));
+        return nil;
+    end;
+
+    -- One unit of the old file against the same unit of the new: the
+    -- tokens must agree except where the plan renames.  Adds the names
+    -- changed and the counts of tokens to sums.
+    generic [R: Region, S: Region, T: Region, N: Region, X: Region, U: Region, W: Region, C: Region]
+    function compareUnit(tables: &![Tables, R], block: Int64, old_source: Span[Nat8, S], new_source: Span[Nat8, T],
+        numbers: &![Buffer[Int64], N], texts: &[Buffer[String], X], places: &![Buffer[Int64], U], words: &![Buffer[String], W],
+        sums: &![Buffer[Index], C]): Unit is
+        var old_toks: Buffer[Index] := allocateEmpty();
+        var new_toks: Buffer[Index] := allocateEmpty();
+        let old_lexed: Bool := lexUnit(&~tables, old_source, &!old_toks);
+        let new_lexed: Bool := lexUnit(&~tables, new_source, &!new_toks);
+        if not (old_lexed and new_lexed) then
+            addUnexpected(0, 0, "a file does not lex", "", &~places, &~words);
+            destroyFree(old_toks);
+            destroyFree(new_toks);
+            return nil;
+        end if;
+        var unit: Buffer[Index] := allocateEmpty();
+        var k: Index := 0;
+        while k < (length(&~numbers) / planned_stride) do
+            if nth(&~numbers, k * planned_stride) = block then
+                insertBack(&!unit, k);
+            end if;
+            k := k + 1;
+        end while;
+        var starts: Buffer[Index] := allocateEmpty();
+        appendLineStarts(old_source, &!starts);
+        let n_old: Index := tokenTotal(&old_toks);
+        let n_new: Index := tokenTotal(&new_toks);
+        var i: Index := 0;
+        var j: Index := 0;
+        var changed: Index := 0;
+        while (i < n_old) and (j < n_new) do
+            let place: Index := placeOf(&old_toks, i);
+            let line: Int64 := int64Of(lineOf(&starts, place));
+            let column: Int64 := int64Of(columnOf(&starts, place));
+            let found: Index := positionAt(&~numbers, &unit, line, column);
+            if found > 0 then
+                let q: Index := found - 1;
+                storeNth(&~numbers, (q * planned_stride) + 6, 0);
+                let old_name: Span[Nat8, X] := asSpan(nthRef(texts, (q * planned_texts) + 1));
+                let new_name: Span[Nat8, X] := asSpan(nthRef(texts, (q * planned_texts) + 2));
+                let expands: Bool := nth(&~numbers, (q * planned_stride) + 5) = 1;
+                if isName(&old_toks, i) and equal(lexemeOf(old_source, &old_toks, i), old_name) then
+                    changed := changed + 1;
+                    var good: Bool := false;
+                    if expands then
+                        if (j + 2) < n_new then
+                            good := sameToken(new_source, &new_toks, j, old_source, &old_toks, i)
+                                and isKind(&new_toks, j + 1, AsKeyword()) and isName(&new_toks, j + 2)
+                                and equal(lexemeOf(new_source, &new_toks, j + 2), new_name);
+                        end if;
+                    else
+                        good := sameToken(new_source, &new_toks, j, old_source, &old_toks, i)
+                            and equal(lexemeOf(new_source, &new_toks, j), new_name);
+                    end if;
+                    if not good then
+                        if j < n_new then
+                            addUnexpected(line, column, old_name, lexemeOf(new_source, &new_toks, j), &~places, &~words);
+                        else
+                            addUnexpected(line, column, old_name, "(end)", &~places, &~words);
+                        end if;
+                    end if;
+                    if expands then
+                        j := j + 3;
+                    else
+                        j := j + 1;
+                    end if;
+                    i := i + 1;
+                else
+                    addUnexpected(line, column, old_name, lexemeOf(old_source, &old_toks, i), &~places, &~words);
+                    i := i + 1;
+                    if j < n_new then
+                        j := j + 1;
+                    end if;
+                end if;
+            else
+                if not sameToken(new_source, &new_toks, j, old_source, &old_toks, i) then
+                    addUnexpected(line, column, lexemeOf(old_source, &old_toks, i), lexemeOf(new_source, &new_toks, j),
+                        &~places, &~words);
+                end if;
+                i := i + 1;
+                j := j + 1;
+            end if;
+        end while;
+        while i < n_old do
+            let place: Index := placeOf(&old_toks, i);
+            addUnexpected(int64Of(lineOf(&starts, place)), int64Of(columnOf(&starts, place)),
+                lexemeOf(old_source, &old_toks, i), "(end of the new file)", &~places, &~words);
+            i := i + 1;
+        end while;
+        while j < n_new do
+            addUnexpected(0, 0, "(end of the old file)", lexemeOf(new_source, &new_toks, j), &~places, &~words);
+            j := j + 1;
+        end while;
+        addTo(&~sums, 0, changed);
+        addTo(&~sums, 1, n_old);
+        addTo(&~sums, 2, n_new);
+        destroyFree(starts);
+        destroyFree(unit);
+        destroyFree(old_toks);
+        destroyFree(new_toks);
+        return nil;
+    end;
+
+    generic [A: Region, B: Region, S: Region, P: Region, U: Region, W: Region, O: Region]
+    function appendCompareReport(old_path: Span[Nat8, A], new_path: Span[Nat8, B], sums: &[Buffer[Index], S],
+        problems: &[Buffer[String], P], places: &[Buffer[Int64], U], words: &[Buffer[String], W], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "{");
+        appendField("command", true, &~out);
+        appendJsonString("rename-compare", &~out);
+        appendField("old", false, &~out);
+        appendJsonString(old_path, &~out);
+        appendField("new", false, &~out);
+        appendJsonString(new_path, &~out);
+        appendField("tokens_old", false, &~out);
+        appendNumber(nth(sums, 1), &~out);
+        appendField("tokens_new", false, &~out);
+        appendNumber(nth(sums, 2), &~out);
+        appendField("identifiers_changed", false, &~out);
+        appendNumber(nth(sums, 0), &~out);
+        appendField("unexpected", false, &~out);
+        insertBack(&~out, '[');
+        var k: Index := 0;
+        while k < (length(places) / 2) do
+            if k > 0 then
+                insertBack(&~out, ',');
+            end if;
+            var at: Buffer[Nat8] := allocateEmpty();
+            appendPosition(old_path, -1, nth(places, k * 2), nth(places, (k * 2) + 1), &!at);
+            insertBack(&~out, '{');
+            appendField("at", true, &~out);
+            appendJsonString(wholeSpan(&at), &~out);
+            appendField("from", false, &~out);
+            appendJsonString(asSpan(nthRef(words, k * 2)), &~out);
+            appendField("to", false, &~out);
+            appendJsonString(asSpan(nthRef(words, (k * 2) + 1)), &~out);
+            insertBack(&~out, '}');
+            destroyFree(at);
+            k := k + 1;
+        end while;
+        insertBack(&~out, ']');
+        appendField("problems", false, &~out);
+        appendJsonList(problems, &~out);
+        appendSpan(&~out, "}\n");
+        return nil;
+    end;
+
+    generic [P: Region, A: Region, B: Region, O: Region, E: Region]
+    function comparePlan(plan_path: Span[Nat8, P], old_path: Span[Nat8, A], new_path: Span[Nat8, B],
+        out: &![Buffer[Nat8], O], errors: &![Buffer[Nat8], E]): Index is
+        var sums: Buffer[Index] := allocateEmpty();
+        insertBack(&!sums, 0);
+        insertBack(&!sums, 0);
+        insertBack(&!sums, 0);
+        var problems: Buffer[String] := allocateEmpty();
+        var places: Buffer[Int64] := allocateEmpty();
+        var words: Buffer[String] := allocateEmpty();
+        let old_read: Option[String] := readFile(old_path);
+        let new_read: Option[String] := readFile(new_path);
+        var status: Index := 1;
+        case old_read of
+            when Some(value as old_source: String) do
+                case new_read of
+                    when Some(value as new_source: String) do
+                        status := compareSources(plan_path, old_path, asSpan(&old_source), asSpan(&new_source), &!sums,
+                            &!problems, &!places, &!words);
+                        destroyString(new_source);
+                    when None do
+                        insertBack(&!problems, joinedProblem(old_path, new_path));
+                end case;
+                destroyString(old_source);
+            when None do
+                case new_read of
+                    when Some(value as new_source: String) do
+                        destroyString(new_source);
+                    when None do
+                        skip;
+                end case;
+                insertBack(&!problems, joinedProblem(old_path, new_path));
+        end case;
+        if status = 2 then
+            appendSpan(&~errors, "hilde rename: the plan ");
+            appendSpan(&~errors, plan_path);
+            appendSpan(&~errors, " is not a plan\n");
+        else
+            let sorted: Buffer[String] := sortedUnique(&problems);
+            appendCompareReport(old_path, new_path, &sums, &sorted, &places, &words, &~out);
+            if (length(&sorted) = 0) and (length(&places) = 0) then
+                status := 0;
+            else
+                status := 1;
+            end if;
+            destroyStrings(sorted);
+        end if;
+        destroyStrings(words);
+        destroyFree(places);
+        destroyStrings(problems);
+        destroyFree(sums);
+        return status;
+    end;
+
+    generic [A: Region, B: Region]
+    function joinedProblem(old_path: Span[Nat8, A], new_path: Span[Nat8, B]): String is
+        var said: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!said, old_path);
+        appendSpan(&!said, " or ");
+        appendSpan(&!said, new_path);
+        appendSpan(&!said, " does not read");
+        let made: String := fromSpan(wholeSpan(&said));
+        destroyFree(said);
+        return made;
+    end;
+
+    -- The comparison of two read files; 2 when the plan ends the compiler.
+    generic [P: Region, A: Region, S: Region, T: Region, C: Region, Q: Region, U: Region, W: Region]
+    function compareSources(plan_path: Span[Nat8, P], old_path: Span[Nat8, A], old_source: Span[Nat8, S],
+        new_source: Span[Nat8, T], sums: &![Buffer[Index], C], problems: &![Buffer[String], Q], places: &![Buffer[Int64], U],
+        words: &![Buffer[String], W]): Index is
+        var numbers: Buffer[Int64] := allocateEmpty();
+        var texts: Buffer[String] := allocateEmpty();
+        if spanLength(plan_path) > 0 then
+            var all_numbers: Buffer[Int64] := allocateEmpty();
+            var all_texts: Buffer[String] := allocateEmpty();
+            let read: Bool := loadPlan(plan_path, &!all_numbers, &!all_texts, &~problems);
+            var k: Index := 0;
+            while k < (length(&all_numbers) / planned_stride) do
+                if equal(asSpan(nthRef(&all_texts, k * planned_texts)), old_path) then
+                    var f: Index := 0;
+                    while f < planned_stride do
+                        insertBack(&!numbers, nth(&all_numbers, (k * planned_stride) + f));
+                        f := f + 1;
+                    end while;
+                    f := 0;
+                    while f < planned_texts do
+                        insertBack(&!texts, fromSpan(asSpan(nthRef(&all_texts, (k * planned_texts) + f))));
+                        f := f + 1;
+                    end while;
+                end if;
+                k := k + 1;
+            end while;
+            destroyFree(all_numbers);
+            destroyStrings(all_texts);
+            if not read then
+                destroyFree(numbers);
+                destroyStrings(texts);
+                return 2;
+            end if;
+        else
+            planOfText(old_path, old_source, &!numbers, &!texts, &~problems);
+        end if;
+        keepLast(&!numbers, &texts);
+        var tables: Tables := makeTables();
+        if endsWith(old_path, ".md") then
+            var old_blocks: Buffer[Index] := allocateEmpty();
+            var new_blocks: Buffer[Index] := allocateEmpty();
+            appendMarkdownBlocks(old_source, &!old_blocks);
+            appendMarkdownBlocks(new_source, &!new_blocks);
+            if length(&old_blocks) /= length(&new_blocks) then
+                insertBack(&~problems, fromSpan("the fenced blocks of the two files differ in number"));
+            end if;
+            var b: Index := 0;
+            while (b < (length(&old_blocks) / 2)) and (b < (length(&new_blocks) / 2)) do
+                compareUnit(&!tables, int64Of(b), substring(old_source, nth(&old_blocks, b * 2), nth(&old_blocks, (b * 2) + 1)),
+                    substring(new_source, nth(&new_blocks, b * 2), nth(&new_blocks, (b * 2) + 1)), &!numbers, &texts,
+                    &~places, &~words, &~sums);
+                b := b + 1;
+            end while;
+            destroyFree(old_blocks);
+            destroyFree(new_blocks);
+        else
+            compareUnit(&!tables, -1, old_source, new_source, &!numbers, &texts, &~places, &~words, &~sums);
+            var old_examples: Buffer[Index] := allocateEmpty();
+            var new_examples: Buffer[Index] := allocateEmpty();
+            appendExamples(old_source, &!old_examples);
+            appendExamples(new_source, &!new_examples);
+            if length(&old_examples) /= length(&new_examples) then
+                insertBack(&~problems, fromSpan("the docstring examples of the two files differ in number"));
+            end if;
+            var b: Index := 0;
+            while (b < (length(&old_examples) / 2)) and (b < (length(&new_examples) / 2)) do
+                compareUnit(&!tables, int64Of(b), substring(old_source, nth(&old_examples, b * 2), nth(&old_examples, (b * 2) + 1)),
+                    substring(new_source, nth(&new_examples, b * 2), nth(&new_examples, (b * 2) + 1)), &!numbers, &texts,
+                    &~places, &~words, &~sums);
+                b := b + 1;
+            end while;
+            destroyFree(old_examples);
+            destroyFree(new_examples);
+        end if;
+        addLeftOver(&numbers, &texts, &~problems);
+        destroyTables(tables);
+        destroyFree(numbers);
+        destroyStrings(texts);
+        return 0;
+    end;
+end module body.

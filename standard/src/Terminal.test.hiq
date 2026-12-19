@@ -1,0 +1,333 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- The writers against the bytes of each sequence, and raw mode on a
+-- pseudo-terminal of the test's own: a key reaches the terminal without a
+-- line end and is not echoed, and after leaveRawMode it is echoed again.
+import Standard.Testing (
+    assertTrue,
+    assertFalse
+);
+import Standard.String (
+    String,
+    asSpan,
+    destroyString
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    finalize
+);
+import Standard.Text (
+    equal,
+    contains
+);
+import Standard.File (
+    FileDescriptor,
+    PtyPair,
+    Pipe,
+    WaitFailure,
+    openPty,
+    openPipe,
+    closePipe,
+    readEnd,
+    closeFile,
+    makeNonblocking,
+    readWithin,
+    writeAll,
+    fileNumber
+);
+import Standard.Poller (
+    Poller,
+    Event,
+    interest_read,
+    createPoller,
+    destroyPoller,
+    watchFile,
+    unwatchFile,
+    waitFor,
+    nthEvent,
+    eventDescriptor,
+    eventReadable
+);
+import Standard.Terminal (
+    TerminalSize,
+    RawMode,
+    terminalSize,
+    setTerminalSize,
+    enterRawMode,
+    leaveRawMode,
+    isCooked,
+    alternateScreen,
+    showCursor,
+    moveCursor,
+    clearScreen,
+    clearToLineEnd,
+    resetStyle,
+    setBold,
+    setUnderline,
+    setReverse,
+    foreground16,
+    background16,
+    foreground256,
+    background256,
+    foregroundRgb,
+    backgroundRgb,
+    bracketedPaste,
+    mouseReporting,
+    focusReporting
+);
+
+module body Standard.Terminal.Test is
+    function holds(builder: StringBuilder, wanted: Span[Nat8, Static]): Bool is
+        let text: String := finalize(builder);
+        let same: Bool := equal(asSpan(&text), wanted);
+        destroyString(text);
+        return same;
+    end;
+
+    function testModes(): Unit is
+        var a: StringBuilder := makeStringBuilder();
+        alternateScreen(&!a, true);
+        alternateScreen(&!a, false);
+        assertTrue(holds(a, "\u{1b}[?1049h\u{1b}[?1049l"), "the second screen on and off");
+        var b: StringBuilder := makeStringBuilder();
+        showCursor(&!b, false);
+        showCursor(&!b, true);
+        assertTrue(holds(b, "\u{1b}[?25l\u{1b}[?25h"), "the cursor hidden and shown");
+        var c: StringBuilder := makeStringBuilder();
+        bracketedPaste(&!c, true);
+        focusReporting(&!c, true);
+        assertTrue(holds(c, "\u{1b}[?2004h\u{1b}[?1004h"), "bracketed paste and focus on");
+        var d: StringBuilder := makeStringBuilder();
+        mouseReporting(&!d, true);
+        assertTrue(holds(d, "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h"), "the mouse on");
+        var e: StringBuilder := makeStringBuilder();
+        mouseReporting(&!e, false);
+        assertTrue(holds(e, "\u{1b}[?1006l\u{1b}[?1002l\u{1b}[?1000l"), "the mouse off, the other way round");
+        return nil;
+    end;
+
+    function testCursorAndClearing(): Unit is
+        var a: StringBuilder := makeStringBuilder();
+        moveCursor(&!a, 5, 10);
+        assertTrue(holds(a, "\u{1b}[5;10H"), "row 5, column 10");
+        var b: StringBuilder := makeStringBuilder();
+        moveCursor(&!b, 1, 1);
+        moveCursor(&!b, 65535, 300);
+        assertTrue(holds(b, "\u{1b}[1;1H\u{1b}[65535;300H"), "the corner and far away");
+        var c: StringBuilder := makeStringBuilder();
+        clearScreen(&!c);
+        clearToLineEnd(&!c);
+        assertTrue(holds(c, "\u{1b}[2J\u{1b}[K"), "the screen and the rest of a line cleared");
+        return nil;
+    end;
+
+    function testStyles(): Unit is
+        var a: StringBuilder := makeStringBuilder();
+        setBold(&!a);
+        setUnderline(&!a);
+        setReverse(&!a);
+        resetStyle(&!a);
+        assertTrue(holds(a, "\u{1b}[1m\u{1b}[4m\u{1b}[7m\u{1b}[0m"), "bold, underline, reverse, reset");
+        var b: StringBuilder := makeStringBuilder();
+        foreground16(&!b, 0);
+        foreground16(&!b, 1);
+        foreground16(&!b, 7);
+        foreground16(&!b, 8);
+        foreground16(&!b, 15);
+        assertTrue(holds(b, "\u{1b}[30m\u{1b}[31m\u{1b}[37m\u{1b}[90m\u{1b}[97m"), "the 16 colours of the text");
+        var c: StringBuilder := makeStringBuilder();
+        background16(&!c, 4);
+        background16(&!c, 12);
+        assertTrue(holds(c, "\u{1b}[44m\u{1b}[104m"), "the 16 colours of the background");
+        var d: StringBuilder := makeStringBuilder();
+        foreground256(&!d, 208);
+        background256(&!d, 0);
+        assertTrue(holds(d, "\u{1b}[38;5;208m\u{1b}[48;5;0m"), "256 colours");
+        var e: StringBuilder := makeStringBuilder();
+        foregroundRgb(&!e, 255, 128, 0);
+        backgroundRgb(&!e, 1, 2, 3);
+        assertTrue(holds(e, "\u{1b}[38;2;255;128;0m\u{1b}[48;2;1;2;3m"), "colours of 24 bits");
+        return nil;
+    end;
+
+    -- The rows and columns of the terminal at file, as one number, or 0.
+    generic [R: Region]
+    function sizeOf(file: &[FileDescriptor, R]): Int64 is
+        case terminalSize(file) of
+            when Some(value as size: TerminalSize) do
+                case toInt64(size.rows) of
+                    when Some(value as rows: Int64) do
+                        case toInt64(size.columns) of
+                            when Some(value as columns: Int64) do
+                                return (rows * 1000) + columns;
+                            when None do
+                                return 0;
+                        end case;
+                    when None do
+                        return 0;
+                end case;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- What comes out of file within milliseconds, or the empty string.
+    generic [R: Region]
+    function readSome(file: &![FileDescriptor, R], milliseconds: Nat32): String is
+        case readWithin(file, 256, milliseconds) of
+            when Right(right as text: String) do
+                return text;
+            when Left(left as failure: WaitFailure) do
+                return makeEmptyText();
+        end case;
+    end;
+
+    function makeEmptyText(): String is
+        let builder: StringBuilder := makeStringBuilder();
+        return finalize(builder);
+    end;
+
+    generic [R: Region]
+    function readHolds(file: &![FileDescriptor, R], milliseconds: Nat32, wanted: Span[Nat8, Static]): Bool is
+        let text: String := readSome(file, milliseconds);
+        let found: Bool := contains(asSpan(&text), wanted);
+        destroyString(text);
+        return found;
+    end;
+
+    generic [R: Region]
+    function readsNothing(file: &![FileDescriptor, R], milliseconds: Nat32): Bool is
+        case readWithin(file, 256, milliseconds) of
+            when Right(right as text: String) do
+                destroyString(text);
+                return false;
+            when Left(left as failure: WaitFailure) do
+                return true;
+        end case;
+    end;
+
+    function testRawModeOnPty(): Unit is
+        case openPty(24, 80) of
+            when Some(value as pair: PtyPair) do
+                let { manager: FileDescriptor, subsidiary: FileDescriptor } := pair;
+                var host: FileDescriptor := manager;
+                var tty: FileDescriptor := subsidiary;
+                assertTrue(makeNonblocking(&!host), "the manager side reads without blocking");
+                assertTrue(makeNonblocking(&!tty), "the terminal reads without blocking");
+                assertTrue(sizeOf(&tty) = 24080, "the size the terminal was opened with");
+                assertTrue(setTerminalSize(&!host, 30, 100), "the size set through the manager side");
+                assertTrue(sizeOf(&tty) = 30100, "the terminal has the new size");
+                assertTrue(isCooked(&tty), "a new terminal reads lines and echoes");
+                assertTrue(writeAll(&!host, "a"), "a key typed");
+                assertTrue(readsNothing(&!tty, 200), "in cooked mode a key waits for its line");
+                assertTrue(readHolds(&!host, 2000, "a"), "and it is echoed");
+                assertTrue(writeAll(&!host, "\n"), "the line ended");
+                assertTrue(readHolds(&!tty, 2000, "a\n"), "the line arrives");
+                assertTrue(readHolds(&!host, 2000, "\r\n"), "the echo of the line end");
+                case enterRawMode(&tty) of
+                    when Some(value as raw: RawMode) do
+                        assertFalse(isCooked(&tty), "raw mode reads no lines");
+                        case enterRawMode(&tty) of
+                            when Some(value as twice: RawMode) do
+                                assertFalse(true, "a second raw mode is refused");
+                                let undone: Bool := leaveRawMode(twice);
+                            when None do
+                                assertTrue(true, "a second raw mode is refused");
+                        end case;
+                        assertTrue(writeAll(&!host, "x\r"), "a key and a carriage return typed");
+                        assertTrue(readHolds(&!tty, 2000, "x\r"), "both arrive at once and unchanged");
+                        assertTrue(readsNothing(&!host, 200), "nothing is echoed");
+                        assertTrue(writeAll(&!host, "\u{3}"), "control and c typed");
+                        assertTrue(readHolds(&!tty, 2000, "\u{3}"), "it is a byte, not a signal");
+                        assertTrue(leaveRawMode(raw), "raw mode left");
+                    when None do
+                        assertFalse(true, "raw mode on a pseudo-terminal");
+                end case;
+                assertTrue(isCooked(&tty), "the settings from before are back");
+                assertTrue(writeAll(&!host, "b"), "another key typed");
+                assertTrue(readHolds(&!host, 2000, "b"), "it is echoed again");
+                assertTrue(closeFile(tty), "the terminal closed");
+                assertTrue(closeFile(host), "the manager side closed");
+            when None do
+                assertFalse(true, "a pseudo-terminal opened");
+        end case;
+        return nil;
+    end;
+
+    -- Whether the first event of the last wait is file, ready to be read.
+    generic [R: Region, S: Region]
+    function readyToRead(poller: &[Poller, R], file: &[FileDescriptor, S]): Bool is
+        case nthEvent(poller, 0) of
+            when Some(value as event: Event) do
+                return eventReadable(event) and (eventDescriptor(event) = fileNumber(file));
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- The manager side of a pseudo-terminal can be watched by a poller: it
+    -- is not ready before the terminal writes, and ready after.
+    function testManagerSideIsPolled(): Unit is
+        case openPty(24, 80) of
+            when Some(value as pair: PtyPair) do
+                let { manager: FileDescriptor, subsidiary: FileDescriptor } := pair;
+                var host: FileDescriptor := manager;
+                var tty: FileDescriptor := subsidiary;
+                case createPoller() of
+                    when Some(value as made: Poller) do
+                        var poller: Poller := made;
+                        assertTrue(watchFile(&!poller, &host, interest_read), "the manager side is watched");
+                        case waitFor(&!poller, 100) of
+                            when Some(value as ready: Index) do
+                                assertTrue(ready = 0, "nothing to read before the terminal writes");
+                            when None do
+                                assertFalse(true, "the first wait");
+                        end case;
+                        assertTrue(writeAll(&!tty, "z"), "the terminal writes");
+                        case waitFor(&!poller, 2000) of
+                            when Some(value as ready: Index) do
+                                assertTrue(ready = 1, "one descriptor is ready");
+                                assertTrue(readyToRead(&poller, &host), "the manager side, to be read");
+                            when None do
+                                assertFalse(true, "the second wait");
+                        end case;
+                        assertTrue(unwatchFile(&!poller, &host), "the manager side no longer watched");
+                        destroyPoller(poller);
+                    when None do
+                        assertFalse(true, "a poller on this system");
+                end case;
+                assertTrue(closeFile(tty), "the terminal closed");
+                assertTrue(closeFile(host), "the manager side closed");
+            when None do
+                assertFalse(true, "a pseudo-terminal opened");
+        end case;
+        return nil;
+    end;
+
+    function testNoTerminal(): Unit is
+        case openPipe() of
+            when Some(value as made: Pipe) do
+                let pipe: Pipe := made;
+                assertTrue(sizeOf(readEnd(&pipe)) = 0, "a pipe has no size");
+                assertFalse(isCooked(readEnd(&pipe)), "a pipe is not cooked");
+                case enterRawMode(readEnd(&pipe)) of
+                    when Some(value as raw: RawMode) do
+                        assertFalse(true, "a pipe has no raw mode");
+                        let undone: Bool := leaveRawMode(raw);
+                    when None do
+                        assertTrue(true, "a pipe has no raw mode");
+                end case;
+                assertTrue(closePipe(pipe), "the pipe closed");
+            when None do
+                assertFalse(true, "a pipe opened");
+        end case;
+        return nil;
+    end;
+end module body.

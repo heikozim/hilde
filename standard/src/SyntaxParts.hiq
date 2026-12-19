@@ -1,0 +1,460 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    fromSpan,
+    destroyString,
+    length,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    destroyEmpty,
+    length as bufferLength,
+    nth,
+    nthRef,
+    insertBack,
+    appendSpan,
+    removeLast,
+    wholeSpan
+);
+import Standard.Text (
+    equal
+);
+import Standard.Platform (
+    processorCount
+);
+import Standard.File (
+    FileDescriptor,
+    openRead,
+    readAll,
+    writeAll,
+    closeFile,
+    createNewFile,
+    removeFileIfThere,
+    removeDirectory
+);
+import Standard.SyntaxCompile (
+    Compilation,
+    Runtime,
+    unitCount,
+    appendUnitName,
+    unitSourceCount,
+    unitSourceName,
+    unitSourceText,
+    appendUnitLibraries,
+    appendUnitText,
+    appendLibraries
+);
+import Standard.SyntaxBuild (
+    appendCompiler,
+    appendLibraryFlags,
+    runCaptured,
+    runAll,
+    makeTemporaryDirectory
+);
+import Standard.SyntaxCache (
+    Cache,
+    Lookup,
+    Hit,
+    Miss,
+    Refused,
+    appendField,
+    beginKey,
+    appendKey,
+    lookupEntry,
+    storeEntry,
+    trace
+);
+
+module body Standard.SyntaxParts is
+    ---
+    --- Words and numbers
+    ---
+
+    -- A count in decimal figures.
+    generic [O: Region]
+    function appendDecimal(count: Index, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var divisor: Index := 1;
+        while (count / divisor) >= 10 do
+            divisor := divisor * 10;
+        end while;
+        while divisor > 0 do
+            insertBack(&~out, figures[(count / divisor) % 10]);
+            divisor := divisor / 10;
+        end while;
+        return nil;
+    end;
+
+    -- A field of a key that holds a count.
+    generic [O: Region]
+    function appendCountField(count: Index, out: &![Buffer[Nat8], O]): Unit is
+        var figures: Buffer[Nat8] := allocateEmpty();
+        appendDecimal(count, &!figures);
+        appendField(wholeSpan(&figures), &~out);
+        destroyFree(figures);
+        return nil;
+    end;
+
+    -- Appends a word.
+    generic [T: Region, W: Region]
+    function addWord(word: Span[Nat8, T], words: &![Buffer[String], W]): Unit is
+        insertBack(&~words, fromSpan(word));
+        return nil;
+    end;
+
+    -- Appends a copy of every word given.
+    generic [F: Region, W: Region]
+    function addWords(given: &[Buffer[String], F], words: &![Buffer[String], W]): Unit is
+        var i: Index := 0;
+        while i < bufferLength(given) do
+            insertBack(&~words, fromSpan(asSpan(nthRef(given, i))));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    function dropWords(words: Buffer[String]): Unit is
+        var left: Buffer[String] := words;
+        while bufferLength(&left) > 0 do
+            destroyString(removeLast(&!left));
+        end while;
+        destroyEmpty(left);
+        return nil;
+    end;
+
+    -- Whether a flag of pkg-config changes how a unit compiles: a search
+    -- path of headers or a macro.  The others are for the link.
+    generic [F: Region]
+    function isCompileFlag(flag: Span[Nat8, F]): Bool is
+        if spanLength(flag) <= 2 then
+            return false;
+        end if;
+        return (flag[0] = '-') and ((flag[1] = 'I') or (flag[1] = 'D'));
+    end;
+
+    ---
+    --- The flags of the libraries, asked once per build
+    ---
+
+    -- Appends the flags of a library: those asked before when names holds
+    -- it, else asked now and kept, the flags of all names one after the
+    -- other in flags and two marks for each name in marks.  pkg-config
+    -- runs up to four times for a library, and every unit names the
+    -- libraries of the modules up to it.
+    generic [N: Region, F: Region, M: Region, L: Region, O: Region]
+    function flagsOf(names: &![Buffer[String], N], flags: &![Buffer[String], F], marks: &![Buffer[Index], M],
+        library: Span[Nat8, L], foreign_machine: Bool, out: &![Buffer[String], O]): Unit is
+        var i: Index := 0;
+        while i < bufferLength(&names) do
+            if equal(asSpan(nthRef(&names, i)), library) then
+                var k: Index := nth(&marks, i * 2);
+                let stop: Index := nth(&marks, (i * 2) + 1);
+                while k < stop do
+                    insertBack(&~out, fromSpan(asSpan(nthRef(&flags, k))));
+                    k := k + 1;
+                end while;
+                return nil;
+            end if;
+            i := i + 1;
+        end while;
+        var asked: Buffer[String] := allocateEmpty();
+        appendLibraryFlags(library, foreign_machine, &!asked);
+        insertBack(&~names, fromSpan(library));
+        insertBack(&~marks, bufferLength(&flags));
+        addWords(&asked, &~flags);
+        insertBack(&~marks, bufferLength(&flags));
+        addWords(&asked, &~out);
+        dropWords(asked);
+        return nil;
+    end;
+
+    ---
+    --- Files of the build
+    ---
+
+    -- Appends dir, a slash, the number n and the ending.
+    generic [D: Region, E: Region, O: Region]
+    function appendNumbered(dir: Span[Nat8, D], n: Index, ending: Span[Nat8, E], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, dir);
+        insertBack(&~out, '/');
+        appendDecimal(n, &~out);
+        appendSpan(&~out, ending);
+        return nil;
+    end;
+
+    -- Writes the bytes to a new file at path, mode 0600, only when nothing
+    -- is there.
+    generic [P: Region, B: Region]
+    function writeNewFile(path: Span[Nat8, P], bytes: Span[Nat8, B]): Bool is
+        case createNewFile(path, 384) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let written: Bool := writeAll(&!file, bytes);
+                let closed: Bool := closeFile(file);
+                return written and closed;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Stores the object of a compiled unit in the cache.
+    generic [K: Region, Y: Region, P: Region]
+    function storeObject(cache: &[Cache, K], key: Span[Nat8, Y], path: Span[Nat8, P], started: Nat64): Unit is
+        var line: Buffer[Nat8] := allocateEmpty();
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let bytes: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                case bytes of
+                    when Some(value as object: String) do
+                        if storeEntry(cache, key, asSpan(&object)) then
+                            appendSpan(&!line, "stored ");
+                        else
+                            appendSpan(&!line, "could not store ");
+                        end if;
+                        appendSpan(&!line, key);
+                        destroyString(object);
+                    when None do
+                        appendSpan(&!line, "no object for ");
+                        appendSpan(&!line, path);
+                end case;
+            when None do
+                appendSpan(&!line, "no object for ");
+                appendSpan(&!line, path);
+        end case;
+        trace(started, wholeSpan(&line));
+        destroyFree(line);
+        return nil;
+    end;
+
+    -- Appends the key of unit k: the compiler, the toolchain, the options
+    -- and the sources of the unit, its own name and text last.
+    generic [C: Region, Q: Region, I: Region, T: Region, A: Region, F: Region, U: Region, O: Region]
+    function appendUnitKey(compilation: &[Compilation, C], runtime: &[Runtime, Q], k: Index, identity: Span[Nat8, I],
+        toolchain: Span[Nat8, T], arguments: &[Buffer[String], A], flags: &[Buffer[String], F], text: Span[Nat8, U],
+        out: &![Buffer[Nat8], O]): Unit is
+        var fields: Buffer[Nat8] := allocateEmpty();
+        beginKey(identity, toolchain, &!fields);
+        appendCountField(bufferLength(arguments) + bufferLength(flags), &!fields);
+        var i: Index := 0;
+        while i < bufferLength(arguments) do
+            appendField(asSpan(nthRef(arguments, i)), &!fields);
+            i := i + 1;
+        end while;
+        i := 0;
+        while i < bufferLength(flags) do
+            appendField(asSpan(nthRef(flags, i)), &!fields);
+            i := i + 1;
+        end while;
+        let sources: Index := unitSourceCount(compilation, k);
+        appendCountField(sources + 1, &!fields);
+        var s: Index := 0;
+        while s < sources do
+            appendField(unitSourceName(compilation, k, s), &!fields);
+            appendField(unitSourceText(compilation, k, s), &!fields);
+            s := s + 1;
+        end while;
+        var name: Buffer[Nat8] := allocateEmpty();
+        appendUnitName(compilation, k, &!name);
+        appendField(wholeSpan(&name), &!fields);
+        destroyFree(name);
+        appendField(text, &!fields);
+        appendKey(wholeSpan(&fields), &~out);
+        destroyFree(fields);
+        return nil;
+    end;
+
+    ---
+    --- The build
+    ---
+
+    generic [C: Region, Q: Region, K: Region, I: Region, T: Region, X: Region, O: Region]
+    function buildInParts(compilation: &[Compilation, C], runtime: &[Runtime, Q], cache: &[Cache, K], identity: Span[Nat8, I],
+        toolchain: Span[Nat8, T], cross: Span[Nat8, X], foreign_machine: Bool, output: Span[Nat8, O], started: Nat64): Bool is
+        var dir: Buffer[Nat8] := allocateEmpty();
+        if not makeTemporaryDirectory(&!dir) then
+            destroyFree(dir);
+            return false;
+        end if;
+        var names: Buffer[String] := allocateEmpty();
+        var flags: Buffer[String] := allocateEmpty();
+        var marks: Buffer[Index] := allocateEmpty();
+        var arguments: Buffer[String] := allocateEmpty();
+        appendCompiler(cross, &!arguments);
+        addWord("-std=c17", &!arguments);
+        addWord("-Wall", &!arguments);
+        addWord("-Wextra", &!arguments);
+        addWord("-O2", &!arguments);
+        addWord("-fno-strict-aliasing", &!arguments);
+        addWord("-flto", &!arguments);
+        addWord("-c", &!arguments);
+        var made: Buffer[String] := allocateEmpty();
+        var objects: Buffer[String] := allocateEmpty();
+        var job_words: Buffer[String] := allocateEmpty();
+        var job_marks: Buffer[Index] := allocateEmpty();
+        var job_keys: Buffer[String] := allocateEmpty();
+        var job_objects: Buffer[String] := allocateEmpty();
+        var fine: Bool := true;
+        let total: Index := unitCount(compilation);
+        var k: Index := 0;
+        while fine and (k < total) do
+            var libraries: Buffer[String] := allocateEmpty();
+            appendUnitLibraries(compilation, k, &!libraries);
+            var unit_flags: Buffer[String] := allocateEmpty();
+            var nth_library: Index := 0;
+            while nth_library < bufferLength(&libraries) do
+                var given: Buffer[String] := allocateEmpty();
+                flagsOf(&!names, &!flags, &!marks, asSpan(nthRef(&libraries, nth_library)), foreign_machine, &!given);
+                var g: Index := 0;
+                while g < bufferLength(&given) do
+                    if isCompileFlag(asSpan(nthRef(&given, g))) then
+                        insertBack(&!unit_flags, fromSpan(asSpan(nthRef(&given, g))));
+                    end if;
+                    g := g + 1;
+                end while;
+                dropWords(given);
+                nth_library := nth_library + 1;
+            end while;
+            dropWords(libraries);
+            var text: Buffer[Nat8] := allocateEmpty();
+            appendUnitText(compilation, runtime, k, &!text);
+            var key: Buffer[Nat8] := allocateEmpty();
+            appendUnitKey(compilation, runtime, k, identity, toolchain, &arguments, &unit_flags, wholeSpan(&text), &!key);
+            var object: Buffer[Nat8] := allocateEmpty();
+            appendNumbered(wholeSpan(&dir), k, ".o", &!object);
+            insertBack(&!made, fromSpan(wholeSpan(&object)));
+            insertBack(&!objects, fromSpan(wholeSpan(&object)));
+            var line: Buffer[Nat8] := allocateEmpty();
+            var why_refused: Buffer[Nat8] := allocateEmpty();
+            var compile: Bool := true;
+            case lookupEntry(cache, wholeSpan(&key)) of
+                when Hit(bytes as found: String) do
+                    appendSpan(&!line, "hit ");
+                    compile := false;
+                    if not writeNewFile(wholeSpan(&object), asSpan(&found)) then
+                        fine := false;
+                    end if;
+                    destroyString(found);
+                when Miss do
+                    appendSpan(&!line, "miss ");
+                when Refused(why as reason: String) do
+                    appendSpan(&!line, "refused ");
+                    appendSpan(&!why_refused, ": ");
+                    appendSpan(&!why_refused, asSpan(&reason));
+                    destroyString(reason);
+            end case;
+            appendSpan(&!line, wholeSpan(&key));
+            insertBack(&!line, ' ');
+            appendUnitName(compilation, k, &!line);
+            appendSpan(&!line, wholeSpan(&why_refused));
+            trace(started, wholeSpan(&line));
+            destroyFree(why_refused);
+            destroyFree(line);
+            if compile then
+                var source: Buffer[Nat8] := allocateEmpty();
+                appendNumbered(wholeSpan(&dir), k, ".c", &!source);
+                insertBack(&!made, fromSpan(wholeSpan(&source)));
+                if writeNewFile(wholeSpan(&source), wholeSpan(&text)) then
+                    insertBack(&!job_marks, bufferLength(&job_words));
+                    addWords(&arguments, &!job_words);
+                    addWords(&unit_flags, &!job_words);
+                    insertBack(&!job_words, fromSpan(wholeSpan(&source)));
+                    addWord("-o", &!job_words);
+                    insertBack(&!job_words, fromSpan(wholeSpan(&object)));
+                    insertBack(&!job_marks, bufferLength(&job_words));
+                    insertBack(&!job_keys, fromSpan(wholeSpan(&key)));
+                    insertBack(&!job_objects, fromSpan(wholeSpan(&object)));
+                else
+                    fine := false;
+                end if;
+                destroyFree(source);
+            end if;
+            destroyFree(object);
+            destroyFree(key);
+            destroyFree(text);
+            dropWords(unit_flags);
+            k := k + 1;
+        end while;
+        if fine then
+            var counted: Buffer[Nat8] := allocateEmpty();
+            appendDecimal(total - bufferLength(&job_keys), &!counted);
+            appendSpan(&!counted, " of ");
+            appendDecimal(total, &!counted);
+            appendSpan(&!counted, " units from the cache");
+            trace(started, wholeSpan(&counted));
+            destroyFree(counted);
+            if not runAll(&job_words, &job_marks, processorCount()) then
+                trace(started, "a unit did not compile alone");
+                fine := false;
+            end if;
+        end if;
+        if fine then
+            var compiled: Buffer[Nat8] := allocateEmpty();
+            appendDecimal(bufferLength(&job_keys), &!compiled);
+            appendSpan(&!compiled, " units compiled");
+            trace(started, wholeSpan(&compiled));
+            destroyFree(compiled);
+            var j: Index := 0;
+            while j < bufferLength(&job_keys) do
+                storeObject(cache, asSpan(nthRef(&job_keys, j)), asSpan(nthRef(&job_objects, j)), started);
+                j := j + 1;
+            end while;
+            var link: Buffer[String] := allocateEmpty();
+            appendCompiler(cross, &!link);
+            addWord("-std=c17", &!link);
+            addWord("-O2", &!link);
+            addWord("-fno-strict-aliasing", &!link);
+            addWord("-flto", &!link);
+            addWords(&objects, &!link);
+            var all_libraries: Buffer[String] := allocateEmpty();
+            appendLibraries(compilation, &!all_libraries);
+            var nth_library: Index := 0;
+            while nth_library < bufferLength(&all_libraries) do
+                flagsOf(&!names, &!flags, &!marks, asSpan(nthRef(&all_libraries, nth_library)), foreign_machine, &!link);
+                nth_library := nth_library + 1;
+            end while;
+            dropWords(all_libraries);
+            addWord("-o", &!link);
+            addWord(output, &!link);
+            var out: Buffer[Nat8] := allocateEmpty();
+            var errors: Buffer[Nat8] := allocateEmpty();
+            if runCaptured(&link, &!out, &!errors) = 0 then
+                trace(started, "linked");
+            else
+                trace(started, "the link failed");
+                fine := false;
+            end if;
+            destroyFree(out);
+            destroyFree(errors);
+            dropWords(link);
+        end if;
+        var m: Index := 0;
+        while m < bufferLength(&made) do
+            let gone: Bool := removeFileIfThere(asSpan(nthRef(&made, m)));
+            m := m + 1;
+        end while;
+        let removed: Bool := removeDirectory(wholeSpan(&dir));
+        destroyFree(dir);
+        dropWords(names);
+        dropWords(flags);
+        destroyFree(marks);
+        dropWords(arguments);
+        dropWords(made);
+        dropWords(objects);
+        dropWords(job_words);
+        destroyFree(job_marks);
+        dropWords(job_keys);
+        dropWords(job_objects);
+        return fine;
+    end;
+end module body.

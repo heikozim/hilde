@@ -1,0 +1,356 @@
+import Standard.String (
+    String,
+    fromLiteral,
+    makeString,
+    destroyString,
+    length,
+    nthByte,
+    storeNth,
+    getSpan,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    removeFirst,
+    destroyEmpty,
+    length as bufferLength
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeString,
+    finalize
+);
+import Standard.File (
+    Command,
+    ProcessStatus,
+    makeCommand,
+    addArgument,
+    exitCode,
+    environmentValue
+);
+import Standard.Sftp (
+    Session,
+    SftpError,
+    Attributes,
+    Entry,
+    RemoteFile,
+    piece_size,
+    describe,
+    startSession,
+    endSession,
+    makeDirectory,
+    deleteFile,
+    deleteDirectory,
+    isDirectory,
+    isLink,
+    statPath,
+    listEntries,
+    realPath,
+    openRemoteRead,
+    openRemoteWrite,
+    readNext,
+    writeNext,
+    remoteOffset,
+    closeRemote
+);
+
+module body Test is
+    -- A file of the tree: the tree's path from HILDE_TREE, which
+    -- test-programs/runner.py sets, and rest after it.
+    function inTree(rest: Span[Nat8, Static]): String is
+        let name: String := fromLiteral("HILDE_TREE");
+        var out: StringBuilder := makeStringBuilder();
+        case environmentValue(asSpan(&name)) of
+            when Some(value as tree: String) do
+                writeString(&!out, asSpan(&tree));
+                destroyString(tree);
+            when None do
+                skip;
+        end case;
+        destroyString(name);
+        let tail: String := fromLiteral(rest);
+        writeString(&!out, asSpan(&tail));
+        destroyString(tail);
+        return finalize(out);
+    end;
+
+    -- The server: the recorded exchange, replayed by scripts/sftp/replay.py,
+    -- or the programme named by the first argument with the arguments after
+    -- it, which is how the exchange was recorded against the real server.
+    function serverCommand(): Command is
+        if argumentCount() > 1 then
+            let program: String := fromLiteral(nthArgument(1));
+            var command: Command := makeCommand(asSpan(&program));
+            destroyString(program);
+            var i: Index := 2;
+            while i < argumentCount() do
+                let word: String := fromLiteral(nthArgument(i));
+                command := addArgument(command, asSpan(&word));
+                destroyString(word);
+                i := i + 1;
+            end while;
+            return command;
+        else
+            let env: String := fromLiteral("/usr/bin/env");
+            let python: String := fromLiteral("python3");
+            let script: String := inTree("/scripts/sftp/replay.py");
+            let exchange: String := inTree("/test-programs/suites/047-sftp/004-entries-against-openssh/exchange.txt");
+            let command: Command :=
+                addArgument(addArgument(addArgument(makeCommand(asSpan(&env)), asSpan(&python)), asSpan(&script)), asSpan(&exchange));
+            destroyString(env);
+            destroyString(python);
+            destroyString(script);
+            destroyString(exchange);
+            return command;
+        end if;
+    end;
+
+    function failed(what: Span[Nat8, Static], error: SftpError): Unit is
+        print(what);
+        print(": failed, code ");
+        print(error.code);
+        print(", ");
+        printLn(describe(error));
+        return nil;
+    end;
+
+    function report(what: Span[Nat8, Static], result: Either[SftpError, Unit]): Unit is
+        case result of
+            when Left(left as error: SftpError) do
+                failed(what, error);
+            when Right(right as done: Unit) do
+                print(what);
+                printLn(": done");
+        end case;
+        return nil;
+    end;
+
+    -- 40000 bytes: one piece of piece_size and one of the rest.
+    function longContent(): String is
+        let size: Index := 40000;
+        var text: String := makeString(size, 0);
+        var i: Index := 0;
+        while i < size do
+            let value: Index := ((i * 7) + 3) - (((((i * 7) + 3) / 251)) * 251);
+            case toNat8(value) of
+                when Some(value as b: Nat8) do
+                    storeNth(&!text, i, b);
+                when None do
+                    skip;
+            end case;
+            i := i + 1;
+        end while;
+        return text;
+    end;
+
+    generic [R: Region]
+    function printText(text: &[String, R]): Unit is
+        if length(text) > 0 then
+            print(getSpan(text, 0, length(text) - 1));
+        end if;
+        return nil;
+    end;
+
+    function kindOf(attributes: Attributes): Span[Nat8, Static] is
+        if isDirectory(attributes) then
+            return "directory";
+        else if isLink(attributes) then
+            return "link";
+        else
+            return "file";
+        end if;
+    end;
+
+    -- The file written in pieces of at most piece_size.
+    generic [R: Region, S: Region, T: Region]
+    function writeInPieces(session: &![Session, R], path: Span[Nat8, S], content: &[String, T]): Unit is
+        case openRemoteWrite(&~session, path, 416) of
+            when Left(left as error: SftpError) do
+                failed("open long.bin to write", error);
+            when Right(right as opened: RemoteFile) do
+                var file: RemoteFile := opened;
+                var at: Index := 0;
+                var pieces: Index := 0;
+                var good: Bool := true;
+                while good and (at < length(content)) do
+                    var size: Index := length(content) - at;
+                    if size > piece_size then
+                        size := piece_size;
+                    end if;
+                    case writeNext(&~session, &!file, getSpan(content, at, (at + size) - 1)) of
+                        when Left(left as error: SftpError) do
+                            failed("write a piece", error);
+                            good := false;
+                        when Right(right as done: Unit) do
+                            at := at + size;
+                            pieces := pieces + 1;
+                    end case;
+                end while;
+                print("wrote long.bin: ");
+                print(pieces);
+                print(" pieces, offset ");
+                printLn(remoteOffset(&file));
+                report("close long.bin", closeRemote(&~session, file));
+        end case;
+        return nil;
+    end;
+
+    -- The file read back in pieces, compared with content.
+    generic [R: Region, S: Region, T: Region]
+    function readInPieces(session: &![Session, R], path: Span[Nat8, S], content: &[String, T]): Unit is
+        case openRemoteRead(&~session, path) of
+            when Left(left as error: SftpError) do
+                failed("open long.bin to read", error);
+            when Right(right as opened: RemoteFile) do
+                var file: RemoteFile := opened;
+                var at: Index := 0;
+                var pieces: Index := 0;
+                var same: Bool := true;
+                var reading: Bool := true;
+                while reading do
+                    case readNext(&~session, &!file) of
+                        when Left(left as error: SftpError) do
+                            failed("read a piece", error);
+                            reading := false;
+                        when Right(right as piece: String) do
+                            if length(&piece) = 0 then
+                                reading := false;
+                            else
+                                pieces := pieces + 1;
+                                var i: Index := 0;
+                                while i < length(&piece) do
+                                    if (at + i) >= length(content) then
+                                        same := false;
+                                    else if nthByte(&piece, i) /= nthByte(content, at + i) then
+                                        same := false;
+                                    end if;
+                                    i := i + 1;
+                                end while;
+                                at := at + length(&piece);
+                            end if;
+                            destroyString(piece);
+                    end case;
+                end while;
+                print("read long.bin: ");
+                print(pieces);
+                print(" pieces, ");
+                print(at);
+                print(" bytes, the same: ");
+                printLn(same and (at = length(content)));
+                report("close long.bin", closeRemote(&~session, file));
+        end case;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function stat(session: &![Session, R], path: Span[Nat8, S], what: Span[Nat8, Static]): Unit is
+        case statPath(&~session, path) of
+            when Left(left as error: SftpError) do
+                failed(what, error);
+            when Right(right as attributes: Attributes) do
+                print(what);
+                print(": ");
+                print(kindOf(attributes));
+                print(", size ");
+                print(attributes.size);
+                print(", flags ");
+                printLn(attributes.flags);
+        end case;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function list(session: &![Session, R], path: Span[Nat8, S]): Unit is
+        case listEntries(&~session, path) of
+            when Left(left as error: SftpError) do
+                failed("list .", error);
+            when Right(right as entries: Buffer[Entry]) do
+                print("list .: ");
+                print(bufferLength(&entries));
+                printLn(" entries");
+                var rest: Buffer[Entry] := entries;
+                while bufferLength(&rest) > 0 do
+                    let { name: String, attributes: Attributes } := removeFirst(&!rest);
+                    print("  ");
+                    printText(&name);
+                    print(" ");
+                    print(kindOf(attributes));
+                    if not isDirectory(attributes) then
+                        print(" ");
+                        print(attributes.size);
+                    end if;
+                    printLn("");
+                    destroyString(name);
+                end while;
+                destroyEmpty(rest);
+        end case;
+        return nil;
+    end;
+
+    -- Whether path is absolute and ends in /sub.
+    generic [R: Region]
+    function endsInSub(path: &[String, R]): Bool is
+        let size: Index := length(path);
+        if size < 5 then
+            return false;
+        end if;
+        let first: Bool := nthByte(path, 0) = '/';
+        let tail: Bool := (nthByte(path, size - 4) = '/') and ((nthByte(path, size - 3) = 's') and ((nthByte(path, size - 2) = 'u') and (nthByte(path, size - 1) = 'b')));
+        return first and tail;
+    end;
+
+    generic [R: Region]
+    function run(session: &![Session, R]): Unit is
+        let long: String := fromLiteral("long.bin");
+        let content: String := longContent();
+        writeInPieces(&~session, asSpan(&long), &content);
+        readInPieces(&~session, asSpan(&long), &content);
+        let sub: String := fromLiteral("sub");
+        report("make sub", makeDirectory(&~session, asSpan(&sub)));
+        stat(&~session, asSpan(&long), "stat long.bin");
+        stat(&~session, asSpan(&sub), "stat sub");
+        let missing: String := fromLiteral("missing");
+        stat(&~session, asSpan(&missing), "stat missing");
+        let here: String := fromLiteral(".");
+        list(&~session, asSpan(&here));
+        case realPath(&~session, asSpan(&sub)) of
+            when Left(left as error: SftpError) do
+                failed("real path of sub", error);
+            when Right(right as path: String) do
+                print("real path of sub: absolute and ending in /sub: ");
+                printLn(endsInSub(&path));
+                destroyString(path);
+        end case;
+        case realPath(&~session, asSpan(&missing)) of
+            when Left(left as error: SftpError) do
+                failed("real path of missing", error);
+            when Right(right as path: String) do
+                printLn("real path of missing: given");
+                destroyString(path);
+        end case;
+        report("delete long.bin", deleteFile(&~session, asSpan(&long)));
+        report("delete sub", deleteDirectory(&~session, asSpan(&sub)));
+        destroyString(long);
+        destroyString(content);
+        destroyString(sub);
+        destroyString(missing);
+        destroyString(here);
+        return nil;
+    end;
+
+    function main(): ExitCode is
+        case startSession(serverCommand(), 20000) of
+            when None do
+                printLn("no session");
+                return ExitFailure();
+            when Some(value as opened: Session) do
+                var session: Session := opened;
+                run(&!session);
+                let status: ProcessStatus := endSession(session);
+                print("server exit: ");
+                printLn(exitCode(status));
+                return ExitSuccess();
+        end case;
+    end;
+end module body.

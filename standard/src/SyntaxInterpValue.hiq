@@ -1,0 +1,430 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+
+-- A safe module.  Every rounding is made on whole numbers of any size:
+-- a value is a quotient of two of them, and the figures it rounds to are
+-- found by one division and a look at what is left.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    insertBack,
+    appendSpan,
+    wholeSpan,
+    length,
+    nth
+);
+import Standard.String (
+    String,
+    asSpan,
+    destroyString,
+    length as stringLength
+);
+import Standard.BigInt (
+    BigInt,
+    fromNat64,
+    parseDecimal,
+    copyOf,
+    destroyBigInt,
+    isZero,
+    compare,
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+    toDecimal,
+    asNat64
+);
+
+module body Standard.SyntaxInterpValue is
+    -- 2 to the 52: the hidden bit of a Float64 in its place.
+    constant hidden_bit: Nat64 := 4503599627370496;
+
+    -- 2 to the 53: the first quotient too long for a Float64.
+    constant too_long: Nat64 := 9007199254740992;
+
+    -- 2 to the 63: the sign bit.
+    constant sign_bit: Nat64 := 9223372036854775808;
+
+    -- The bits of positive infinity.
+    constant infinity_bits: Nat64 := 9218868437227405312;
+
+    -- How far a decimal exponent may reach before the value is surely
+    -- infinite or zero.
+    constant exponent_reach: Int64 := 400;
+
+    -- A quotient of two whole numbers cut to an integer: the integer,
+    -- whether it was too long for a Nat64, and how twice what was left
+    -- stands to the divisor: -1 below, 0 equal, 1 above.
+    record Scaled: Free is
+        quotient: Nat64;
+        big: Bool;
+        half: Int32;
+    end;
+
+    -- The Index of a count that is not negative.
+    function indexOfCount(count: Int64): Index is
+        case toIndex(count) of
+            when Some(value as found: Index) do
+                return found;
+            when None do
+                abort("Standard.SyntaxInterpValue: a negative count");
+        end case;
+    end;
+
+    -- The Int64 of an Index.
+    function countOfIndex(place: Index): Int64 is
+        case toInt64(place) of
+            when Some(value as found: Int64) do
+                return found;
+            when None do
+                abort("Standard.SyntaxInterpValue: a count too large");
+        end case;
+    end;
+
+    -- The Nat64 of a count that is not negative.
+    function natOfCount(count: Int64): Nat64 is
+        case toNat64(count) of
+            when Some(value as found: Nat64) do
+                return found;
+            when None do
+                abort("Standard.SyntaxInterpValue: a negative count");
+        end case;
+    end;
+
+    -- base to the power exponent, by squaring.
+    function powerOf(base: Nat64, exponent: Index): BigInt is
+        var result: BigInt := fromNat64(1);
+        var square: BigInt := fromNat64(base);
+        var left: Index := exponent;
+        while left > 0 do
+            if (left % 2) = 1 then
+                let next: BigInt := multiply(&result, &square);
+                destroyBigInt(result);
+                result := next;
+            end if;
+            left := left / 2;
+            if left > 0 then
+                let squared: BigInt := multiply(&square, &square);
+                destroyBigInt(square);
+                square := squared;
+            end if;
+        end while;
+        destroyBigInt(square);
+        return result;
+    end;
+
+    -- How many decimal figures a number that is not negative has.
+    generic [R: Region]
+    function figureCount(value: &[BigInt, R]): Index is
+        let text: String := toDecimal(value);
+        let count: Index := stringLength(&text);
+        destroyString(text);
+        return count;
+    end;
+
+    -- top times 2 to the power shift, over bottom, cut to an integer;
+    -- a negative shift multiplies bottom instead.  Both are above zero.
+    generic [A: Region, B: Region]
+    function scaled(top: &[BigInt, A], bottom: &[BigInt, B], shift: Int64): Scaled is
+        var upper: BigInt := copyOf(top);
+        var lower: BigInt := copyOf(bottom);
+        if shift >= 0 then
+            let power: BigInt := powerOf(2, indexOfCount(shift));
+            let raised: BigInt := multiply(&upper, &power);
+            destroyBigInt(upper);
+            upper := raised;
+            destroyBigInt(power);
+        else
+            let power: BigInt := powerOf(2, indexOfCount(0 - shift));
+            let raised: BigInt := multiply(&lower, &power);
+            destroyBigInt(lower);
+            lower := raised;
+            destroyBigInt(power);
+        end if;
+        let whole: BigInt := divide(&upper, &lower);
+        let back: BigInt := multiply(&whole, &lower);
+        let left: BigInt := subtract(&upper, &back);
+        let twice: BigInt := add(&left, &left);
+        let half: Int32 := compare(&twice, &lower);
+        var result: Scaled := Scaled(quotient => 0, big => true, half => half);
+        case asNat64(&whole) of
+            when Some(value as found: Nat64) do
+                result := Scaled(quotient => found, big => false, half => half);
+            when None do
+                skip;
+        end case;
+        destroyBigInt(twice);
+        destroyBigInt(left);
+        destroyBigInt(back);
+        destroyBigInt(whole);
+        destroyBigInt(lower);
+        destroyBigInt(upper);
+        return result;
+    end;
+
+    -- The quotient rounded to the nearest, ties to even.
+    function roundedOf(cut: Scaled): Nat64 is
+        if (cut.half > 0) or ((cut.half = 0) and ((cut.quotient % 2) = 1)) then
+            return cut.quotient + 1;
+        end if;
+        return cut.quotient;
+    end;
+
+    -- The bits of the Float64 nearest to top over bottom, both above
+    -- zero, ties to even.  The shift is first guessed from the figures
+    -- and then moved until the quotient has 53 bits.
+    generic [A: Region, B: Region]
+    function nearestQuotient(top: &[BigInt, A], bottom: &[BigInt, B]): Nat64 is
+        let top_figures: Int64 := countOfIndex(figureCount(top));
+        let bottom_figures: Int64 := countOfIndex(figureCount(bottom));
+        var shift: Int64 := 53 + (((bottom_figures - top_figures) * 3322) / 1000);
+        var cut: Scaled := scaled(top, bottom, shift);
+        var settled: Bool := false;
+        while not settled do
+            if cut.big or (cut.quotient >= too_long) then
+                shift := shift - 1;
+                cut := scaled(top, bottom, shift);
+            else if cut.quotient < hidden_bit then
+                shift := shift + 1;
+                cut := scaled(top, bottom, shift);
+            else
+                settled := true;
+            end if;
+        end while;
+        if shift > 1074 then
+            -- Below the smallest normal number: the quotient at the
+            -- smallest step is the bits themselves, and one that rounds
+            -- up to the hidden bit is the smallest normal number.
+            let small: Scaled := scaled(top, bottom, 1074);
+            return roundedOf(small);
+        end if;
+        var mantissa: Nat64 := roundedOf(cut);
+        if mantissa = too_long then
+            mantissa := hidden_bit;
+            shift := shift - 1;
+        end if;
+        let exponent: Int64 := 52 - shift;
+        if exponent > 1023 then
+            return infinity_bits;
+        end if;
+        let field: Nat64 := natOfCount(exponent + 1023);
+        return (field * hidden_bit) + (mantissa - hidden_bit);
+    end;
+
+    -- The value of a figure.
+    function figureOf(byte: Nat8): Int64 is
+        case toInt64(byte - '0') of
+            when Some(value as found: Int64) do
+                return found;
+            when None do
+                abort("Standard.SyntaxInterpValue: a figure did not fit an Int64");
+        end case;
+    end;
+
+    generic [R: Region]
+    function floatOfLiteral(text: Span[Nat8, R]): Nat64 is
+        var figures: Buffer[Nat8] := allocateEmpty();
+        var after_point: Int64 := 0;
+        var in_fraction: Bool := false;
+        var in_exponent: Bool := false;
+        var exponent: Int64 := 0;
+        var exponent_sign: Int64 := 1;
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            let figure: Bool := (byte >= '0') and (byte <= '9');
+            if in_exponent then
+                if byte = '-' then
+                    exponent_sign := -1;
+                else if figure and (exponent < 100000) then
+                    exponent := (exponent * 10) + figureOf(byte);
+                end if;
+            else if (byte = 'e') or (byte = 'E') then
+                in_exponent := true;
+            else if byte = '.' then
+                in_fraction := true;
+            else if figure then
+                if (length(&figures) > 0) or (byte /= '0') then
+                    insertBack(&!figures, byte);
+                    if in_fraction then
+                        after_point := after_point + 1;
+                    end if;
+                else if in_fraction then
+                    after_point := after_point + 1;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        if length(&figures) = 0 then
+            destroyFree(figures);
+            return 0;
+        end if;
+        let power: Int64 := (exponent_sign * exponent) - after_point;
+        let figure_count: Int64 := countOfIndex(length(&figures));
+        if (power + figure_count) > exponent_reach then
+            destroyFree(figures);
+            return infinity_bits;
+        end if;
+        if (power + figure_count) < (0 - exponent_reach) then
+            destroyFree(figures);
+            return 0;
+        end if;
+        var bits: Nat64 := 0;
+        case parseDecimal(wholeSpan(&figures)) of
+            when Some(value as mantissa: BigInt) do
+                if power >= 0 then
+                    let scale: BigInt := powerOf(10, indexOfCount(power));
+                    let top: BigInt := multiply(&mantissa, &scale);
+                    let one: BigInt := fromNat64(1);
+                    bits := nearestQuotient(&top, &one);
+                    destroyBigInt(one);
+                    destroyBigInt(top);
+                    destroyBigInt(scale);
+                else
+                    let scale: BigInt := powerOf(10, indexOfCount(0 - power));
+                    bits := nearestQuotient(&mantissa, &scale);
+                    destroyBigInt(scale);
+                end if;
+                destroyBigInt(mantissa);
+            when None do
+                skip;
+        end case;
+        destroyFree(figures);
+        return bits;
+    end;
+
+    generic [O: Region]
+    function appendFixed(bits: Nat64, out: &![Buffer[Nat8], O]): Unit is
+        var magnitude: Nat64 := bits;
+        let negative: Bool := bits >= sign_bit;
+        if negative then
+            magnitude := bits - sign_bit;
+            insertBack(&~out, '-');
+        end if;
+        let field: Nat64 := magnitude / hidden_bit;
+        let fraction: Nat64 := magnitude % hidden_bit;
+        if field = 2047 then
+            if fraction = 0 then
+                appendSpan(&~out, "inf");
+            else
+                appendSpan(&~out, "nan");
+            end if;
+            return nil;
+        end if;
+        var mantissa: Nat64 := fraction;
+        var exponent: Int64 := -1074;
+        if field > 0 then
+            mantissa := fraction + hidden_bit;
+            exponent := countOfIndex(indexOfNat(field)) - 1075;
+        end if;
+        let value: BigInt := fromNat64(mantissa);
+        let million: BigInt := fromNat64(1000000);
+        let top: BigInt := multiply(&value, &million);
+        var units: BigInt := fromNat64(0);
+        if exponent >= 0 then
+            let power: BigInt := powerOf(2, indexOfCount(exponent));
+            destroyBigInt(units);
+            units := multiply(&top, &power);
+            destroyBigInt(power);
+        else
+            let power: BigInt := powerOf(2, indexOfCount(0 - exponent));
+            let whole: BigInt := divide(&top, &power);
+            let back: BigInt := multiply(&whole, &power);
+            let left: BigInt := subtract(&top, &back);
+            let twice: BigInt := add(&left, &left);
+            let half: Int32 := compare(&twice, &power);
+            let two: BigInt := fromNat64(2);
+            let parity: BigInt := remainder(&whole, &two);
+            let odd: Bool := not isZero(&parity);
+            destroyBigInt(units);
+            if (half > 0) or ((half = 0) and odd) then
+                let one: BigInt := fromNat64(1);
+                units := add(&whole, &one);
+                destroyBigInt(one);
+            else
+                units := copyOf(&whole);
+            end if;
+            destroyBigInt(parity);
+            destroyBigInt(two);
+            destroyBigInt(twice);
+            destroyBigInt(left);
+            destroyBigInt(back);
+            destroyBigInt(whole);
+            destroyBigInt(power);
+        end if;
+        let text: String := toDecimal(&units);
+        -- The figures with zeros before them up to seven, so that one
+        -- stands before the point; the point goes before the last six.
+        let zeros: Span[Nat8, Static] := "0000000";
+        let count: Index := stringLength(&text);
+        var figures: Buffer[Nat8] := allocateEmpty();
+        if count < 7 then
+            appendSpan(&!figures, spanPart(zeros, 0, 7 - count));
+        end if;
+        appendSpan(&!figures, asSpan(&text));
+        let total: Index := length(&figures);
+        var k: Index := 0;
+        while k < total do
+            if k = (total - 6) then
+                insertBack(&~out, '.');
+            end if;
+            insertBack(&~out, nth(&figures, k));
+            k := k + 1;
+        end while;
+        destroyFree(figures);
+        destroyString(text);
+        destroyBigInt(units);
+        destroyBigInt(top);
+        destroyBigInt(million);
+        destroyBigInt(value);
+        return nil;
+    end;
+
+    -- The Index of a Nat64 below 2 to the 63.
+    function indexOfNat(value: Nat64): Index is
+        case toIndex(value) of
+            when Some(value as found: Index) do
+                return found;
+            when None do
+                abort("Standard.SyntaxInterpValue: a number too large for an Index");
+        end case;
+    end;
+
+    generic [O: Region]
+    function appendUnsigned(value: Nat64, out: &![Buffer[Nat8], O]): Unit is
+        let figures: Span[Nat8, Static] := "0123456789";
+        var reversed: Buffer[Nat8] := allocateEmpty();
+        var left: Nat64 := value;
+        insertBack(&!reversed, figures[indexOfNat(left % 10)]);
+        left := left / 10;
+        while left > 0 do
+            insertBack(&!reversed, figures[indexOfNat(left % 10)]);
+            left := left / 10;
+        end while;
+        var k: Index := length(&reversed);
+        while k > 0 do
+            k := k - 1;
+            insertBack(&~out, nth(&reversed, k));
+        end while;
+        destroyFree(reversed);
+        return nil;
+    end;
+
+    generic [O: Region]
+    function appendSigned(value: Int64, out: &![Buffer[Nat8], O]): Unit is
+        if value >= 0 then
+            appendUnsigned(natOfCount(value), &~out);
+            return nil;
+        end if;
+        insertBack(&~out, '-');
+        appendUnsigned(natOfCount(0 - (value + 1)) + 1, &~out);
+        return nil;
+    end;
+end module body.

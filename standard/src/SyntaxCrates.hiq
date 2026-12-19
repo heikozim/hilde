@@ -1,0 +1,595 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- Copyright (c) 2026 Heiko Zimmermann <code@heiko-zimmermann.com>
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.String (
+    String,
+    fromSpan,
+    fromByteBuffer,
+    destroyString,
+    asSpan
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    destroyFree,
+    length,
+    insertBack,
+    appendSpan,
+    wholeSpan
+);
+import Standard.Text (
+    equal,
+    trim
+);
+import Standard.Json (
+    Json,
+    JsonError,
+    JsonKind,
+    JsonNull,
+    JsonBoolean,
+    JsonNumber,
+    JsonString,
+    JsonArray,
+    JsonObject,
+    JsonCursor,
+    readJson,
+    destroyJson,
+    kindAt,
+    stringAt,
+    countAt,
+    firstChildAt,
+    firstChildOf,
+    nextChild,
+    childKind,
+    childName,
+    childString,
+    childNumber,
+    childBool
+);
+
+module body Standard.SyntaxCrates is
+    function denyConfig(): Span[Nat8, Static] is
+        return "[licenses]\nversion = 2\nallow = [\"Apache-2.0\", \"Apache-2.0 WITH LLVM-exception\", \"MIT\", \"BSD-2-Clause\", \"BSD-3-Clause\", \"ISC\", \"Zlib\", \"Unicode-DFS-2016\", \"Unicode-3.0\"]\n\n[bans]\nmultiple-versions = \"allow\"\ndeny = [{ crate = \"openssl-sys\" }]\n";
+    end;
+
+    ---
+    --- Lines
+    ---
+
+    -- Appends a text with every tab, carriage return and line feed made a
+    -- blank, so that it stays on one line.
+    generic [T: Region, O: Region]
+    function appendOneLine(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if (byte = '\n') or (byte = '\r') or (byte = '\t') then
+                insertBack(&~out, ' ');
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Appends the line of a finding and its line feed: its kind, then the
+    -- crate with its version and the version that fixes it when it names a
+    -- crate, then the words of the tool.
+    generic [K: Region, C: Region, V: Region, F: Region, D: Region, O: Region]
+    function appendFinding(kind: Span[Nat8, K], crate: Span[Nat8, C], version: Span[Nat8, V], fixed: Span[Nat8, F],
+        detail: Span[Nat8, D], out: &![Buffer[Nat8], O]): Unit is
+        appendSpan(&~out, "  ");
+        appendSpan(&~out, kind);
+        appendSpan(&~out, ": ");
+        if spanLength(crate) = 0 then
+            appendSpan(&~out, detail);
+        else
+            appendSpan(&~out, crate);
+            if spanLength(version) > 0 then
+                insertBack(&~out, ' ');
+                appendSpan(&~out, version);
+            end if;
+            if spanLength(fixed) > 0 then
+                appendSpan(&~out, ", fixed in ");
+                appendSpan(&~out, fixed);
+            end if;
+            if spanLength(detail) > 0 then
+                appendSpan(&~out, ": ");
+                appendSpan(&~out, detail);
+            end if;
+        end if;
+        insertBack(&~out, '\n');
+        return nil;
+    end;
+
+    ---
+    --- Reading the documents
+    ---
+
+    -- The string at a pointer, or the empty text when there is none.
+    generic [D: Region, P: Region]
+    function textAt(document: &[Json, D], pointer: Span[Nat8, P]): String is
+        case stringAt(document, pointer) of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    -- A pointer to a member below a pointer.
+    generic [B: Region, P: Region]
+    function below(base: Span[Nat8, B], part: Span[Nat8, P]): String is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, base);
+        appendSpan(&!text, part);
+        return fromByteBuffer(text);
+    end;
+
+    -- A pointer to the element at place of an array below a pointer.
+    generic [B: Region, P: Region]
+    function element(base: Span[Nat8, B], part: Span[Nat8, P], place: Index): String is
+        var text: Buffer[Nat8] := allocateEmpty();
+        appendSpan(&!text, base);
+        appendSpan(&!text, part);
+        insertBack(&!text, '/');
+        appendCount(place, &!text);
+        return fromByteBuffer(text);
+    end;
+
+    -- Appends a count in decimal figures.
+    generic [O: Region]
+    function appendCount(value: Index, out: &![Buffer[Nat8], O]): Unit is
+        let digits: Span[Nat8, Static] := "0123456789";
+        if value >= 10 then
+            appendCount(value / 10, &~out);
+        end if;
+        insertBack(&~out, digits[value % 10]);
+        return nil;
+    end;
+
+    function isKind(kind: Option[JsonKind], object: Bool): Bool is
+        case kind of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonObject do
+                        return object;
+                    when JsonArray do
+                        return not object;
+                    when JsonNull | JsonBoolean | JsonNumber | JsonString do
+                        return false;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether there is a value at a pointer that is not null.
+    generic [D: Region, P: Region]
+    function present(document: &[Json, D], pointer: Span[Nat8, P]): Bool is
+        case kindAt(document, pointer) of
+            when Some(value as found: JsonKind) do
+                case found of
+                    when JsonNull do
+                        return false;
+                    when JsonBoolean | JsonNumber | JsonString | JsonArray | JsonObject do
+                        return true;
+                end case;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- The version an entry of a list of patched versions names: the text
+    -- without the comparison in front of it, so that it is the one to put
+    -- into the manifest.
+    generic [T: Region]
+    function patchedVersion(text: Span[Nat8, T]): Span[Nat8, T] is
+        var rest: Span[Nat8, T] := trim(text);
+        if spanLength(rest) > 0 then
+            if (rest[0] = '<') or (rest[0] = '>') or (rest[0] = '=') then
+                rest := trim(spanPart(rest, 1, spanLength(rest) - 1));
+            end if;
+        end if;
+        if spanLength(rest) > 0 then
+            if rest[0] = '=' then
+                rest := trim(spanPart(rest, 1, spanLength(rest) - 1));
+            end if;
+        end if;
+        return rest;
+    end;
+
+    -- The first version a list of patched versions at a pointer fixes, or
+    -- the empty text.
+    generic [D: Region, P: Region]
+    function firstPatched(document: &[Json, D], pointer: Span[Nat8, P]): String is
+        if not isKind(kindAt(document, pointer), false) then
+            return fromSpan("");
+        end if;
+        var cursor: Option[JsonCursor] := firstChildAt(document, pointer);
+        var walking: Bool := true;
+        while walking do
+            case cursor of
+                when Some(value as at: JsonCursor) do
+                    case childString(document, at) of
+                        when Some(value as entry: String) do
+                            let version: String := fromSpan(patchedVersion(asSpan(&entry)));
+                            destroyString(entry);
+                            if spanLength(asSpan(&version)) > 0 then
+                                return version;
+                            end if;
+                            destroyString(version);
+                        when None do
+                            skip;
+                    end case;
+                    cursor := nextChild(document, at);
+                when None do
+                    walking := false;
+            end case;
+        end while;
+        return fromSpan("");
+    end;
+
+    -- The number of elements of the array at a pointer, 0 when it is no
+    -- array.
+    generic [D: Region, P: Region]
+    function arrayLength(document: &[Json, D], pointer: Span[Nat8, P]): Index is
+        if not isKind(kindAt(document, pointer), false) then
+            return 0;
+        end if;
+        case countAt(document, pointer) of
+            when Some(value as count: Index) do
+                return count;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    ---
+    --- cargo audit
+    ---
+
+    -- Appends the finding of the vulnerability at a pointer, when it is an
+    -- object that names a crate or an advisory; 1 when it did.
+    generic [D: Region, P: Region, O: Region]
+    function appendVulnerability(document: &[Json, D], item: Span[Nat8, P], out: &![Buffer[Nat8], O]): Index is
+        if not isKind(kindAt(document, item), true) then
+            return 0;
+        end if;
+        let package_name: String := below(item, "/package/name");
+        var crate: String := textAt(document, asSpan(&package_name));
+        destroyString(package_name);
+        if spanLength(asSpan(&crate)) = 0 then
+            destroyString(crate);
+            let advised: String := below(item, "/advisory/package");
+            crate := textAt(document, asSpan(&advised));
+            destroyString(advised);
+        end if;
+        let version_pointer: String := below(item, "/package/version");
+        let version: String := textAt(document, asSpan(&version_pointer));
+        destroyString(version_pointer);
+        let id_pointer: String := below(item, "/advisory/id");
+        let id: String := textAt(document, asSpan(&id_pointer));
+        destroyString(id_pointer);
+        var fixed: String := fromSpan("");
+        let versions: String := below(item, "/versions");
+        if present(document, asSpan(&versions)) then
+            let patched: String := below(item, "/versions/patched");
+            destroyString(fixed);
+            fixed := firstPatched(document, asSpan(&patched));
+            destroyString(patched);
+        end if;
+        destroyString(versions);
+        if spanLength(asSpan(&fixed)) = 0 then
+            let patched: String := below(item, "/advisory/patched_versions");
+            destroyString(fixed);
+            fixed := firstPatched(document, asSpan(&patched));
+            destroyString(patched);
+        end if;
+        let title_pointer: String := below(item, "/advisory/title");
+        let title: String := textAt(document, asSpan(&title_pointer));
+        destroyString(title_pointer);
+        var found: Index := 0;
+        if (spanLength(asSpan(&crate)) > 0) or (spanLength(asSpan(&id)) > 0) then
+            var detail: Buffer[Nat8] := allocateEmpty();
+            appendSpan(&!detail, asSpan(&id));
+            if spanLength(asSpan(&title)) > 0 then
+                appendSpan(&!detail, ": ");
+                appendOneLine(asSpan(&title), &!detail);
+            end if;
+            appendFinding("vulnerability", asSpan(&crate), asSpan(&version), asSpan(&fixed), wholeSpan(&detail), &~out);
+            destroyFree(detail);
+            found := 1;
+        end if;
+        destroyString(title);
+        destroyString(fixed);
+        destroyString(id);
+        destroyString(version);
+        destroyString(crate);
+        return found;
+    end;
+
+    -- Appends the finding of the yanked crate at a pointer, when it is an
+    -- object whose package names one; 1 when it did.
+    generic [D: Region, P: Region, O: Region]
+    function appendYanked(document: &[Json, D], item: Span[Nat8, P], out: &![Buffer[Nat8], O]): Index is
+        if not isKind(kindAt(document, item), true) then
+            return 0;
+        end if;
+        let package: String := below(item, "/package");
+        let is_package: Bool := isKind(kindAt(document, asSpan(&package)), true);
+        destroyString(package);
+        if not is_package then
+            return 0;
+        end if;
+        let name_pointer: String := below(item, "/package/name");
+        let crate: String := textAt(document, asSpan(&name_pointer));
+        destroyString(name_pointer);
+        let version_pointer: String := below(item, "/package/version");
+        let version: String := textAt(document, asSpan(&version_pointer));
+        destroyString(version_pointer);
+        var found: Index := 0;
+        if spanLength(asSpan(&crate)) > 0 then
+            appendFinding("yanked", asSpan(&crate), asSpan(&version), "", "the crate was yanked from crates.io", &~out);
+            found := 1;
+        end if;
+        destroyString(version);
+        destroyString(crate);
+        return found;
+    end;
+
+    generic [T: Region, O: Region]
+    function appendAuditFindings(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Index is
+        case readJson(text) of
+            when Right(right as document: Json) do
+                var found: Index := 0;
+                if isKind(kindAt(&document, "/vulnerabilities"), true) then
+                    let total: Index := arrayLength(&document, "/vulnerabilities/list");
+                    var i: Index := 0;
+                    while i < total do
+                        let item: String := element("/vulnerabilities", "/list", i);
+                        found := found + appendVulnerability(&document, asSpan(&item), &~out);
+                        destroyString(item);
+                        i := i + 1;
+                    end while;
+                end if;
+                if isKind(kindAt(&document, "/warnings"), true) then
+                    let total: Index := arrayLength(&document, "/warnings/yanked");
+                    var i: Index := 0;
+                    while i < total do
+                        let item: String := element("/warnings", "/yanked", i);
+                        found := found + appendYanked(&document, asSpan(&item), &~out);
+                        destroyString(item);
+                        i := i + 1;
+                    end while;
+                end if;
+                destroyJson(document);
+                return found;
+            when Left(left as refused: JsonError) do
+                var cut: Index := spanLength(text);
+                if cut > 200 then
+                    cut := 200;
+                end if;
+                var detail: Buffer[Nat8] := allocateEmpty();
+                appendOneLine(spanPart(text, 0, cut), &!detail);
+                appendFinding("tool", "", "", "", wholeSpan(&detail), &~out);
+                destroyFree(detail);
+                return 1;
+        end case;
+    end;
+
+    ---
+    --- cargo deny
+    ---
+
+    -- The kind of a finding of cargo deny by the first check its fields
+    -- name: license for licenses, banned for bans, deny when it names none.
+    generic [D: Region]
+    function denyKind(document: &[Json, D]): String is
+        if not isKind(kindAt(document, "/fields/checks"), false) then
+            return fromSpan("deny");
+        end if;
+        case stringAt(document, "/fields/checks/0") of
+            when Some(value as check: String) do
+                if equal(asSpan(&check), "licenses") then
+                    destroyString(check);
+                    return fromSpan("license");
+                end if;
+                if equal(asSpan(&check), "bans") then
+                    destroyString(check);
+                    return fromSpan("banned");
+                end if;
+                return check;
+            when None do
+                return fromSpan("deny");
+        end case;
+    end;
+
+    -- Appends a string as JSON writes it compactly: in quotes, with a
+    -- backslash before a quote and a backslash, the short escapes for
+    -- backspace, form feed, line feed, carriage return and tab, and every
+    -- other control byte and delete as a unicode escape.
+    generic [T: Region, O: Region]
+    function appendQuoted(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Unit is
+        let hex: Span[Nat8, Static] := "0123456789abcdef";
+        insertBack(&~out, '"');
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let byte: Nat8 := text[i];
+            if byte = '"' then
+                appendSpan(&~out, "\\\"");
+            else if byte = '\\' then
+                appendSpan(&~out, "\\\\");
+            else if byte = 8 then
+                appendSpan(&~out, "\\b");
+            else if byte = 12 then
+                appendSpan(&~out, "\\f");
+            else if byte = '\n' then
+                appendSpan(&~out, "\\n");
+            else if byte = '\r' then
+                appendSpan(&~out, "\\r");
+            else if byte = '\t' then
+                appendSpan(&~out, "\\t");
+            else if (byte < 32) or (byte = 127) then
+                appendSpan(&~out, "\\u00");
+                insertBack(&~out, hex[byte / 16]);
+                insertBack(&~out, hex[byte % 16]);
+            else
+                insertBack(&~out, byte);
+            end if;
+            i := i + 1;
+        end while;
+        insertBack(&~out, '"');
+        return nil;
+    end;
+
+    -- Appends the value at a cursor compactly, without blanks: objects and
+    -- arrays with their children in order, numbers as they were written.
+    generic [D: Region, O: Region]
+    function appendCompact(document: &[Json, D], at: JsonCursor, out: &![Buffer[Nat8], O]): Unit is
+        case childKind(document, at) of
+            when Some(value as kind: JsonKind) do
+                case kind of
+                    when JsonNull do
+                        appendSpan(&~out, "null");
+                    when JsonBoolean do
+                        case childBool(document, at) of
+                            when Some(value as truth: Bool) do
+                                if truth then
+                                    appendSpan(&~out, "true");
+                                else
+                                    appendSpan(&~out, "false");
+                                end if;
+                            when None do
+                                skip;
+                        end case;
+                    when JsonNumber do
+                        case childNumber(document, at) of
+                            when Some(value as number: String) do
+                                appendSpan(&~out, asSpan(&number));
+                                destroyString(number);
+                            when None do
+                                skip;
+                        end case;
+                    when JsonString do
+                        case childString(document, at) of
+                            when Some(value as found: String) do
+                                appendQuoted(asSpan(&found), &~out);
+                                destroyString(found);
+                            when None do
+                                skip;
+                        end case;
+                    when JsonArray do
+                        insertBack(&~out, '[');
+                        appendChildren(document, firstChildOf(document, at), &~out);
+                        insertBack(&~out, ']');
+                    when JsonObject do
+                        insertBack(&~out, '{');
+                        appendChildren(document, firstChildOf(document, at), &~out);
+                        insertBack(&~out, '}');
+                end case;
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Appends the children from a cursor on, separated by commas, a member
+    -- with its quoted name and a colon before its value.
+    generic [D: Region, O: Region]
+    function appendChildren(document: &[Json, D], first: Option[JsonCursor], out: &![Buffer[Nat8], O]): Unit is
+        var cursor: Option[JsonCursor] := first;
+        var started: Bool := false;
+        var walking: Bool := true;
+        while walking do
+            case cursor of
+                when Some(value as at: JsonCursor) do
+                    if started then
+                        insertBack(&~out, ',');
+                    end if;
+                    started := true;
+                    case childName(document, at) of
+                        when Some(value as name: String) do
+                            appendQuoted(asSpan(&name), &~out);
+                            insertBack(&~out, ':');
+                            destroyString(name);
+                        when None do
+                            skip;
+                    end case;
+                    appendCompact(document, at, &~out);
+                    cursor := nextChild(document, at);
+                when None do
+                    walking := false;
+            end case;
+        end while;
+        return nil;
+    end;
+
+    -- Appends the finding of one line of cargo deny; 1 when the line is a
+    -- diagnostic of severity error or no JSON.
+    generic [L: Region, O: Region]
+    function appendDenyLine(line: Span[Nat8, L], out: &![Buffer[Nat8], O]): Index is
+        case readJson(line) of
+            when Right(right as document: Json) do
+                let severity: String := textAt(&document, "/severity");
+                let error: Bool := equal(asSpan(&severity), "error");
+                destroyString(severity);
+                if not error then
+                    destroyJson(document);
+                    return 0;
+                end if;
+                let kind: String := denyKind(&document);
+                var detail: Buffer[Nat8] := allocateEmpty();
+                var has_message: Bool := false;
+                if isKind(kindAt(&document, "/fields"), true) then
+                    case stringAt(&document, "/fields/message") of
+                        when Some(value as message: String) do
+                            appendOneLine(asSpan(&message), &!detail);
+                            destroyString(message);
+                            has_message := true;
+                        when None do
+                            skip;
+                    end case;
+                end if;
+                if not has_message then
+                    insertBack(&!detail, '{');
+                    appendChildren(&document, firstChildAt(&document, ""), &!detail);
+                    insertBack(&!detail, '}');
+                end if;
+                appendFinding(asSpan(&kind), "", "", "", wholeSpan(&detail), &~out);
+                destroyFree(detail);
+                destroyString(kind);
+                destroyJson(document);
+                return 1;
+            when Left(left as refused: JsonError) do
+                var detail: Buffer[Nat8] := allocateEmpty();
+                appendOneLine(line, &!detail);
+                appendFinding("tool", "", "", "", wholeSpan(&detail), &~out);
+                destroyFree(detail);
+                return 1;
+        end case;
+    end;
+
+    generic [T: Region, O: Region]
+    function appendDenyFindings(text: Span[Nat8, T], out: &![Buffer[Nat8], O]): Index is
+        var found: Index := 0;
+        var start: Index := 0;
+        while start <= spanLength(text) do
+            var stop: Index := start;
+            while (stop < spanLength(text)) and (text[stop] /= '\n') do
+                stop := stop + 1;
+            end while;
+            let line: Span[Nat8, T] := trim(spanPart(text, start, stop - start));
+            if spanLength(line) > 0 then
+                found := found + appendDenyLine(line, &~out);
+            end if;
+            start := stop + 1;
+        end while;
+        return found;
+    end;
+end module body.
