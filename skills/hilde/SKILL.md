@@ -34,7 +34,8 @@ by `scripts/check-skill.py`; a block marked with a code is refused with exactly 
 5. `hilde check --missing-contracts src/Thing.hih,src/Thing.hiq` and act on each hint (H2201 to H2207).
    The exit stays 0 with hints, so read the output.
 6. `hilde test src` and `hilde test --contracts src`; `--memory` when the module owns memory.
-7. `hilde fmt <files>`.
+7. `hilde fmt <files>`, and `hilde fmt --check <files>` to ask only. A directory stands for its files,
+   so `hilde fmt --check .` asks the whole tree; without any path it is H1004.
 
 Work is done when check, test and `fmt --check` are green and no hint is left without an answer.
 
@@ -264,6 +265,7 @@ far, a count that no longer fits its data. Write the contract before the body.
 | reads at an index | `requires at < spanLength(text)` |
 | takes a range | `requires (start <= stop) and (stop <= spanLength(text))` |
 | takes a time, size or limit | `requires (seconds > 0) and (seconds <= 86400)` |
+| fills a span it is given | `requires spanWriteLength(&target) >= count` |
 | takes a name, key or path | `requires spanLength(name) > 0` |
 | gives a part of its input | `ensures spanLength(result) <= spanLength(text)` |
 | gives a constant | `ensures result = 32` |

@@ -30,6 +30,7 @@ column says what to look for. The longer list with the history of each is `docs/
 | Code | Wrong | Right |
 |---|---|---|
 | H3027 | `n : Int64` with a variable n | the annotation is for literals; keep the value in one type, or `toInt64(n)`, which answers an Option |
+| H3055 | `isEmpty(None())`, where the parameter is `Option[T]` of a generic function | `isEmpty(None() : Option[Int64])`, or a let with the type; a parameter of a written type, `Option[Int64]`, takes a bare `None()` |
 | H3057 | `r.slot` with a reference r | `r->slot` |
 | H3019 | `out[0] := 1` with a parameter `out: Span![Nat8, R]` | `var target: Span![Nat8, R] := out;` and `target[0] := 1;` |
 | H3060 | a parameter `Span[Nat8, Static]` given a String's span | `generic [R: Region]` and `Span[Nat8, R]` |
@@ -203,6 +204,7 @@ end module body.
 | Code | Cause | Way out |
 |---|---|---|
 | H3097 | a write reference named bare in a condition | `depth(&stack)` |
+| H3060 | the length of a write span, `target: Span![Nat8, R]`, asked with `spanLength(target)` or `spanWriteLength(target)` | `requires spanWriteLength(&target) >= count`; built in, no import |
 | H3098 | the condition reaches C, the message names the chain | a length, a count or a parameter in its place |
 | H3101 | a function with a requires taken as a function pointer | a wrapper that checks first |
 | H6060 | the `.hih` does not import what its contract calls | import it in the `.hih` |
